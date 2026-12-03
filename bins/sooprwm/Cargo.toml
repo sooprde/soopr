@@ -15,6 +15,7 @@ mimalloc-alloc = ["dep:mimalloc"]
 mlockall = []
 
 [dependencies]
+ahash.workspace = true
 calloop.workspace = true
 clap.workspace = true
 mimalloc = { workspace = true, optional = true }

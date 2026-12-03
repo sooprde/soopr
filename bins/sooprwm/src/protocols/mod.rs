@@ -1,24 +1,41 @@
+pub mod compositor;
+pub mod selection;
+pub mod xdg;
+
 use smithay::{
-    backend::renderer::utils::on_commit_buffer_handler,
-    reexports::wayland_server::{
-        Client, DisplayHandle,
-        protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+    input::{
+        Seat, SeatState,
+        keyboard::{KeyboardHandle, XkbConfig},
+        pointer::PointerHandle,
     },
+    reexports::wayland_server::DisplayHandle,
     wayland::{
-        buffer::BufferHandler,
-        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        compositor::CompositorState,
+        dmabuf::DmabufState,
         fixes::FixesState,
         output::{OutputHandler, OutputManagerState},
-        shm::{ShmHandler, ShmState},
+        selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
+        shell::xdg::{XdgShellState, decoration::XdgDecorationState},
+        shm::ShmState,
     },
 };
 
-use crate::state::{ClientState, State};
+use crate::state::State;
 
-/// Central container for registered Wayland protocol globals (Milestone 0 baseline).
+/// Central container for registered Wayland protocol globals (Milestone 1).
 pub struct WaylandProtocolStates {
     pub compositor_state: CompositorState,
     pub shm_state: ShmState,
+    pub dmabuf_state: DmabufState,
+    pub xdg_shell_state: XdgShellState,
+    #[expect(
+        dead_code,
+        reason = "Keeps zxdg_decoration_manager_v1 global alive for Display lifetime"
+    )]
+    pub xdg_decoration_state: XdgDecorationState,
+    pub seat_state: SeatState<State>,
+    pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
     #[expect(
         dead_code,
         reason = "Keeps wl_output / zxdg_output_manager_v1 global alive for Display lifetime"
@@ -31,54 +48,53 @@ pub struct WaylandProtocolStates {
     pub fixes_state: FixesState,
 }
 
+/// Initialized seat handles returned alongside [`WaylandProtocolStates`].
+pub struct InitializedSeat {
+    pub seat: Seat<State>,
+    pub keyboard: KeyboardHandle<State>,
+    pub pointer: PointerHandle<State>,
+}
+
 impl WaylandProtocolStates {
-    #[must_use]
-    pub fn new(display_handle: &DisplayHandle) -> Self {
+    pub fn new(display_handle: &DisplayHandle) -> Result<(Self, InitializedSeat), String> {
         let compositor_state = CompositorState::new::<State>(display_handle);
         let shm_state = ShmState::new::<State>(display_handle, Vec::new());
+        let dmabuf_state = DmabufState::new();
+        let xdg_shell_state = XdgShellState::new::<State>(display_handle);
+        let xdg_decoration_state = XdgDecorationState::new::<State>(display_handle);
+
+        let mut seat_state = SeatState::<State>::new();
+        let mut seat = seat_state.new_wl_seat(display_handle, "seat-0");
+        let keyboard = seat
+            .add_keyboard(XkbConfig::default(), 220, 35)
+            .map_err(|err| format!("failed to initialize XKB keyboard on seat-0: {err}"))?;
+        let pointer = seat.add_pointer();
+        let _touch = seat.add_touch();
+
+        let data_device_state = DataDeviceState::new::<State>(display_handle);
+        let primary_selection_state = PrimarySelectionState::new::<State>(display_handle);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<State>(display_handle);
         let fixes_state = FixesState::new::<State>(display_handle);
 
-        Self {
-            compositor_state,
-            shm_state,
-            output_manager_state,
-            fixes_state,
-        }
-    }
-}
-
-impl BufferHandler for State {
-    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
-}
-
-impl CompositorHandler for State {
-    fn compositor_state(&mut self) -> &mut CompositorState {
-        &mut self.core.protocols.compositor_state
-    }
-
-    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        match client.get_data::<ClientState>() {
-            Some(client_state) => &client_state.compositor_state,
-            None => {
-                // Every client connected via ListeningSocketSource is inserted with `Arc<ClientState>`.
-                // Fallback static prevents panicking even if an external test client lacks ClientState.
-                static FALLBACK_STATE: std::sync::LazyLock<CompositorClientState> =
-                    std::sync::LazyLock::new(CompositorClientState::default);
-                &FALLBACK_STATE
-            }
-        }
-    }
-
-    fn commit(&mut self, surface: &WlSurface) {
-        on_commit_buffer_handler::<Self>(surface);
-        self.backend.early_import(surface);
-    }
-}
-
-impl ShmHandler for State {
-    fn shm_state(&self) -> &ShmState {
-        &self.core.protocols.shm_state
+        Ok((
+            Self {
+                compositor_state,
+                shm_state,
+                dmabuf_state,
+                xdg_shell_state,
+                xdg_decoration_state,
+                seat_state,
+                data_device_state,
+                primary_selection_state,
+                output_manager_state,
+                fixes_state,
+            },
+            InitializedSeat {
+                seat,
+                keyboard,
+                pointer,
+            },
+        ))
     }
 }
 

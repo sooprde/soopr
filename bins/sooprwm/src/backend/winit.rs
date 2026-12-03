@@ -3,12 +3,13 @@ use std::time::Duration;
 use slotmap::SlotMap;
 use smithay::{
     backend::{
+        egl::EGLDevice,
         renderer::{
-            damage::OutputDamageTracker, element::surface::WaylandSurfaceRenderElement,
-            gles::GlesRenderer,
+            ImportDma, ImportEgl, ImportMemWl, damage::OutputDamageTracker, gles::GlesRenderer,
         },
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
+    input::pointer::CursorImageStatus,
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         calloop::{
@@ -18,11 +19,18 @@ use smithay::{
         wayland_server::DisplayHandle,
     },
     utils::Transform,
+    wayland::dmabuf::DmabufFeedbackBuilder,
 };
-use soopr_core::id::OutputId;
+use soopr_core::{
+    geometry::{LogicalRect, OutputScale},
+    id::{OutputId, WindowId},
+    layout::{Layout, LayoutOp},
+};
 
 use crate::{
     backend::{Backend, RedrawState},
+    protocols::WaylandProtocolStates,
+    render::{build_output_render_elements, init_output_scratch, post_render_output},
     state::{OutputRuntime, State},
 };
 
@@ -34,14 +42,45 @@ pub struct WinitBackend {
     pub full_redraw: u8,
 }
 
-/// Initializes the Winit window, GLES renderer, Wayland `wl_output` global, and `calloop` source.
+/// Initializes the Winit window, GLES renderer, SHM/DMA-BUF formats, `wl_output` global,
+/// initial `Layout` output entry, and `calloop` event source.
 pub fn init_winit(
     display_handle: &DisplayHandle,
     loop_handle: &LoopHandle<'static, State>,
     outputs: &mut SlotMap<OutputId, OutputRuntime>,
+    layout: &mut Layout<WindowId>,
+    protocols: &mut WaylandProtocolStates,
 ) -> Result<WinitBackend, String> {
-    let (graphics, winit_evt_loop) = winit::init::<GlesRenderer>()
+    let (mut graphics, winit_evt_loop) = winit::init::<GlesRenderer>()
         .map_err(|err| format!("failed to initialize Smithay Winit backend: {err}"))?;
+
+    // Advertise renderer-supported SHM and DMA-BUF formats so both SHM clients (`foot`) and
+    // hardware-accelerated EGL clients (`kitty`) initialize cleanly.
+    protocols
+        .shm_state
+        .update_formats(graphics.renderer().shm_formats());
+
+    let render_node = EGLDevice::device_for_display(graphics.renderer().egl_context().display())
+        .ok()
+        .and_then(|device| device.try_get_render_node().ok().flatten());
+    let dmabuf_formats = graphics.renderer().dmabuf_formats();
+
+    if let Some(node) = render_node
+        && let Ok(default_feedback) =
+            DmabufFeedbackBuilder::new(node.dev_id(), dmabuf_formats.clone()).build()
+    {
+        let _dmabuf_global = protocols
+            .dmabuf_state
+            .create_global_with_default_feedback::<State>(display_handle, &default_feedback);
+    } else {
+        let _dmabuf_global = protocols
+            .dmabuf_state
+            .create_global::<State>(display_handle, dmabuf_formats);
+    }
+
+    if let Err(err) = graphics.renderer().bind_wl_display(display_handle) {
+        tracing::debug!(error = ?err, "Optional EGL wl_drm binding unavailable; using linux-dmabuf");
+    }
 
     let size = graphics.window_size();
     let scale_factor = graphics.scale_factor();
@@ -71,12 +110,23 @@ pub fn init_winit(
     );
     output.set_preferred(mode);
 
+    let logical_rect = output_logical_rect(&output, mode, scale_factor);
     let damage_tracker = OutputDamageTracker::from_output(&output);
+    let (render_elements_scratch, tiles_scratch) = init_output_scratch();
+
     let output_id = outputs.insert(OutputRuntime {
         output,
         global,
         damage_tracker,
         redraw_state: RedrawState::Queued,
+        render_elements_scratch,
+        tiles_scratch,
+    });
+
+    layout.apply(LayoutOp::AddOutput {
+        id: output_id,
+        logical_rect,
+        scale: OutputScale::new(scale_factor),
     });
 
     loop_handle
@@ -95,7 +145,7 @@ pub fn init_winit(
 fn handle_winit_event(state: &mut State, output_id: OutputId, event: WinitEvent) {
     match event {
         WinitEvent::Resized { size, scale_factor } => {
-            if let Some(out_rt) = state.core.outputs.get_mut(output_id) {
+            let maybe_logical_rect = state.core.outputs.get_mut(output_id).map(|out_rt| {
                 let mode = Mode {
                     size,
                     refresh: 60_000,
@@ -107,16 +157,30 @@ fn handle_winit_event(state: &mut State, output_id: OutputId, event: WinitEvent)
                     None,
                 );
                 out_rt.output.set_preferred(mode);
+                output_logical_rect(&out_rt.output, mode, scale_factor)
+            });
+
+            if let Some(logical_rect) = maybe_logical_rect {
+                state.core.layout.apply(LayoutOp::UpdateOutput {
+                    id: output_id,
+                    logical_rect,
+                    scale: OutputScale::new(scale_factor),
+                });
+                state.sync_layout_and_focus();
             }
+
             let Backend::Winit(winit_backend) = &mut state.backend;
             winit_backend.full_redraw = 4;
             schedule_winit_redraw(state, output_id);
         }
         WinitEvent::Focus(focused) => {
             tracing::debug!(focused, "Winit host window focus state changed");
+            if !focused {
+                state.release_all_pressed_keys();
+            }
         }
-        WinitEvent::Input(_input_event) => {
-            // Milestone 1 wires keyboard XKB + pointer input into SeatState.
+        WinitEvent::Input(input_event) => {
+            state.process_input_event_windowed(output_id, input_event);
         }
         WinitEvent::Redraw => {
             render_winit(state, output_id);
@@ -141,17 +205,20 @@ pub fn schedule_winit_redraw(state: &mut State, output_id: OutputId) {
     }
 }
 
-/// Renders a solid dark background `[0.09, 0.09, 0.12, 1.0]` via `OutputDamageTracker`.
+/// Renders the output scene (client surfaces, popups, borders, custom cursor, and dark backdrop)
+/// via `OutputDamageTracker` using disjoint `&mut state.backend` and `&mut state.core` borrows.
 pub fn render_winit(state: &mut State, output_id: OutputId) {
     let Backend::Winit(winit_backend) = &mut state.backend;
-    let Some(out_rt) = state.core.outputs.get_mut(output_id) else {
-        return;
-    };
+    let core = &mut state.core;
 
-    let clear_color = if state.core.active_theme.is_dark {
-        state.core.config.background_color
+    if !core.outputs.contains_key(output_id) {
+        return;
+    }
+
+    let clear_color = if core.active_theme.is_dark {
+        core.config.background_color
     } else {
-        state.core.active_theme.backdrop_srgb
+        core.active_theme.backdrop_srgb
     };
     winit_backend.full_redraw = winit_backend.full_redraw.saturating_sub(1);
     let age = if winit_backend.full_redraw > 0 {
@@ -160,71 +227,129 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
         winit_backend.graphics.buffer_age().unwrap_or(0)
     };
 
+    let render_outcome =
+        { build_render_and_submit(winit_backend, core, output_id, age, clear_color) };
+
+    // Synchronize host window cursor visibility/icon with current client CursorImageStatus.
+    match core.cursor_status {
+        CursorImageStatus::Hidden | CursorImageStatus::Surface(_) => {
+            winit_backend.graphics.window().set_cursor_visible(false);
+        }
+        CursorImageStatus::Named(icon) => {
+            winit_backend
+                .graphics
+                .window()
+                .set_cursor(smithay::reexports::winit::cursor::Cursor::Icon(icon));
+            winit_backend.graphics.window().set_cursor_visible(true);
+        }
+    }
+
+    let frame_time = core.clock.now();
+
+    if let Some((had_damage, render_states)) = render_outcome {
+        post_render_output(core, output_id, Some(&render_states), frame_time);
+
+        let Some(out_rt) = core.outputs.get_mut(output_id) else {
+            return;
+        };
+
+        if had_damage {
+            out_rt.redraw_state.mark_waiting_for_vblank();
+            if out_rt.redraw_state.on_vblank() || winit_backend.full_redraw > 0 {
+                winit_backend.graphics.window().request_redraw();
+            }
+        } else {
+            // Zero damage (`EmptyFrame`): pace next callback via estimated VBlank timer
+            // (1_000_000_000_000 ps / refresh_mhz -> ns), then settle to `RedrawState::Idle`.
+            let refresh_mhz = out_rt.output.current_mode().map_or(60_000_u64, |m| {
+                u64::try_from(m.refresh.max(1_000)).unwrap_or(60_000)
+            });
+            let period = Duration::from_nanos(1_000_000_000_000 / refresh_mhz);
+
+            match core.loop_handle.insert_source(
+                Timer::from_duration(period),
+                move |_, (), state| {
+                    let needs_redraw = state
+                        .core
+                        .outputs
+                        .get_mut(output_id)
+                        .is_some_and(|rt| rt.redraw_state.on_vblank());
+                    if needs_redraw {
+                        let Backend::Winit(wb) = &mut state.backend;
+                        wb.graphics.window().request_redraw();
+                    }
+                    TimeoutAction::Drop
+                },
+            ) {
+                Ok(token) => out_rt.redraw_state.mark_waiting_for_estimated_vblank(token),
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to arm estimated VBlank timer");
+                    out_rt.redraw_state = RedrawState::Idle;
+                }
+            }
+        }
+    }
+}
+
+fn build_render_and_submit(
+    winit_backend: &mut WinitBackend,
+    core: &mut crate::state::CoreState,
+    output_id: OutputId,
+    age: usize,
+    clear_color: [f32; 4],
+) -> Option<(
+    bool,
+    smithay::backend::renderer::element::RenderElementStates,
+)> {
+    build_output_render_elements(winit_backend.graphics.renderer(), core, output_id);
+
+    let out_rt = core.outputs.get_mut(output_id)?;
     let render_res = {
         let (renderer, mut framebuffer) = match winit_backend.graphics.bind() {
             Ok(pair) => pair,
             Err(err) => {
-                tracing::error!(error = %err, "Failed to bind Winit graphics backend");
+                tracing::error!(error = %err, "Failed to bind Winit framebuffer");
                 out_rt.redraw_state = RedrawState::Idle;
-                return;
+                return None;
             }
         };
-
-        let empty_elements: &[WaylandSurfaceRenderElement<GlesRenderer>] = &[];
         out_rt.damage_tracker.render_output(
             renderer,
             &mut framebuffer,
             age,
-            empty_elements,
+            out_rt.render_elements_scratch.as_slice(),
             clear_color,
         )
     };
 
     match render_res {
         Ok(render_output_result) => {
-            if let Some(damage) = render_output_result.damage {
+            let had_damage = if let Some(damage) = render_output_result.damage {
                 winit_backend.graphics.window().pre_present_notify();
                 if let Err(err) = winit_backend.graphics.submit(Some(damage.as_slice())) {
                     tracing::error!(error = %err, "Failed to submit Winit EGL frame");
                 }
-                out_rt.redraw_state.mark_waiting_for_vblank();
-                if out_rt.redraw_state.on_vblank() || winit_backend.full_redraw > 0 {
-                    winit_backend.graphics.window().request_redraw();
-                }
+                true
             } else {
-                // Zero damage (`EmptyFrame`): pace next callback via estimated VBlank timer
-                // (1_000_000_000_000 ps / refresh_mhz -> ns), then settle to `RedrawState::Idle`.
-                let refresh_mhz = out_rt.output.current_mode().map_or(60_000_u64, |m| {
-                    u64::try_from(m.refresh.max(1_000)).unwrap_or(60_000)
-                });
-                let period = Duration::from_nanos(1_000_000_000_000 / refresh_mhz);
-
-                match state.core.loop_handle.insert_source(
-                    Timer::from_duration(period),
-                    move |_, (), state| {
-                        let needs_redraw = state
-                            .core
-                            .outputs
-                            .get_mut(output_id)
-                            .is_some_and(|rt| rt.redraw_state.on_vblank());
-                        if needs_redraw {
-                            let Backend::Winit(wb) = &mut state.backend;
-                            wb.graphics.window().request_redraw();
-                        }
-                        TimeoutAction::Drop
-                    },
-                ) {
-                    Ok(token) => out_rt.redraw_state.mark_waiting_for_estimated_vblank(token),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Failed to arm estimated VBlank timer");
-                        out_rt.redraw_state = RedrawState::Idle;
-                    }
-                }
-            }
+                false
+            };
+            Some((had_damage, render_output_result.states))
         }
         Err(err) => {
             tracing::error!(error = %err, "OutputDamageTracker failed to render Winit output");
             out_rt.redraw_state = RedrawState::Idle;
+            None
         }
     }
+}
+
+fn output_logical_rect(output: &Output, mode: Mode, scale_factor: f64) -> LogicalRect {
+    let safe_scale = OutputScale::new(scale_factor).as_f64();
+    let loc = output.current_location().to_f64();
+    let size = output
+        .current_transform()
+        .transform_size(mode.size)
+        .to_f64()
+        .to_logical(safe_scale);
+    LogicalRect::new(loc.x, loc.y, size.w, size.h)
 }

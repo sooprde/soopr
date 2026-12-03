@@ -12,7 +12,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod backend;
 mod clock;
+mod input;
 mod protocols;
+mod render;
 mod state;
 
 use std::{
@@ -25,9 +27,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use ahash::AHashMap;
 use clap::{Parser, ValueEnum};
 use slotmap::SlotMap;
 use smithay::{
+    desktop::PopupManager,
+    input::pointer::CursorImageStatus,
     reexports::{
         calloop::{
             EventLoop, Interest, Mode, PostAction,
@@ -39,6 +44,7 @@ use smithay::{
     wayland::socket::ListeningSocketSource,
 };
 use soopr_config::SooprConfig;
+use soopr_core::layout::Layout;
 use soopr_ipc::ThemeGpuUniforms;
 use tracing_subscriber::EnvFilter;
 
@@ -150,11 +156,16 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         Display::new().map_err(|err| format!("failed to create Wayland Display: {err}"))?;
     let display_handle = display.handle();
 
-    // Register SIGINT / SIGTERM for clean shutdown with exit code 0.
-    if let Ok(signals) = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]) {
-        let _ = loop_handle.insert_source(signals, |event, (), state| {
-            tracing::info!(signal = ?event.signal(), "Received termination signal; shutting down");
-            state.core.loop_signal.stop();
+    // Register SIGINT / SIGTERM for clean shutdown and SIGCHLD to reap spawned terminals cleanly.
+    if let Ok(signals) = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGCHLD]) {
+        let _ = loop_handle.insert_source(signals, |event, (), state| match event.signal() {
+            Signal::SIGCHLD => {
+                state.core.reap_children();
+            }
+            sig => {
+                tracing::info!(signal = ?sig, "Received termination signal; shutting down");
+                state.core.loop_signal.stop();
+            }
         });
     }
 
@@ -193,9 +204,16 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         })
         .map_err(|err| format!("failed to register Wayland listening socket source: {err}"))?;
 
-    let protocols = WaylandProtocolStates::new(&display_handle);
+    let (mut protocols, initialized_seat) = WaylandProtocolStates::new(&display_handle)?;
     let mut outputs = SlotMap::with_key();
-    let winit_backend = init_winit(&display_handle, &loop_handle, &mut outputs)?;
+    let mut layout = Layout::default();
+    let winit_backend = init_winit(
+        &display_handle,
+        &loop_handle,
+        &mut outputs,
+        &mut layout,
+        &mut protocols,
+    )?;
     let initial_output_id = winit_backend.output_id;
 
     let mut state = State {
@@ -208,6 +226,19 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             wayland_socket_name,
             config: Arc::new(SooprConfig::default()),
             active_theme: ThemeGpuUniforms::default(),
+            windows: SlotMap::with_key(),
+            layout,
+            surface_to_window: AHashMap::new(),
+            popups: PopupManager::default(),
+            focused_window: None,
+            seat: initialized_seat.seat,
+            keyboard: initialized_seat.keyboard,
+            pointer: initialized_seat.pointer,
+            cursor_status: CursorImageStatus::default_named(),
+            dnd_icon: None,
+            suppressed_keys: Vec::with_capacity(8),
+            clipboard_suppression_counter: 0,
+            spawned_children: Vec::new(),
             outputs,
             protocols,
         },
@@ -218,7 +249,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         WAYLAND_DISPLAY = %state.core.wayland_socket_name,
         theme = %state.core.active_theme.theme_name,
         startup_elapsed_ms = state.core.clock.now().as_millis(),
-        "Wayland socket ready; accepting client connections"
+        "Wayland socket ready; press Super+Return to spawn a terminal, Super+Q to close"
     );
 
     // Render the initial dark solid frame `[0.09, 0.09, 0.12, 1.0]` immediately on startup.
@@ -232,6 +263,8 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             }
         })
         .map_err(|err| format!("calloop event loop exited with error: {err}"))?;
+
+    state.core.reap_children();
 
     // Remove global output cleanly before dropping Display.
     for (_, out_rt) in &state.core.outputs {
