@@ -1,4 +1,6 @@
 pub mod dwindle;
+pub mod floating;
+pub mod workspace;
 
 #[cfg(test)]
 mod proptests;
@@ -8,10 +10,17 @@ use serde::{Deserialize, Serialize};
 use slotmap::{Key, SlotMap};
 
 use crate::{
-    geometry::{LogicalRect, OutputScale, SizeConstraints, snap_to_physical_grid},
+    geometry::{
+        LogicalRect, OutputScale, ResizeEdge, SizeConstraints, snap_border_width, snap_gap,
+        snap_to_physical_grid,
+    },
     id::{OutputId, WindowId, WorkspaceId},
-    layout::dwindle::{DwindleTree, SplitAxis},
+    layout::workspace::{Workspace, WorkspaceKind, WorkspaceMetrics},
+    rules::WorkspaceTargetSpec,
 };
+
+/// Number of pre-registered numbered workspaces (`1..=10`, `02_WM_SPEC.md` §1.4).
+pub const NUM_REGULAR_WORKSPACES: u8 = 10;
 
 /// Lightweight copyable key representing a window inside the Wayland-free layout engine.
 pub trait LayoutElement: Copy + Eq + std::hash::Hash + std::fmt::Debug {
@@ -34,6 +43,41 @@ pub enum Direction {
     Down,
 }
 
+/// Exclusive placement state of a managed window inside [`Layout`] (`Invariant #2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowPlacement {
+    Tiled,
+    Floating,
+    Fullscreen { was_floating: bool },
+}
+
+/// Target mode transition requested via keybind, rule, or `xdg_toplevel` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetMode {
+    Tiled,
+    Floating,
+    Fullscreen,
+    ToggleFloating,
+    ToggleFullscreen,
+}
+
+/// Target workspace selector for `MoveWindowToWorkspace`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WorkspaceTarget {
+    Id(WorkspaceId),
+    Number(u8),
+    Special(String),
+}
+
+impl From<WorkspaceTargetSpec> for WorkspaceTarget {
+    fn from(spec: WorkspaceTargetSpec) -> Self {
+        match spec {
+            WorkspaceTargetSpec::Number(n) => Self::Number(n),
+            WorkspaceTargetSpec::Special(name) => Self::Special(name),
+        }
+    }
+}
+
 /// Per-window geometry hints passed into [`Layout`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ElementInfo {
@@ -50,6 +94,7 @@ pub struct LayoutParams {
     pub smart_split: bool,
     pub preserve_split: bool,
     pub default_split_ratio: f64,
+    pub workspace_auto_back_and_forth: bool,
 }
 
 impl Default for LayoutParams {
@@ -61,6 +106,7 @@ impl Default for LayoutParams {
             smart_split: true,
             preserve_split: true,
             default_split_ratio: 0.50,
+            workspace_auto_back_and_forth: false,
         }
     }
 }
@@ -81,13 +127,49 @@ pub enum LayoutOp<W: LayoutElement> {
         logical_rect: LogicalRect,
         scale: OutputScale,
     },
+    UpdateParams {
+        params: LayoutParams,
+    },
     InsertTiled {
         window: W,
         info: ElementInfo,
         target_ws: Option<WorkspaceId>,
     },
+    InsertFloating {
+        window: W,
+        info: ElementInfo,
+        rect: Option<LogicalRect>,
+        center: bool,
+        target_ws: Option<WorkspaceId>,
+    },
+    InsertFullscreen {
+        window: W,
+        info: ElementInfo,
+        was_floating: bool,
+        target_ws: Option<WorkspaceId>,
+    },
     RemoveWindow {
         window: W,
+    },
+    SetMode {
+        window: W,
+        mode: TargetMode,
+    },
+    MoveFloating {
+        window: W,
+        new_pos: (f64, f64),
+        snap_to_edges: bool,
+    },
+    ResizeFloating {
+        window: W,
+        initial_rect: LogicalRect,
+        edges: ResizeEdge,
+        dx: f64,
+        dy: f64,
+    },
+    SwapWindows {
+        win_a: W,
+        win_b: W,
     },
     FocusWindow {
         window: W,
@@ -98,17 +180,42 @@ pub enum LayoutOp<W: LayoutElement> {
         dx: f64,
         dy: f64,
     },
+    SwitchWorkspace {
+        output: Option<OutputId>,
+        index: u8,
+    },
+    MoveWindowToWorkspace {
+        window: W,
+        target: WorkspaceTarget,
+        follow: bool,
+    },
+    ToggleSpecialWorkspace {
+        name: String,
+    },
 }
 
-/// Computed render and configure geometry for a tiled window on an active output.
+/// Computed render and configure geometry for a tiled window (kept for direct BSP queries).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PositionedTile<W> {
+    pub window: W,
+    pub render_rect: LogicalRect,
+    pub configure_size: (i32, i32),
+    pub is_focused: bool,
+}
+
+/// Computed render, configure, and placement metadata for any visible window (`Tiled`, `Floating`,
+/// `Fullscreen`, or `SpecialWorkspace`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionedWindow<W> {
     pub window: W,
     /// Client content area already snapped onto the owning output's physical pixel grid.
     pub render_rect: LogicalRect,
     /// Positive logical integer dimensions `(width, height)` for `xdg_toplevel.configure`.
     pub configure_size: (i32, i32),
+    pub placement: WindowPlacement,
     pub is_focused: bool,
+    pub is_in_special_workspace: bool,
+    pub is_fullscreen_direct_scanout_candidate: bool,
 }
 
 /// Per-output layout binding.
@@ -118,26 +225,7 @@ pub struct MonitorLayout {
     pub logical_rect: LogicalRect,
     pub scale: OutputScale,
     pub active_workspace: WorkspaceId,
-}
-
-/// Pure workspace container owning a [`DwindleTree`].
-#[derive(Debug, Clone)]
-pub struct Workspace<W: LayoutElement> {
-    pub id: WorkspaceId,
-    pub tree: DwindleTree<W>,
-    pub elements: IndexMap<W, ElementInfo>,
-    pub focused_window: Option<W>,
-}
-
-impl<W: LayoutElement> Workspace<W> {
-    fn new(id: WorkspaceId) -> Self {
-        Self {
-            id,
-            tree: DwindleTree::new(),
-            elements: IndexMap::new(),
-            focused_window: None,
-        }
-    }
+    pub previous_workspace: Option<WorkspaceId>,
 }
 
 /// Fallback logical geometry used while a workspace is parked in `detached_workspaces` (0 outputs).
@@ -148,7 +236,10 @@ const DETACHED_FALLBACK_RECT: LogicalRect = LogicalRect::new(0.0, 0.0, 1280.0, 7
 pub struct Layout<W: LayoutElement> {
     pub monitors: IndexMap<OutputId, MonitorLayout>,
     pub workspaces: SlotMap<WorkspaceId, Workspace<W>>,
-    /// Orphaned workspaces preserved across unplug events (including 0-output state).
+    pub numbered_workspaces: IndexMap<u8, WorkspaceId>,
+    pub special_workspaces: IndexMap<String, WorkspaceId>,
+    pub active_special_workspace: Option<WorkspaceId>,
+    /// Regular workspaces not currently bound to an active monitor (ordered by preference).
     pub detached_workspaces: Vec<WorkspaceId>,
     pub focused_output: Option<OutputId>,
     pub params: LayoutParams,
@@ -164,11 +255,22 @@ impl<W: LayoutElement> Layout<W> {
     #[must_use]
     pub fn new(params: LayoutParams) -> Self {
         let mut workspaces: SlotMap<WorkspaceId, Workspace<W>> = SlotMap::with_key();
-        let initial_ws = workspaces.insert_with_key(Workspace::new);
+        let mut numbered_workspaces = IndexMap::with_capacity(usize::from(NUM_REGULAR_WORKSPACES));
+        let mut detached_workspaces = Vec::with_capacity(usize::from(NUM_REGULAR_WORKSPACES));
+
+        for num in 1..=NUM_REGULAR_WORKSPACES {
+            let ws_id = workspaces.insert_with_key(|id| Workspace::new(id, WorkspaceKind::Regular(num)));
+            numbered_workspaces.insert(num, ws_id);
+            detached_workspaces.push(ws_id);
+        }
+
         Self {
             monitors: IndexMap::new(),
             workspaces,
-            detached_workspaces: vec![initial_ws],
+            numbered_workspaces,
+            special_workspaces: IndexMap::new(),
+            active_special_workspace: None,
+            detached_workspaces,
             focused_output: None,
             params,
         }
@@ -192,22 +294,94 @@ impl<W: LayoutElement> Layout<W> {
                 }
             }
             LayoutOp::RemoveOutput { id } => self.remove_output(id),
+            LayoutOp::UpdateParams { params } => {
+                self.params = params;
+                self.recompute_all_workspaces();
+            }
             LayoutOp::InsertTiled {
                 window,
                 info,
                 target_ws,
             } => self.insert_tiled(window, info, target_ws),
+            LayoutOp::InsertFloating {
+                window,
+                info,
+                rect,
+                center,
+                target_ws,
+            } => self.insert_floating(window, info, rect, center, target_ws),
+            LayoutOp::InsertFullscreen {
+                window,
+                info,
+                was_floating,
+                target_ws,
+            } => self.insert_fullscreen(window, info, was_floating, target_ws),
             LayoutOp::RemoveWindow { window } => self.remove_window(window),
+            LayoutOp::SetMode { window, mode } => self.set_window_mode(window, mode),
+            LayoutOp::MoveFloating {
+                window,
+                new_pos,
+                snap_to_edges,
+            } => self.move_floating(window, new_pos, snap_to_edges),
+            LayoutOp::ResizeFloating {
+                window,
+                initial_rect,
+                edges,
+                dx,
+                dy,
+            } => self.resize_floating(window, initial_rect, edges, dx, dy),
+            LayoutOp::SwapWindows { win_a, win_b } => self.swap_tiled_windows(win_a, win_b),
             LayoutOp::FocusWindow { window } => self.focus_window(window),
             LayoutOp::FocusDirection(dir) => self.focus_direction(dir),
             LayoutOp::SwapDirection(dir) => self.swap_direction(dir),
             LayoutOp::ResizeActive { dx, dy } => self.resize_active(dx, dy),
+            LayoutOp::SwitchWorkspace { output, index } => self.switch_workspace(output, index),
+            LayoutOp::MoveWindowToWorkspace {
+                window,
+                target,
+                follow,
+            } => self.move_window_to_workspace(window, target, follow),
+            LayoutOp::ToggleSpecialWorkspace { name } => self.toggle_special_workspace(&name),
         }
     }
 
-    /// Returns the currently focused window on the focused output (or detached workspace if 0 outputs).
+    /// Resolves or creates a [`WorkspaceId`] for a declarative [`WorkspaceTarget`].
+    pub fn ensure_workspace_target(&mut self, target: &WorkspaceTarget) -> WorkspaceId {
+        match target {
+            WorkspaceTarget::Id(id) => {
+                if self.workspaces.contains_key(*id) {
+                    *id
+                } else {
+                    self.resolve_or_create_insert_workspace(None)
+                }
+            }
+            WorkspaceTarget::Number(raw_num) => {
+                let clamped = (*raw_num).clamp(1, NUM_REGULAR_WORKSPACES);
+                if let Some(&id) = self.numbered_workspaces.get(&clamped) {
+                    id
+                } else {
+                    let id = self.workspaces.insert_with_key(|k| {
+                        Workspace::new(k, WorkspaceKind::Regular(clamped))
+                    });
+                    self.numbered_workspaces.insert(clamped, id);
+                    self.detached_workspaces.push(id);
+                    id
+                }
+            }
+            WorkspaceTarget::Special(raw_name) => self.ensure_special_workspace(raw_name),
+        }
+    }
+
+    /// Returns the currently focused window on the active special workspace or focused output
+    /// (falling back to the primary detached workspace when 0 outputs are connected).
     #[must_use]
     pub fn focused_window(&self) -> Option<W> {
+        if let Some(spec_id) = self.active_special_workspace
+            && let Some(spec_ws) = self.workspaces.get(spec_id)
+            && let Some(win) = spec_ws.focused_window
+        {
+            return Some(win);
+        }
         if let Some(out_id) = self.focused_output
             && let Some(mon) = self.monitors.get(&out_id)
             && let Some(ws) = self.workspaces.get(mon.active_workspace)
@@ -220,6 +394,12 @@ impl<W: LayoutElement> Layout<W> {
             .and_then(|ws| ws.focused_window)
     }
 
+    /// Returns `true` when the scratchpad/special overlay workspace is currently visible on `output`.
+    #[must_use]
+    pub fn is_special_active_on_output(&self, output: OutputId) -> bool {
+        self.active_special_workspace.is_some() && self.focused_output == Some(output)
+    }
+
     /// Returns the workspace currently owning `window`, if any.
     #[must_use]
     pub fn window_workspace(&self, window: &W) -> Option<WorkspaceId> {
@@ -228,23 +408,94 @@ impl<W: LayoutElement> Layout<W> {
             .find_map(|(ws_id, ws)| ws.elements.contains_key(window).then_some(ws_id))
     }
 
-    /// Total number of windows tracked across all active and detached workspaces.
+    /// Returns the exclusive [`WindowPlacement`] of `window`, if managed.
+    #[must_use]
+    pub fn window_placement(&self, window: &W) -> Option<WindowPlacement> {
+        let ws_id = self.window_workspace(window)?;
+        self.workspaces.get(ws_id)?.placement_of(window)
+    }
+
+    /// Returns `true` if `window` resides on a workspace currently displayed on any monitor or on
+    /// the open special overlay workspace.
+    #[must_use]
+    pub fn is_window_on_visible_workspace(&self, window: &W) -> bool {
+        let Some(ws_id) = self.window_workspace(window) else {
+            return false;
+        };
+        if self.active_special_workspace == Some(ws_id) {
+            return true;
+        }
+        self.monitors
+            .values()
+            .any(|mon| mon.active_workspace == ws_id)
+    }
+
+    /// Total number of windows tracked across all active, detached, and special workspaces.
     #[must_use]
     pub fn window_count(&self) -> usize {
         self.workspaces.values().map(|ws| ws.elements.len()).sum()
     }
 
-    /// Collects every window currently managed by the layout engine.
+    /// Collects every window currently managed by the layout engine across all modes.
     #[must_use]
     pub fn all_windows(&self) -> Vec<W> {
         let mut out = Vec::with_capacity(self.window_count());
         for (_, ws) in &self.workspaces {
+            if let Some(fs) = ws.fullscreen {
+                out.push(fs.window);
+            }
+            out.extend(ws.floating.windows());
             out.extend(ws.tree.windows());
         }
         out
     }
 
-    /// Returns positioned tiles for `output` in deterministic order.
+    /// Appends visible windows for `output` in **front-to-back** Z-order into a caller-reused
+    /// buffer (`SpecialWorkspace` frontmost -> `RegularWorkspace` behind).
+    pub fn visible_windows_for_output_into(
+        &self,
+        output: OutputId,
+        out: &mut Vec<PositionedWindow<W>>,
+    ) {
+        out.clear();
+        let Some(mon) = self.monitors.get(&output) else {
+            return;
+        };
+        let is_output_focused = self.focused_output == Some(output);
+
+        let mut special_holds_focus = false;
+        if is_output_focused
+            && let Some(spec_id) = self.active_special_workspace
+            && let Some(spec_ws) = self.workspaces.get(spec_id)
+        {
+            let spec_metrics = self.special_workspace_metrics(output);
+            let spec_focus = spec_ws.focused_window;
+            special_holds_focus = spec_focus.is_some();
+            spec_ws.collect_visible_front_to_back(spec_metrics, spec_focus, false, out);
+        }
+
+        if let Some(reg_ws) = self.workspaces.get(mon.active_workspace) {
+            let reg_metrics =
+                compute_output_working_metrics(mon.logical_rect, mon.scale, &self.params);
+            let reg_focus = if is_output_focused && !special_holds_focus {
+                reg_ws.focused_window
+            } else {
+                None
+            };
+            let allow_scanout = self.active_special_workspace.is_none() || !is_output_focused;
+            reg_ws.collect_visible_front_to_back(reg_metrics, reg_focus, allow_scanout, out);
+        }
+    }
+
+    /// Returns visible windows for `output` in **front-to-back** order.
+    #[must_use]
+    pub fn visible_windows_for_output(&self, output: OutputId) -> Vec<PositionedWindow<W>> {
+        let mut out = Vec::new();
+        self.visible_windows_for_output_into(output, &mut out);
+        out
+    }
+
+    /// Returns positioned tiles for `output` in deterministic tree order (compat helper).
     #[must_use]
     pub fn tiles_for_output(&self, output: OutputId) -> Vec<PositionedTile<W>> {
         let mut tiles = Vec::new();
@@ -252,7 +503,7 @@ impl<W: LayoutElement> Layout<W> {
         tiles
     }
 
-    /// Appends positioned tiles for `output` into a caller-reused buffer (zero extra heap alloc).
+    /// Appends positioned tiles for `output`'s active regular workspace into `out`.
     pub fn tiles_for_output_into(&self, output: OutputId, out: &mut Vec<PositionedTile<W>>) {
         out.clear();
         let Some(mon) = self.monitors.get(&output) else {
@@ -261,7 +512,8 @@ impl<W: LayoutElement> Layout<W> {
         let Some(ws) = self.workspaces.get(mon.active_workspace) else {
             return;
         };
-        let is_output_focused = self.focused_output == Some(output);
+        let is_output_focused =
+            self.focused_output == Some(output) && self.active_special_workspace.is_none();
         let effective_focus = if is_output_focused {
             ws.focused_window
         } else {
@@ -270,44 +522,120 @@ impl<W: LayoutElement> Layout<W> {
         ws.tree.collect_tiles(effective_focus, out);
     }
 
-    /// Returns positioned tiles across all currently connected outputs.
+    /// Collects configure targets across all active workspaces (including `active_special_workspace`
+    /// and windows temporarily behind a fullscreen window).
     #[must_use]
-    pub fn all_positioned_tiles(&self) -> Vec<(OutputId, PositionedTile<W>)> {
-        let mut all = Vec::new();
+    pub fn all_active_windows_for_configure(&self) -> Vec<(OutputId, PositionedWindow<W>)> {
+        let mut all = Vec::with_capacity(self.window_count());
         let mut scratch = Vec::new();
-        for &out_id in self.monitors.keys() {
-            self.tiles_for_output_into(out_id, &mut scratch);
-            for tile in scratch.drain(..) {
-                all.push((out_id, tile));
+        let global_focus = self.focused_window();
+
+        for (&out_id, mon) in &self.monitors {
+            if self.focused_output == Some(out_id)
+                && let Some(spec_id) = self.active_special_workspace
+                && let Some(spec_ws) = self.workspaces.get(spec_id)
+            {
+                scratch.clear();
+                let spec_metrics = self.special_workspace_metrics(out_id);
+                let spec_focus = global_focus.filter(|w| spec_ws.elements.contains_key(w));
+                spec_ws.collect_all_windows_for_configure(spec_metrics, spec_focus, false, &mut scratch);
+                for item in scratch.drain(..) {
+                    all.push((out_id, item));
+                }
+            }
+
+            if let Some(reg_ws) = self.workspaces.get(mon.active_workspace) {
+                scratch.clear();
+                let reg_metrics =
+                    compute_output_working_metrics(mon.logical_rect, mon.scale, &self.params);
+                let reg_focus = global_focus.filter(|w| reg_ws.elements.contains_key(w));
+                let allow_scanout =
+                    self.active_special_workspace.is_none() || self.focused_output != Some(out_id);
+                reg_ws.collect_all_windows_for_configure(
+                    reg_metrics,
+                    reg_focus,
+                    allow_scanout,
+                    &mut scratch,
+                );
+                for item in scratch.drain(..) {
+                    all.push((out_id, item));
+                }
             }
         }
         all
     }
 
-    /// Predicts the initial `xdg_toplevel.configure` size `(w, h)` a new tiled window will receive.
+    /// Predicts the initial `xdg_toplevel.configure` size `(w, h)` for a new `Tiled` window.
     #[must_use]
     pub fn predict_insert_configure_size(&self, target_ws: Option<WorkspaceId>) -> (i32, i32) {
         let ws_id = self.resolve_insert_workspace_readonly(target_ws);
-        let (working_area, scale, gap_in) = self.workspace_layout_metrics(ws_id);
+        let metrics = self.workspace_metrics(ws_id);
 
         let rect = if let Some(ws_id) = ws_id
             && let Some(ws) = self.workspaces.get(ws_id)
         {
             ws.tree.predict_next_rect(
-                ws.focused_window,
-                working_area,
-                scale,
-                gap_in,
+                ws.focused_window.filter(|w| ws.tree.contains(w)),
+                metrics.working_area,
+                metrics.scale,
+                metrics.effective_half_gap_in,
                 self.params.default_split_ratio,
                 self.params.smart_split,
             )
         } else {
-            working_area
+            metrics.working_area
         };
 
-        let w = saturating_positive_dim(rect.width.round());
-        let h = saturating_positive_dim(rect.height.round());
-        (w, h)
+        (
+            saturating_positive_dim(rect.width.round()),
+            saturating_positive_dim(rect.height.round()),
+        )
+    }
+
+    /// Predicts the initial `xdg_toplevel.configure` size `(w, h)` for a new `Floating` window.
+    #[must_use]
+    pub fn predict_floating_configure_size(
+        &self,
+        info: ElementInfo,
+        explicit_size: Option<(f64, f64)>,
+        center: bool,
+        target_ws: Option<WorkspaceId>,
+    ) -> (i32, i32) {
+        let ws_id = self.resolve_insert_workspace_readonly(target_ws);
+        let metrics = self.workspace_metrics(ws_id);
+        let explicit_rect =
+            explicit_size.map(|(w, h)| LogicalRect::new(metrics.working_area.x, metrics.working_area.y, w, h));
+
+        let rect = if let Some(ws_id) = ws_id
+            && let Some(ws) = self.workspaces.get(ws_id)
+        {
+            ws.floating.predict_insert_rect(
+                info,
+                explicit_rect,
+                center,
+                metrics.output_rect,
+                metrics.working_area,
+                metrics.scale,
+            )
+        } else {
+            metrics.working_area
+        };
+
+        (
+            saturating_positive_dim(rect.width.round()),
+            saturating_positive_dim(rect.height.round()),
+        )
+    }
+
+    /// Predicts the initial `xdg_toplevel.configure` size `(w, h)` for a new `Fullscreen` window.
+    #[must_use]
+    pub fn predict_fullscreen_configure_size(&self, target_ws: Option<WorkspaceId>) -> (i32, i32) {
+        let ws_id = self.resolve_insert_workspace_readonly(target_ws);
+        let metrics = self.workspace_metrics(ws_id);
+        (
+            saturating_positive_dim(metrics.output_rect.width.round()),
+            saturating_positive_dim(metrics.output_rect.height.round()),
+        )
     }
 
     fn add_or_update_output(
@@ -321,10 +649,13 @@ impl<W: LayoutElement> Layout<W> {
             existing.scale = scale;
             existing.active_workspace
         } else {
-            let ws_id = if let Some(reclaimed) = self.detached_workspaces.pop() {
-                reclaimed
+            let ws_id = if !self.detached_workspaces.is_empty() {
+                self.detached_workspaces.remove(0)
             } else {
-                self.workspaces.insert_with_key(Workspace::new)
+                let overflow_num = u8::try_from(self.workspaces.len().saturating_add(1))
+                    .unwrap_or(u8::MAX);
+                self.workspaces
+                    .insert_with_key(|k| Workspace::new(k, WorkspaceKind::Regular(overflow_num)))
             };
             self.monitors.insert(
                 id,
@@ -333,6 +664,7 @@ impl<W: LayoutElement> Layout<W> {
                     logical_rect,
                     scale,
                     active_workspace: ws_id,
+                    previous_workspace: None,
                 },
             );
             if self.focused_output.is_none() {
@@ -342,6 +674,11 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         self.recompute_workspace(ws_id);
+        if self.focused_output == Some(id)
+            && let Some(spec_id) = self.active_special_workspace
+        {
+            self.recompute_workspace(spec_id);
+        }
     }
 
     fn remove_output(&mut self, id: OutputId) {
@@ -350,42 +687,79 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         if !self.detached_workspaces.contains(&removed.active_workspace) {
-            self.detached_workspaces.push(removed.active_workspace);
+            // Insert at front so a newly reconnected primary output reclaims the most recently active workspace.
+            self.detached_workspaces.insert(0, removed.active_workspace);
         }
 
         if self.focused_output == Some(id) {
             self.focused_output = self.monitors.keys().next().copied();
         }
+        if self.monitors.is_empty() {
+            self.active_special_workspace = None;
+        } else if let Some(spec_id) = self.active_special_workspace {
+            self.recompute_workspace(spec_id);
+        }
 
-        // Keep cached_rect valid even while parked in detached_workspaces (0-output safety).
+        // Keep geometries valid even while parked in `detached_workspaces` (0-output safety).
         self.recompute_workspace(removed.active_workspace);
     }
 
     fn insert_tiled(&mut self, window: W, info: ElementInfo, target_ws: Option<WorkspaceId>) {
-        // Architectural Invariant #2: Never allow a WindowId to exist twice anywhere in Layout.
         if self.window_workspace(&window).is_some() {
             return;
         }
-
         let ws_id = self.resolve_or_create_insert_workspace(target_ws);
-        let (working_area, scale, gap_in) = self.workspace_layout_metrics(Some(ws_id));
-        let default_ratio = self.params.default_split_ratio;
-        let smart_split = self.params.smart_split;
+        let metrics = self.workspace_metrics(Some(ws_id));
+        let params = self.params;
 
-        if let Some(ws) = self.workspaces.get_mut(ws_id)
-            && ws.tree.insert(
-                window,
-                ws.focused_window,
-                working_area,
-                default_ratio,
-                smart_split,
-            )
-        {
-            ws.elements.insert(window, info);
-            ws.focused_window = Some(window);
-            ws.tree.recompute_geometries(working_area, scale, gap_in);
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            let _ = ws.insert_tiled(window, info, metrics, &params);
         }
+        if let Some(out_id) = self.output_for_workspace(ws_id) {
+            self.focused_output = Some(out_id);
+        }
+    }
 
+    fn insert_floating(
+        &mut self,
+        window: W,
+        info: ElementInfo,
+        rect: Option<LogicalRect>,
+        center: bool,
+        target_ws: Option<WorkspaceId>,
+    ) {
+        if self.window_workspace(&window).is_some() {
+            return;
+        }
+        let ws_id = self.resolve_or_create_insert_workspace(target_ws);
+        let metrics = self.workspace_metrics(Some(ws_id));
+        let params = self.params;
+
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            let _ = ws.insert_floating(window, info, rect, center, metrics, &params);
+        }
+        if let Some(out_id) = self.output_for_workspace(ws_id) {
+            self.focused_output = Some(out_id);
+        }
+    }
+
+    fn insert_fullscreen(
+        &mut self,
+        window: W,
+        info: ElementInfo,
+        was_floating: bool,
+        target_ws: Option<WorkspaceId>,
+    ) {
+        if self.window_workspace(&window).is_some() {
+            return;
+        }
+        let ws_id = self.resolve_or_create_insert_workspace(target_ws);
+        let metrics = self.workspace_metrics(Some(ws_id));
+        let params = self.params;
+
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            let _ = ws.insert_fullscreen(window, info, was_floating, metrics, &params);
+        }
         if let Some(out_id) = self.output_for_workspace(ws_id) {
             self.focused_output = Some(out_id);
         }
@@ -395,16 +769,118 @@ impl<W: LayoutElement> Layout<W> {
         let Some(ws_id) = self.window_workspace(&window) else {
             return;
         };
-        let (working_area, scale, gap_in) = self.workspace_layout_metrics(Some(ws_id));
-
+        let metrics = self.workspace_metrics(Some(ws_id));
         if let Some(ws) = self.workspaces.get_mut(ws_id) {
-            ws.elements.swap_remove(&window);
-            let (removed, fallback) = ws.tree.remove(&window);
-            if removed {
-                if ws.focused_window == Some(window) {
-                    ws.focused_window = fallback;
-                }
-                ws.tree.recompute_geometries(working_area, scale, gap_in);
+            let _ = ws.remove_window(&window, metrics);
+        }
+    }
+
+    fn set_window_mode(&mut self, window: W, mode: TargetMode) {
+        let Some(ws_id) = self.window_workspace(&window) else {
+            return;
+        };
+        let metrics = self.workspace_metrics(Some(ws_id));
+        let params = self.params;
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            let _ = ws.set_window_mode(window, mode, metrics, &params);
+        }
+    }
+
+    fn move_floating(&mut self, window: W, new_pos: (f64, f64), snap_to_edges: bool) {
+        let Some(ws_id) = self.window_workspace(&window) else {
+            return;
+        };
+
+        // Cross-monitor drag migration: if the window is dragged onto a different monitor's
+        // territory (and is not in a special workspace), migrate it to that monitor's active workspace.
+        let is_special = self
+            .workspaces
+            .get(ws_id)
+            .is_some_and(|ws| ws.kind.is_special());
+        let mut effective_ws_id = ws_id;
+        if !is_special
+            && new_pos.0.is_finite()
+            && new_pos.1.is_finite()
+            && let Some(dest_out) = self.output_at_point(new_pos.0, new_pos.1)
+            && let Some(dest_mon) = self.monitors.get(&dest_out)
+            && dest_mon.active_workspace != ws_id
+        {
+            let dest_ws = dest_mon.active_workspace;
+            self.move_window_to_workspace(window, WorkspaceTarget::Id(dest_ws), false);
+            self.focused_output = Some(dest_out);
+            effective_ws_id = dest_ws;
+        }
+
+        let metrics = self.workspace_metrics(Some(effective_ws_id));
+        let gaps_in = self.params.gaps_in;
+        let border_width = self.params.border_width;
+        if let Some(ws) = self.workspaces.get_mut(effective_ws_id) {
+            let _ = ws.floating.move_window(
+                window,
+                new_pos,
+                snap_to_edges,
+                metrics.output_rect,
+                metrics.working_area,
+                metrics.scale,
+                gaps_in,
+                border_width,
+            );
+            let _ = ws.floating.raise(window);
+            ws.focused_window = Some(window);
+        }
+    }
+
+    fn resize_floating(
+        &mut self,
+        window: W,
+        initial_rect: LogicalRect,
+        edges: ResizeEdge,
+        dx: f64,
+        dy: f64,
+    ) {
+        let Some(ws_id) = self.window_workspace(&window) else {
+            return;
+        };
+        let metrics = self.workspace_metrics(Some(ws_id));
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            let constraints = ws
+                .elements
+                .get(&window)
+                .map(|i| i.constraints)
+                .unwrap_or_default();
+            let _ = ws.floating.resize_window(
+                window,
+                initial_rect,
+                edges,
+                dx,
+                dy,
+                constraints,
+                metrics.output_rect,
+                metrics.scale,
+            );
+        }
+    }
+
+    fn swap_tiled_windows(&mut self, win_a: W, win_b: W) {
+        if win_a == win_b {
+            return;
+        }
+        let Some(ws_a) = self.window_workspace(&win_a) else {
+            return;
+        };
+        let Some(ws_b) = self.window_workspace(&win_b) else {
+            return;
+        };
+        if ws_a == ws_b {
+            let metrics = self.workspace_metrics(Some(ws_a));
+            if let Some(ws) = self.workspaces.get_mut(ws_a)
+                && ws.tree.swap_windows(win_a, win_b)
+            {
+                ws.tree.recompute_geometries(
+                    metrics.working_area,
+                    metrics.scale,
+                    metrics.effective_half_gap_in,
+                );
             }
         }
     }
@@ -414,14 +890,29 @@ impl<W: LayoutElement> Layout<W> {
             return;
         };
         if let Some(ws) = self.workspaces.get_mut(ws_id) {
-            ws.focused_window = Some(window);
+            let _ = ws.focus_window(window);
         }
         if let Some(out_id) = self.output_for_workspace(ws_id) {
             self.focused_output = Some(out_id);
+            // Clicking a window on the underlying regular workspace dismisses an empty/unfocused special overlay.
+            if self.active_special_workspace.is_some()
+                && self.active_special_workspace != Some(ws_id)
+            {
+                self.active_special_workspace = None;
+            }
         }
     }
 
     fn focus_direction(&mut self, dir: Direction) {
+        if let Some(spec_id) = self.active_special_workspace {
+            if let Some(ws) = self.workspaces.get_mut(spec_id)
+                && let Some(next) = ws.find_directional_focus(dir)
+            {
+                let _ = ws.focus_window(next);
+            }
+            return;
+        }
+
         let Some(curr_out_id) = self.focused_output else {
             return;
         };
@@ -431,40 +922,46 @@ impl<W: LayoutElement> Layout<W> {
         let ws_id = curr_mon.active_workspace;
 
         if let Some(ws) = self.workspaces.get_mut(ws_id)
-            && let Some(src_win) = ws.focused_window
-            && let Some(neighbor) = ws.tree.find_directional_neighbor(src_win, dir)
+            && let Some(neighbor) = ws.find_directional_focus(dir)
         {
-            ws.focused_window = Some(neighbor);
+            let _ = ws.focus_window(neighbor);
             return;
         }
 
-        // Cross-monitor focus jump when no candidate exists on the current output.
         if let Some(next_out) = self.find_neighbor_output(curr_out_id, dir) {
             self.focused_output = Some(next_out);
         }
     }
 
     fn swap_direction(&mut self, dir: Direction) {
-        let Some(curr_out_id) = self.focused_output else {
+        let active_ws_id = if let Some(spec_id) = self.active_special_workspace {
+            spec_id
+        } else if let Some(curr_out_id) = self.focused_output
+            && let Some(curr_mon) = self.monitors.get(&curr_out_id)
+        {
+            curr_mon.active_workspace
+        } else {
             return;
         };
-        let Some(curr_mon) = self.monitors.get(&curr_out_id) else {
-            return;
-        };
-        let ws_id = curr_mon.active_workspace;
-        let (working_area, scale, gap_in) = self.workspace_layout_metrics(Some(ws_id));
 
-        if let Some(ws) = self.workspaces.get_mut(ws_id)
+        let metrics = self.workspace_metrics(Some(active_ws_id));
+        if let Some(ws) = self.workspaces.get_mut(active_ws_id)
             && let Some(src_win) = ws.focused_window
             && let Some(neighbor) = ws.tree.find_directional_neighbor(src_win, dir)
             && ws.tree.swap_windows(src_win, neighbor)
         {
-            ws.tree.recompute_geometries(working_area, scale, gap_in);
+            ws.tree.recompute_geometries(
+                metrics.working_area,
+                metrics.scale,
+                metrics.effective_half_gap_in,
+            );
         }
     }
 
     fn resize_active(&mut self, dx: f64, dy: f64) {
-        let ws_id = if let Some(out_id) = self.focused_output
+        let ws_id = if let Some(spec_id) = self.active_special_workspace {
+            spec_id
+        } else if let Some(out_id) = self.focused_output
             && let Some(mon) = self.monitors.get(&out_id)
         {
             mon.active_workspace
@@ -474,21 +971,191 @@ impl<W: LayoutElement> Layout<W> {
             return;
         };
 
-        let (working_area, scale, gap_in) = self.workspace_layout_metrics(Some(ws_id));
+        let metrics = self.workspace_metrics(Some(ws_id));
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            let _ = ws.resize_active(dx, dy, metrics);
+        }
+    }
 
-        if let Some(ws) = self.workspaces.get_mut(ws_id)
-            && let Some(active_win) = ws.focused_window
-        {
-            let changed_x = ws
-                .tree
-                .resize_from_leaf(active_win, SplitAxis::Horizontal, dx);
-            let changed_y = ws
-                .tree
-                .resize_from_leaf(active_win, SplitAxis::Vertical, dy);
-            if changed_x || changed_y {
-                ws.tree.recompute_geometries(working_area, scale, gap_in);
+    fn switch_workspace(&mut self, output: Option<OutputId>, index: u8) {
+        let clamped_idx = index.clamp(1, NUM_REGULAR_WORKSPACES);
+        let target_ws = self.ensure_workspace_target(&WorkspaceTarget::Number(clamped_idx));
+
+        // Dismiss special scratchpad overlay when explicitly switching numbered workspaces.
+        self.active_special_workspace = None;
+
+        let Some(target_out) = output
+            .filter(|id| self.monitors.contains_key(id))
+            .or(self.focused_output)
+            .or_else(|| self.monitors.keys().next().copied())
+        else {
+            // 0-output mode: promote `target_ws` to the head of `detached_workspaces`.
+            self.detached_workspaces.retain(|&id| id != target_ws);
+            self.detached_workspaces.insert(0, target_ws);
+            return;
+        };
+
+        self.focused_output = Some(target_out);
+
+        let Some(curr_ws) = self.monitors.get(&target_out).map(|m| m.active_workspace) else {
+            return;
+        };
+
+        if curr_ws == target_ws {
+            if self.params.workspace_auto_back_and_forth
+                && let Some(prev_ws) = self
+                    .monitors
+                    .get(&target_out)
+                    .and_then(|m| m.previous_workspace)
+                && prev_ws != curr_ws
+                && self.detached_workspaces.contains(&prev_ws)
+            {
+                self.detached_workspaces.retain(|&id| id != prev_ws);
+                self.detached_workspaces.push(curr_ws);
+                if let Some(mon) = self.monitors.get_mut(&target_out) {
+                    mon.previous_workspace = Some(curr_ws);
+                    mon.active_workspace = prev_ws;
+                }
+                self.recompute_workspace(prev_ws);
+                self.recompute_workspace(curr_ws);
+            }
+            return;
+        }
+
+        // Case A: `target_ws` is currently active on another monitor -> swap workspaces cleanly
+        // and recalculate both on their new mixed-DPI output scales!
+        if let Some(other_out) = self.output_for_workspace(target_ws) {
+            if let Some(mon_a) = self.monitors.get_mut(&target_out) {
+                mon_a.previous_workspace = Some(curr_ws);
+                mon_a.active_workspace = target_ws;
+            }
+            if let Some(mon_b) = self.monitors.get_mut(&other_out) {
+                mon_b.previous_workspace = Some(target_ws);
+                mon_b.active_workspace = curr_ws;
+            }
+            self.recompute_workspace(target_ws);
+            self.recompute_workspace(curr_ws);
+            return;
+        }
+
+        // Case B: `target_ws` is parked in `detached_workspaces`.
+        self.detached_workspaces.retain(|&id| id != target_ws);
+        if !self.detached_workspaces.contains(&curr_ws) {
+            self.detached_workspaces.push(curr_ws);
+        }
+        if let Some(mon) = self.monitors.get_mut(&target_out) {
+            mon.previous_workspace = Some(curr_ws);
+            mon.active_workspace = target_ws;
+        }
+        self.recompute_workspace(target_ws);
+        self.recompute_workspace(curr_ws);
+    }
+
+    fn move_window_to_workspace(&mut self, window: W, target: WorkspaceTarget, follow: bool) {
+        let Some(src_ws_id) = self.window_workspace(&window) else {
+            return;
+        };
+        let dst_ws_id = self.ensure_workspace_target(&target);
+
+        if src_ws_id == dst_ws_id {
+            if follow {
+                self.follow_workspace_target(dst_ws_id, window);
+            }
+            return;
+        }
+
+        let src_metrics = self.workspace_metrics(Some(src_ws_id));
+        let Some((info, placement, saved_local_rect)) = self
+            .workspaces
+            .get_mut(src_ws_id)
+            .and_then(|ws| ws.remove_window(&window, src_metrics))
+        else {
+            return;
+        };
+
+        let dst_metrics = self.workspace_metrics(Some(dst_ws_id));
+        let params = self.params;
+        if let Some(dst_ws) = self.workspaces.get_mut(dst_ws_id) {
+            match placement {
+                WindowPlacement::Tiled => {
+                    let _ = dst_ws.insert_tiled(window, info, dst_metrics, &params);
+                }
+                WindowPlacement::Floating => {
+                    if let Some(local_rect) = saved_local_rect {
+                        dst_ws.unfullscreen_existing(dst_metrics, &params);
+                        if dst_ws.floating.insert_with_local_rect(
+                            window,
+                            info,
+                            local_rect,
+                            dst_metrics.output_rect,
+                            dst_metrics.working_area,
+                            dst_metrics.scale,
+                        ) {
+                            dst_ws.elements.insert(window, info);
+                            dst_ws.focused_window = Some(window);
+                        }
+                    } else {
+                        let _ =
+                            dst_ws.insert_floating(window, info, None, true, dst_metrics, &params);
+                    }
+                }
+                WindowPlacement::Fullscreen { was_floating } => {
+                    let _ =
+                        dst_ws.insert_fullscreen(window, info, was_floating, dst_metrics, &params);
+                }
             }
         }
+
+        if follow {
+            self.follow_workspace_target(dst_ws_id, window);
+        }
+    }
+
+    fn follow_workspace_target(&mut self, dst_ws_id: WorkspaceId, window: W) {
+        let Some(kind) = self.workspaces.get(dst_ws_id).map(|ws| ws.kind.clone()) else {
+            return;
+        };
+        match kind {
+            WorkspaceKind::Special(_) => {
+                if !self.monitors.is_empty() {
+                    self.active_special_workspace = Some(dst_ws_id);
+                    self.recompute_workspace(dst_ws_id);
+                }
+            }
+            WorkspaceKind::Regular(num) => {
+                if let Some(out_id) = self.output_for_workspace(dst_ws_id) {
+                    self.focused_output = Some(out_id);
+                    self.active_special_workspace = None;
+                } else {
+                    self.switch_workspace(None, num);
+                }
+            }
+        }
+        if let Some(ws) = self.workspaces.get_mut(dst_ws_id) {
+            let _ = ws.focus_window(window);
+        }
+    }
+
+    fn toggle_special_workspace(&mut self, raw_name: &str) {
+        let spec_id = self.ensure_special_workspace(raw_name);
+        if self.active_special_workspace == Some(spec_id) {
+            self.active_special_workspace = None;
+        } else if !self.monitors.is_empty() {
+            self.active_special_workspace = Some(spec_id);
+            self.recompute_workspace(spec_id);
+        }
+    }
+
+    fn ensure_special_workspace(&mut self, raw_name: &str) -> WorkspaceId {
+        let clean = normalize_special_name(raw_name);
+        if let Some(&id) = self.special_workspaces.get(&clean) {
+            return id;
+        }
+        let id = self
+            .workspaces
+            .insert_with_key(|k| Workspace::new(k, WorkspaceKind::Special(clean.clone())));
+        self.special_workspaces.insert(clean, id);
+        id
     }
 
     fn resolve_insert_workspace_readonly(
@@ -499,6 +1166,11 @@ impl<W: LayoutElement> Layout<W> {
             && self.workspaces.contains_key(ws_id)
         {
             return Some(ws_id);
+        }
+        if let Some(spec_id) = self.active_special_workspace
+            && self.workspaces.contains_key(spec_id)
+        {
+            return Some(spec_id);
         }
         if let Some(out_id) = self.focused_output
             && let Some(mon) = self.monitors.get(&out_id)
@@ -518,7 +1190,9 @@ impl<W: LayoutElement> Layout<W> {
         if let Some(ws_id) = self.resolve_insert_workspace_readonly(target_ws) {
             return ws_id;
         }
-        let ws_id = self.workspaces.insert_with_key(Workspace::new);
+        let ws_id = self
+            .workspaces
+            .insert_with_key(|k| Workspace::new(k, WorkspaceKind::Regular(1)));
         self.detached_workspaces.push(ws_id);
         ws_id
     }
@@ -529,40 +1203,95 @@ impl<W: LayoutElement> Layout<W> {
             .find_map(|(&out_id, mon)| (mon.active_workspace == ws_id).then_some(out_id))
     }
 
-    fn workspace_layout_metrics(
-        &self,
-        ws_id: Option<WorkspaceId>,
-    ) -> (LogicalRect, OutputScale, f64) {
-        if let Some(ws_id) = ws_id
-            && let Some(out_id) = self.output_for_workspace(ws_id)
-            && let Some(mon) = self.monitors.get(&out_id)
+    fn output_at_point(&self, x: f64, y: f64) -> Option<OutputId> {
+        self.monitors
+            .iter()
+            .find_map(|(&out_id, mon)| mon.logical_rect.contains_point(x, y).then_some(out_id))
+    }
+
+    fn special_workspace_metrics(&self, out_id: OutputId) -> WorkspaceMetrics {
+        let Some(mon) = self.monitors.get(&out_id) else {
+            return compute_output_working_metrics(
+                DETACHED_FALLBACK_RECT,
+                OutputScale::default(),
+                &self.params,
+            );
+        };
+        let base = compute_output_working_metrics(mon.logical_rect, mon.scale, &self.params);
+        // Inset special scratchpad working area by 5% on each side so the dimmed regular
+        // workspace backdrop (`dim_special = 0.25`) frames the overlay cleanly.
+        let inset_x = snap_to_physical_grid(base.working_area.width * 0.05, mon.scale);
+        let inset_y = snap_to_physical_grid(base.working_area.height * 0.05, mon.scale);
+        let min_unit = mon.scale.min_logical_unit();
+        let spec_work = if base.working_area.width > 2.0 * inset_x + 64.0
+            && base.working_area.height > 2.0 * inset_y + 48.0
         {
-            return compute_output_working_metrics(mon.logical_rect, mon.scale, &self.params);
+            LogicalRect::new(
+                base.working_area.x + inset_x,
+                base.working_area.y + inset_y,
+                base.working_area.width - 2.0 * inset_x,
+                base.working_area.height - 2.0 * inset_y,
+            )
+            .snap_edges(mon.scale, (min_unit, min_unit))
+        } else {
+            base.working_area
+        };
+
+        WorkspaceMetrics {
+            output_rect: base.output_rect,
+            working_area: spec_work,
+            scale: base.scale,
+            effective_half_gap_in: base.effective_half_gap_in,
+        }
+    }
+
+    fn workspace_metrics(&self, ws_id: Option<WorkspaceId>) -> WorkspaceMetrics {
+        if let Some(ws_id) = ws_id {
+            if self
+                .workspaces
+                .get(ws_id)
+                .is_some_and(|ws| ws.kind.is_special())
+                && let Some(out_id) = self
+                    .focused_output
+                    .or_else(|| self.monitors.keys().next().copied())
+            {
+                return self.special_workspace_metrics(out_id);
+            }
+            if let Some(out_id) = self.output_for_workspace(ws_id)
+                && let Some(mon) = self.monitors.get(&out_id)
+            {
+                return compute_output_working_metrics(mon.logical_rect, mon.scale, &self.params);
+            }
         }
         compute_output_working_metrics(DETACHED_FALLBACK_RECT, OutputScale::default(), &self.params)
     }
 
     fn recompute_workspace(&mut self, ws_id: WorkspaceId) {
-        let (working_area, scale, gap_in) = self.workspace_layout_metrics(Some(ws_id));
+        let metrics = self.workspace_metrics(Some(ws_id));
         if let Some(ws) = self.workspaces.get_mut(ws_id) {
-            ws.tree.recompute_geometries(working_area, scale, gap_in);
+            ws.recompute_geometries(metrics);
+        }
+    }
+
+    fn recompute_all_workspaces(&mut self) {
+        let ids: Vec<WorkspaceId> = self.workspaces.keys().collect();
+        for ws_id in ids {
+            self.recompute_workspace(ws_id);
         }
     }
 
     fn find_neighbor_output(&self, src_out_id: OutputId, dir: Direction) -> Option<OutputId> {
         let src_mon = self.monitors.get(&src_out_id)?;
-        let src_rect = src_mon.logical_rect;
-        let src_cx = src_rect.x + src_rect.width * 0.5;
-        let src_cy = src_rect.y + src_rect.height * 0.5;
+        let (src_cx, src_cy) = src_mon.logical_rect.center();
 
         let mut best: Option<(OutputId, f64)> = None;
         for (&cand_id, cand_mon) in &self.monitors {
             if cand_id == src_out_id {
                 continue;
             }
-            let r = cand_mon.logical_rect;
-            let dx = (r.x + r.width * 0.5) - src_cx;
-            let dy = (r.y + r.height * 0.5) - src_cy;
+            let (cand_cx, cand_cy) = cand_mon.logical_rect.center();
+            let dx = cand_cx - src_cx;
+            let dy = cand_cy - src_cy;
 
             let (primary, orthogonal) = match dir {
                 Direction::Left => (-dx, dy.abs()),
@@ -583,13 +1312,14 @@ impl<W: LayoutElement> Layout<W> {
     }
 }
 
-/// Computes the physical-grid-snapped working area and effective inner half-gap for an output.
-fn compute_output_working_metrics(
+/// Computes the physical-grid-snapped output bounds, working area, and effective inner half-gap.
+#[must_use]
+pub fn compute_output_working_metrics(
     output_rect: LogicalRect,
     scale: OutputScale,
     params: &LayoutParams,
-) -> (LogicalRect, OutputScale, f64) {
-    let min_unit = (1.0 / scale.as_f64()).max(1e-3);
+) -> WorkspaceMetrics {
+    let min_unit = scale.min_logical_unit();
     let safe_x = if output_rect.x.is_finite() {
         output_rect.x
     } else {
@@ -610,17 +1340,11 @@ fn compute_output_working_metrics(
     } else {
         min_unit
     };
+    let safe_out =
+        LogicalRect::new(safe_x, safe_y, safe_w, safe_h).snap_edges(scale, (min_unit, min_unit));
 
-    let border_s = if params.border_width.is_finite() && params.border_width > 0.0 {
-        snap_to_physical_grid(params.border_width, scale).max(min_unit)
-    } else {
-        0.0
-    };
-    let gap_out_s = if params.gaps_out.is_finite() && params.gaps_out > 0.0 {
-        snap_to_physical_grid(params.gaps_out, scale)
-    } else {
-        0.0
-    };
+    let border_s = snap_border_width(params.border_width, scale);
+    let gap_out_s = snap_gap(params.gaps_out, scale);
     let gap_in_raw = if params.gaps_in.is_finite() && params.gaps_in > 0.0 {
         params.gaps_in
     } else {
@@ -628,22 +1352,40 @@ fn compute_output_working_metrics(
     };
 
     let outer_inset = gap_out_s + border_s;
-    let (work_x, work_w) = if safe_w > 2.0 * outer_inset + min_unit {
-        (safe_x + outer_inset, safe_w - 2.0 * outer_inset)
+    let (work_x, work_w) = if safe_out.width > 2.0 * outer_inset + min_unit {
+        (safe_out.x + outer_inset, safe_out.width - 2.0 * outer_inset)
     } else {
-        (safe_x, safe_w)
+        (safe_out.x, safe_out.width)
     };
-    let (work_y, work_h) = if safe_h > 2.0 * outer_inset + min_unit {
-        (safe_y + outer_inset, safe_h - 2.0 * outer_inset)
+    let (work_y, work_h) = if safe_out.height > 2.0 * outer_inset + min_unit {
+        (
+            safe_out.y + outer_inset,
+            safe_out.height - 2.0 * outer_inset,
+        )
     } else {
-        (safe_y, safe_h)
+        (safe_out.y, safe_out.height)
     };
 
     let snapped_area =
         LogicalRect::new(work_x, work_y, work_w, work_h).snap_edges(scale, (min_unit, min_unit));
     let effective_half_gap_in = snap_to_physical_grid(gap_in_raw + border_s, scale);
 
-    (snapped_area, scale, effective_half_gap_in)
+    WorkspaceMetrics {
+        output_rect: safe_out,
+        working_area: snapped_area,
+        scale,
+        effective_half_gap_in,
+    }
+}
+
+fn normalize_special_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("special:").unwrap_or(trimmed).trim();
+    if stripped.is_empty() {
+        String::from("scratch")
+    } else {
+        String::from(stripped)
+    }
 }
 
 #[inline]

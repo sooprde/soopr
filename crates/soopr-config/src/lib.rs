@@ -1,19 +1,299 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use serde::{Deserialize, Serialize};
+pub mod edit;
+pub mod keybind;
+pub mod schema;
+pub mod watcher;
 
-/// Root compositor configuration container (Milestone 0 bootstrap; full TOML schema in M2).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SooprConfig {
-    /// Solid background fallback color in `[r, g, b, a]` linear/sRGB `[0.0, 1.0]`.
-    pub background_color: [f32; 4],
-}
+pub use edit::{persist_dotted_key_atomic, set_dotted_key_preserving_format};
+pub use keybind::{
+    BindAction, BindFlags, CompiledKeymap, KeyLookupQuery, KeyTrigger, KeybindConfigEntry,
+    KeybindParseError, ModifiersMask, MouseBindConfigEntry, MouseButtonTrigger,
+};
+pub use schema::{
+    AnimationsConfig, AutostartConfig, BlurConfig, ConfigError, DecorationConfig, DwindleConfig,
+    FollowMouseMode, GeneralConfig, InputConfig, LayerRuleConfigEntry, MAX_INCLUDE_DEPTH,
+    OutputConfigEntry, ShadowConfig, SooprConfig, ValidatedConfig, VrrPolicy,
+    WindowRuleConfigEntry, default_config_path, load_and_validate_config, parse_and_validate_str,
+};
+pub use watcher::{ConfigWatchEvent, ConfigWatcher, WATCHER_DEBOUNCE_DURATION};
 
-impl Default for SooprConfig {
-    fn default() -> Self {
-        Self {
-            background_color: [0.09, 0.09, 0.12, 1.0],
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::mpsc,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    use super::{
+        ConfigError, ConfigWatchEvent, ConfigWatcher, MAX_INCLUDE_DEPTH, load_and_validate_config,
+        parse_and_validate_str, set_dotted_key_preserving_format,
+    };
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "soopr-config-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn full_spec_example_soopr_toml_parses_cleanly() {
+        let dir = unique_temp_dir("spec-example");
+        let mon_path = dir.join("local-monitors.toml");
+        let root_path = dir.join("soopr.toml");
+
+        assert!(
+            fs::write(
+                &mon_path,
+                r#"
+[[output]]
+match_name = "HDMI-A-1"
+mode = "preferred"
+scale = 1.25
+position = [1920, 0]
+"#,
+            )
+            .is_ok()
+        );
+
+        let sample = r#"
+include = ["local-monitors.toml"]
+
+[general]
+layout = "dwindle"
+gaps_in = 5.0
+gaps_out = 10.0
+border_width = 2.0
+border_angle_deg = 45.0
+vrr = "on-demand"
+
+[dwindle]
+smart_split = true
+preserve_split = true
+default_split_ratio = 0.50
+
+[decoration]
+corner_radius = 10.0
+dim_special = 0.25
+
+[decoration.shadow]
+enabled = true
+radius = 18.0
+spread = 2.0
+offset = [0.0, 4.0]
+opacity_active = 0.45
+opacity_inactive = 0.22
+
+[decoration.blur]
+enabled = true
+default_window_mode = "xray"
+passes = 99
+offset = 3.0
+noise = 0.02
+saturation = 1.35
+xray_animated_policy = "throttle-30fps"
+
+[input]
+kb_layout = "us"
+kb_options = "caps:escape"
+repeat_delay_ms = 220
+repeat_rate_hz = 35
+follow_mouse = "hover"
+
+[[output]]
+match_name = "eDP-1"
+mode = "preferred"
+scale = 1.5
+position = [0, 0]
+
+[[window_rule]]
+match_app_id = "^(org\\.pulseaudio\\.pavucontrol|nm-connection-editor)$"
+float = true
+center = true
+size = [820, 560]
+blur = "live"
+
+[[window_rule]]
+match_app_id = "^(kitty|foot)$"
+opacity = { active = 0.92, inactive = 0.86 }
+blur = "xray"
+
+[[layer_rule]]
+match_namespace = "^(waybar|fuzzel)$"
+blur = "live"
+ignore_alpha = 0.20
+geometry_corner_radius = 10.0
+
+[[bind]]
+mods = ["SUPER"]
+key = "Return"
+action = { spawn = ["kitty"] }
+
+[[bind]]
+mods = ["SUPER"]
+key = "q"
+action = "close_active"
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "Space"
+action = "toggle_floating"
+
+[[bind]]
+mods = ["SUPER"]
+key = "s"
+action = { toggle_special = "scratch" }
+
+[[bindl]]
+mods = []
+key = "XF86AudioMute"
+action = { spawn = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"] }
+
+[[bindm]]
+mods = ["SUPER"]
+button = "left"
+action = "move_window"
+
+[[bindm]]
+mods = ["SUPER"]
+button = "right"
+action = "resize_window"
+"#;
+
+        assert!(fs::write(&root_path, sample).is_ok());
+
+        let loaded = load_and_validate_config(&root_path);
+        assert!(loaded.is_ok(), "expected Ok, got: {loaded:?}");
+        if let Ok(validated) = loaded {
+            // `passes = 99` automatically clamped to safe ceiling `8`.
+            assert_eq!(validated.config.decoration.blur.passes, 8);
+            // Merged outputs from `local-monitors.toml` + `soopr.toml`.
+            assert_eq!(validated.config.output.len(), 2);
+            assert_eq!(validated.rules.window_rule_count(), 2);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn include_depth_limit_4_and_cycle_detection_enforced() {
+        let dir = unique_temp_dir("include-depth");
+        // Chain: f0 -> f1 -> f2 -> f3 -> f4 -> f5 (depth 5 > MAX_INCLUDE_DEPTH 4)
+        for d in 0..=5 {
+            let path = dir.join(format!("f{d}.toml"));
+            let content = if d < 5 {
+                format!("include = [\"f{}.toml\"]\n[general]\ngaps_in = {d}.0\n", d + 1)
+            } else {
+                String::from("[general]\ngaps_in = 5.0\n")
+            };
+            assert!(fs::write(path, content).is_ok());
+        }
+
+        // f1 -> f2 -> f3 -> f4 -> f5 has max depth 4 => MUST SUCCEED.
+        let ok_res = load_and_validate_config(&dir.join("f1.toml"));
+        assert!(ok_res.is_ok());
+
+        // f0 -> ... -> f5 reaches depth 5 => MUST FAIL with IncludeDepthExceeded.
+        let err_res = load_and_validate_config(&dir.join("f0.toml"));
+        assert!(matches!(
+            err_res,
+            Err(ConfigError::IncludeDepthExceeded {
+                max_depth: MAX_INCLUDE_DEPTH,
+                ..
+            })
+        ));
+
+        // Circular symlink/include: a.toml -> b.toml -> a.toml => MUST FAIL with IncludeCycle.
+        assert!(fs::write(dir.join("a.toml"), "include = [\"b.toml\"]\n").is_ok());
+        assert!(fs::write(dir.join("b.toml"), "include = [\"a.toml\"]\n").is_ok());
+        let cycle_res = load_and_validate_config(&dir.join("a.toml"));
+        assert!(matches!(cycle_res, Err(ConfigError::IncludeCycle { .. })));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_preserving_toml_edit_retains_user_comments() {
+        let orig = "# Top user comment\n[general]\ngaps_in = 5.0 # inline note\ngaps_out = 10.0\n";
+        let edited = set_dotted_key_preserving_format(orig, "general.gaps_in", "14.0");
+        assert!(edited.is_ok());
+        if let Ok(text) = edited {
+            assert!(text.contains("# Top user comment"));
+            assert!(text.contains("# inline note"));
+            assert!(text.contains("gaps_in = 14.0"));
+        }
+    }
+
+    #[test]
+    fn syntax_error_reports_accurate_line_and_column() {
+        let broken = "[general]\ngaps_in = 5.0\ninvalid_toml = [[[\n";
+        let res = parse_and_validate_str(broken, std::path::Path::new("soopr.toml"));
+        match res {
+            Err(ConfigError::TomlSyntax { line, column, .. }) => {
+                assert_eq!(line, 3);
+                assert!(column >= 1);
+            }
+            other => panic!("expected TomlSyntax error with line 3, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parent_dir_watcher_catches_atomic_mv_and_rejects_corrupt_toml() {
+        let dir = unique_temp_dir("watcher-mv");
+        let root_path = dir.join("soopr.toml");
+        assert!(fs::write(&root_path, "[general]\ngaps_in = 5.0\n").is_ok());
+
+        let (tx, rx) = mpsc::channel::<ConfigWatchEvent>();
+        let watcher = ConfigWatcher::start(root_path.clone(), &[], move |evt| {
+            let _ = tx.send(evt);
+        });
+        assert!(watcher.is_ok());
+        let _keep_alive = watcher;
+
+        // 1. Simulate Vim/Neovim or `mv` atomic inode replacement (`write .bak` -> `rename`).
+        let staging = std::env::temp_dir().join(format!(
+            "soopr-atomic-staging-{}.toml",
+            std::process::id()
+        ));
+        assert!(fs::write(&staging, "[general]\ngaps_in = 14.0\n").is_ok());
+        assert!(fs::rename(&staging, &root_path).is_ok());
+
+        let first_evt = rx.recv_timeout(Duration::from_secs(3));
+        assert!(first_evt.is_ok(), "timed out waiting for atomic mv reload");
+        if let Ok(ConfigWatchEvent::Reloaded(validated)) = first_evt {
+            assert!((validated.config.general.gaps_in - 14.0).abs() < 1e-9);
+        } else {
+            panic!("expected Reloaded event after atomic rename, got: {first_evt:?}");
+        }
+
+        // 2. Inject broken TOML syntax -> watcher emits ReloadFailed with line/column.
+        assert!(
+            fs::write(
+                &root_path,
+                "[general]\ngaps_in = 14.0\ninvalid_toml = [[[\n"
+            )
+            .is_ok()
+        );
+        let second_evt = rx.recv_timeout(Duration::from_secs(3));
+        assert!(second_evt.is_ok(), "timed out waiting for corrupt TOML rejection");
+        match second_evt {
+            Ok(ConfigWatchEvent::ReloadFailed(err)) => {
+                assert_eq!(err.line(), Some(3));
+                assert!(err.column().is_some());
+            }
+            other => panic!("expected ReloadFailed event, got: {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

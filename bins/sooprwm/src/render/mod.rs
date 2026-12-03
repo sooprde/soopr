@@ -19,9 +19,13 @@ use smithay::{
     },
     input::pointer::{CursorImageAttributes, CursorImageStatus},
     utils::{IsAlive, Logical, Physical, Point, Scale, Size},
-    wayland::{compositor, shell::xdg::SurfaceCachedState},
+    wayland::{compositor, fractional_scale, shell::xdg::SurfaceCachedState},
 };
-use soopr_core::{geometry::snap_to_physical_grid, id::OutputId};
+use soopr_core::{
+    geometry::{OutputScale, snap_border_width},
+    id::{OutputId, WindowId},
+    layout::{PositionedWindow, WindowPlacement},
+};
 
 use crate::state::{CoreState, OutputRuntime};
 
@@ -48,7 +52,7 @@ pub fn build_output_render_elements(
     core: &mut CoreState,
     output_id: OutputId,
 ) {
-    // Reset stale client cursor surfaces before borrowing `outputs`.
+    // Reset stale client cursor or DnD icon surfaces before borrowing `outputs`.
     if let CursorImageStatus::Surface(ref surf) = core.cursor_status
         && !surf.alive()
     {
@@ -60,17 +64,20 @@ pub fn build_output_render_elements(
         core.dnd_icon = None;
     }
 
+    let is_special_open = core.layout.is_special_active_on_output(output_id);
+    let dim_special_alpha = core.config.decoration.dim_special;
+
     let Some(out_rt) = core.outputs.get_mut(output_id) else {
         return;
     };
 
     out_rt.render_elements_scratch.clear();
     core.layout
-        .tiles_for_output_into(output_id, &mut out_rt.tiles_scratch);
+        .visible_windows_for_output_into(output_id, &mut out_rt.windows_scratch);
 
     let frac_scale = out_rt.output.current_scale().fractional_scale();
     let scale = Scale::from(frac_scale);
-    let output_scale = soopr_core::geometry::OutputScale::new(frac_scale);
+    let output_scale = OutputScale::new(frac_scale);
     let output_loc = out_rt.output.current_location().to_f64();
     let pointer_loc = core.pointer.current_location();
 
@@ -112,9 +119,95 @@ pub fn build_output_render_elements(
         out_rt.render_elements_scratch.extend(dnd_elems);
     }
 
-    // 3. Popups belonging to mapped windows on this output (rendered above all tiled windows).
-    for tile in &out_rt.tiles_scratch {
-        let Some(win) = core.windows.get(tile.window) else {
+    let snapped_border = snap_border_width(core.layout.params.border_width, output_scale);
+    let active_color = core.active_theme.active_border_start_srgb;
+    let inactive_color = core.active_theme.inactive_border_srgb;
+    let urgent_color = core.active_theme.urgent_border_srgb;
+
+    // 3. Special / Scratchpad overlay workspace (when open on this output) + single-quad `dim_special` backdrop!
+    if is_special_open {
+        push_group_popups(
+            renderer,
+            &core.windows,
+            &out_rt.windows_scratch,
+            true,
+            output_loc,
+            scale,
+            &mut out_rt.render_elements_scratch,
+        );
+        push_group_windows(
+            renderer,
+            &mut core.windows,
+            &core.rule_overrides,
+            &out_rt.windows_scratch,
+            true,
+            snapped_border,
+            (active_color, inactive_color, urgent_color),
+            output_loc,
+            scale,
+            &mut out_rt.render_elements_scratch,
+        );
+
+        if dim_special_alpha > 0.001
+            && let Some(mon) = core.layout.monitors.get(&output_id)
+        {
+            let dim_w = (mon.logical_rect.width.round() as i32).max(1);
+            let dim_h = (mon.logical_rect.height.round() as i32).max(1);
+            // Premultiplied black backdrop `[0, 0, 0, dim_special]`: 1 draw call, 0 FBO (`02_WM_SPEC.md` §1.4).
+            out_rt
+                .special_dim_buffer
+                .update(Size::from((dim_w, dim_h)), [0.0, 0.0, 0.0, dim_special_alpha]);
+            let dim_elem = SolidColorRenderElement::from_buffer(
+                &out_rt.special_dim_buffer,
+                Point::<i32, Physical>::from((0, 0)),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            );
+            out_rt
+                .render_elements_scratch
+                .push(SooprRenderElement::from(dim_elem));
+        }
+    }
+
+    // 4. Regular workspace popups & windows (`Fullscreen` without border, or `Floating` above `Tiled`).
+    push_group_popups(
+        renderer,
+        &core.windows,
+        &out_rt.windows_scratch,
+        false,
+        output_loc,
+        scale,
+        &mut out_rt.render_elements_scratch,
+    );
+    push_group_windows(
+        renderer,
+        &mut core.windows,
+        &core.rule_overrides,
+        &out_rt.windows_scratch,
+        false,
+        snapped_border,
+        (active_color, inactive_color, urgent_color),
+        output_loc,
+        scale,
+        &mut out_rt.render_elements_scratch,
+    );
+}
+
+fn push_group_popups(
+    renderer: &mut GlesRenderer,
+    windows: &slotmap::SlotMap<WindowId, crate::state::WindowCore>,
+    visible: &[PositionedWindow<WindowId>],
+    special_pass: bool,
+    output_loc: Point<f64, Logical>,
+    scale: Scale<f64>,
+    out: &mut Vec<SooprRenderElement<GlesRenderer>>,
+) {
+    for item in visible {
+        if item.is_in_special_workspace != special_pass {
+            continue;
+        }
+        let Some(win) = windows.get(item.window) else {
             continue;
         };
         if !win.is_mapped || !win.toplevel.alive() {
@@ -128,8 +221,8 @@ pub fn build_output_render_elements(
             }
             let popup_geo = popup.geometry();
             let popup_logical = Point::<f64, Logical>::from((
-                tile.render_rect.x + f64::from(popup_rel_loc.x - popup_geo.loc.x),
-                tile.render_rect.y + f64::from(popup_rel_loc.y - popup_geo.loc.y),
+                item.render_rect.x + f64::from(popup_rel_loc.x - popup_geo.loc.x),
+                item.render_rect.y + f64::from(popup_rel_loc.y - popup_geo.loc.y),
             ));
             let popup_phys: Point<i32, Physical> =
                 (popup_logical - output_loc).to_physical_precise_round(scale);
@@ -142,68 +235,109 @@ pub fn build_output_render_elements(
                     1.0,
                     Kind::Unspecified,
                 );
-            out_rt.render_elements_scratch.extend(popup_elems);
+            out.extend(popup_elems);
         }
     }
+}
 
-    // 4. Tiled windows + hollow 4-strip focus borders (zero interior overdraw).
-    let raw_border = core.layout.params.border_width;
-    let snapped_border = if raw_border > 0.0 {
-        snap_to_physical_grid(raw_border, output_scale).max(1.0 / output_scale.as_f64())
-    } else {
-        0.0
-    };
-    let active_color = core.active_theme.active_border_start_srgb;
-    let inactive_color = core.active_theme.inactive_border_srgb;
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal zero-allocation render pass helper operating on disjoint CoreState fields"
+)]
+fn push_group_windows(
+    renderer: &mut GlesRenderer,
+    windows: &mut slotmap::SlotMap<WindowId, crate::state::WindowCore>,
+    rule_overrides: &slotmap::SparseSecondaryMap<
+        WindowId,
+        soopr_core::rules::DynamicRuleOverrides,
+    >,
+    visible: &[PositionedWindow<WindowId>],
+    special_pass: bool,
+    snapped_border: f64,
+    palette_colors: ([f32; 4], [f32; 4], [f32; 4]),
+    output_loc: Point<f64, Logical>,
+    scale: Scale<f64>,
+    out: &mut Vec<SooprRenderElement<GlesRenderer>>,
+) {
+    let (active_color, inactive_color, urgent_color) = palette_colors;
 
-    for tile in &out_rt.tiles_scratch {
-        let Some(win) = core.windows.get_mut(tile.window) else {
+    for item in visible {
+        if item.is_in_special_workspace != special_pass {
+            continue;
+        }
+        let Some(win) = windows.get_mut(item.window) else {
             continue;
         };
         if !win.is_mapped || !win.toplevel.alive() {
             continue;
         }
 
+        let dyn_rule = rule_overrides.get(item.window).copied().unwrap_or_default();
+        let is_fullscreen = matches!(item.placement, WindowPlacement::Fullscreen { .. });
+
+        let surface_alpha = if is_fullscreen {
+            1.0_f32
+        } else if let Some(pair) = dyn_rule.opacity {
+            if item.is_focused {
+                pair.active
+            } else {
+                pair.inactive
+            }
+        } else {
+            1.0_f32
+        };
+
         let wl_surface = win.toplevel.wl_surface();
         let win_geo_loc = window_geometry_offset(wl_surface);
         let surf_logical = Point::<f64, Logical>::from((
-            tile.render_rect.x - f64::from(win_geo_loc.x),
-            tile.render_rect.y - f64::from(win_geo_loc.y),
+            item.render_rect.x - f64::from(win_geo_loc.x),
+            item.render_rect.y - f64::from(win_geo_loc.y),
         ));
         let surf_phys: Point<i32, Physical> =
             (surf_logical - output_loc).to_physical_precise_round(scale);
+
+        let kind = if item.is_fullscreen_direct_scanout_candidate && surface_alpha >= 1.0 {
+            Kind::ScanoutCandidate
+        } else {
+            Kind::Unspecified
+        };
 
         let win_elems: Vec<SooprRenderElement<GlesRenderer>> = render_elements_from_surface_tree(
             renderer,
             wl_surface,
             surf_phys,
             scale,
-            1.0,
-            Kind::Unspecified,
+            surface_alpha,
+            kind,
         );
-        out_rt.render_elements_scratch.extend(win_elems);
+        out.extend(win_elems);
 
-        if snapped_border > 0.0 {
-            let color = if tile.is_focused {
+        // Fullscreen windows bypass all decorative borders (`02_WM_SPEC.md` §2.4).
+        if !is_fullscreen && snapped_border > 0.0 {
+            let color = if win.is_urgent {
+                urgent_color
+            } else if let Some(override_col) = dyn_rule.border_color {
+                override_col
+            } else if item.is_focused {
                 active_color
             } else {
                 inactive_color
             };
             push_hollow_border_elements(
                 &mut win.border_strips,
-                tile.render_rect,
+                item.render_rect,
                 snapped_border,
                 color,
                 output_loc,
                 scale,
-                &mut out_rt.render_elements_scratch,
+                out,
             );
         }
     }
 }
 
-/// Updates surface primary scanout tracking, `wl_surface.enter` notifications, and dispatches
-/// `wl_surface.frame` callbacks for all visible surfaces on `output_id`.
+/// Updates surface primary scanout tracking, `wl_surface.enter`, `wp-fractional-scale-v1`
+/// preferred scale notifications, and `wl_surface.frame` callbacks for all visible surfaces on `output_id`.
 pub fn post_render_output(
     core: &CoreState,
     output_id: OutputId,
@@ -214,11 +348,18 @@ pub fn post_render_output(
         return;
     };
     let output = &out_rt.output;
-    let output_rt_tiles = out_rt.tiles_scratch.as_slice();
+    let output_frac_scale = output.current_scale().fractional_scale();
+    let visible_windows = out_rt.windows_scratch.as_slice();
+
     if let CursorImageStatus::Surface(ref cursor_surf) = core.cursor_status
         && cursor_surf.alive()
     {
-        output.enter(cursor_surf);
+        with_surfaces_surface_tree(cursor_surf, |surf, states| {
+            output.enter(surf);
+            fractional_scale::with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(output_frac_scale);
+            });
+        });
         send_frames_surface_tree(
             cursor_surf,
             output,
@@ -231,7 +372,12 @@ pub fn post_render_output(
     if let Some(ref dnd_surf) = core.dnd_icon
         && dnd_surf.alive()
     {
-        output.enter(dnd_surf);
+        with_surfaces_surface_tree(dnd_surf, |surf, states| {
+            output.enter(surf);
+            fractional_scale::with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(output_frac_scale);
+            });
+        });
         send_frames_surface_tree(
             dnd_surf,
             output,
@@ -241,8 +387,8 @@ pub fn post_render_output(
         );
     }
 
-    for tile in output_rt_tiles {
-        let Some(win) = core.windows.get(tile.window) else {
+    for item in visible_windows {
+        let Some(win) = core.windows.get(item.window) else {
             continue;
         };
         if !win.is_mapped || !win.toplevel.alive() {
@@ -252,6 +398,9 @@ pub fn post_render_output(
         let wl_surface = win.toplevel.wl_surface();
         with_surfaces_surface_tree(wl_surface, |surf, states| {
             output.enter(surf);
+            fractional_scale::with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(output_frac_scale);
+            });
             if let Some(rs) = render_states {
                 update_surface_primary_scanout_output(
                     surf,
@@ -278,6 +427,9 @@ pub fn post_render_output(
             let psurf = popup.wl_surface();
             with_surfaces_surface_tree(psurf, |surf, states| {
                 output.enter(surf);
+                fractional_scale::with_fractional_scale(states, |fs| {
+                    fs.set_preferred_scale(output_frac_scale);
+                });
                 if let Some(rs) = render_states {
                     update_surface_primary_scanout_output(
                         surf,
@@ -325,33 +477,55 @@ fn push_hollow_border_elements(
     scale: Scale<f64>,
     out: &mut Vec<SooprRenderElement<GlesRenderer>>,
 ) {
-    let bw_i32 = (border_w.round() as i32).max(1);
-    let inner_w = (rect.width.round() as i32).max(1);
-    let inner_h = (rect.height.round() as i32).max(1);
-    let outer_w = inner_w.saturating_add(bw_i32.saturating_mul(2));
+    // Compute physical border edges directly on the physical grid so fractional scales (1.25x, 1.5x)
+    // render crisp uniform borders without 1-px integer rounding jitter.
+    let inner_p1: Point<i32, Physical> =
+        (Point::<f64, Logical>::from((rect.x, rect.y)) - output_loc)
+            .to_physical_precise_round(scale);
+    let inner_p2: Point<i32, Physical> = (Point::<f64, Logical>::from((
+        rect.x + rect.width,
+        rect.y + rect.height,
+    )) - output_loc)
+        .to_physical_precise_round(scale);
+    let outer_p1: Point<i32, Physical> = (Point::<f64, Logical>::from((
+        rect.x - border_w,
+        rect.y - border_w,
+    )) - output_loc)
+        .to_physical_precise_round(scale);
+    let outer_p2: Point<i32, Physical> = (Point::<f64, Logical>::from((
+        rect.x + rect.width + border_w,
+        rect.y + rect.height + border_w,
+    )) - output_loc)
+        .to_physical_precise_round(scale);
+
+    let top_h = (inner_p1.y - outer_p1.y).max(1);
+    let bottom_h = (outer_p2.y - inner_p2.y).max(1);
+    let left_w = (inner_p1.x - outer_p1.x).max(1);
+    let right_w = (outer_p2.x - inner_p2.x).max(1);
+    let outer_w = (outer_p2.x - outer_p1.x).max(1);
+    let inner_h = (inner_p2.y - inner_p1.y).max(1);
 
     let [top, bottom, left, right] = strips;
-    top.update(Size::from((outer_w, bw_i32)), color);
-    bottom.update(Size::from((outer_w, bw_i32)), color);
-    left.update(Size::from((bw_i32, inner_h)), color);
-    right.update(Size::from((bw_i32, inner_h)), color);
+    // Use `Scale::from(1.0)` when sizing `SolidColorBuffer` directly in physical pixels!
+    let unit_scale = Scale::from(1.0);
+    top.update(Size::from((outer_w, top_h)), color);
+    bottom.update(Size::from((outer_w, bottom_h)), color);
+    left.update(Size::from((left_w, inner_h)), color);
+    right.update(Size::from((right_w, inner_h)), color);
 
-    let bw_f = f64::from(bw_i32);
-    let top_loc = Point::<f64, Logical>::from((rect.x - bw_f, rect.y - bw_f)) - output_loc;
-    let bottom_loc =
-        Point::<f64, Logical>::from((rect.x - bw_f, rect.y + rect.height)) - output_loc;
-    let left_loc = Point::<f64, Logical>::from((rect.x - bw_f, rect.y)) - output_loc;
-    let right_loc = Point::<f64, Logical>::from((rect.x + rect.width, rect.y)) - output_loc;
-
-    for (buf, loc) in [
-        (&*top, top_loc),
-        (&*bottom, bottom_loc),
-        (&*left, left_loc),
-        (&*right, right_loc),
+    for (buf, phys_loc) in [
+        (&*top, outer_p1),
+        (&*bottom, Point::from((outer_p1.x, inner_p2.y))),
+        (&*left, Point::from((outer_p1.x, inner_p1.y))),
+        (&*right, Point::from((inner_p2.x, inner_p1.y))),
     ] {
-        let phys_loc: Point<i32, Physical> = loc.to_physical_precise_round(scale);
-        let elem =
-            SolidColorRenderElement::from_buffer(buf, phys_loc, scale, 1.0, Kind::Unspecified);
+        let elem = SolidColorRenderElement::from_buffer(
+            buf,
+            phys_loc,
+            unit_scale,
+            1.0,
+            Kind::Unspecified,
+        );
         out.push(SooprRenderElement::from(elem));
     }
 }
@@ -359,9 +533,9 @@ fn push_hollow_border_elements(
 /// Helper keeping `OutputRuntime` scratch vectors cleanly initialized.
 pub fn init_output_scratch() -> (
     Vec<SooprRenderElement<GlesRenderer>>,
-    Vec<soopr_core::layout::PositionedTile<soopr_core::id::WindowId>>,
+    Vec<PositionedWindow<WindowId>>,
 ) {
-    (Vec::with_capacity(64), Vec::with_capacity(16))
+    (Vec::with_capacity(64), Vec::with_capacity(24))
 }
 
 #[expect(

@@ -10,4 +10,11 @@ description = "Configuration schema, validator, and format-preserving mutator fo
 workspace = true
 
 [dependencies]
+notify-debouncer-full.workspace = true
+regex.workspace = true
 serde.workspace = true
+soopr-core.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+tracing.workspace = true
+xkbcommon.workspace = true

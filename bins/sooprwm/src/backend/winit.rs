@@ -5,7 +5,8 @@ use smithay::{
     backend::{
         egl::EGLDevice,
         renderer::{
-            ImportDma, ImportEgl, ImportMemWl, damage::OutputDamageTracker, gles::GlesRenderer,
+            ImportDma, ImportEgl, ImportMemWl, damage::OutputDamageTracker,
+            element::solid::SolidColorBuffer, gles::GlesRenderer,
         },
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
@@ -21,6 +22,7 @@ use smithay::{
     utils::Transform,
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
+use soopr_config::SooprConfig;
 use soopr_core::{
     geometry::{LogicalRect, OutputScale},
     id::{OutputId, WindowId},
@@ -38,7 +40,7 @@ use crate::{
 pub struct WinitBackend {
     pub graphics: WinitGraphicsBackend<GlesRenderer>,
     pub output_id: OutputId,
-    /// Forces `age = 0` across swapchain buffers upon startup and window resize.
+    /// Forces `age = 0` across swapchain buffers upon startup, config reload, and window resize.
     pub full_redraw: u8,
 }
 
@@ -47,6 +49,7 @@ pub struct WinitBackend {
 pub fn init_winit(
     display_handle: &DisplayHandle,
     loop_handle: &LoopHandle<'static, State>,
+    config: &SooprConfig,
     outputs: &mut SlotMap<OutputId, OutputRuntime>,
     layout: &mut Layout<WindowId>,
     protocols: &mut WaylandProtocolStates,
@@ -54,8 +57,6 @@ pub fn init_winit(
     let (mut graphics, winit_evt_loop) = winit::init::<GlesRenderer>()
         .map_err(|err| format!("failed to initialize Smithay Winit backend: {err}"))?;
 
-    // Advertise renderer-supported SHM and DMA-BUF formats so both SHM clients (`foot`) and
-    // hardware-accelerated EGL clients (`kitty`) initialize cleanly.
     protocols
         .shm_state
         .update_formats(graphics.renderer().shm_formats());
@@ -83,7 +84,15 @@ pub fn init_winit(
     }
 
     let size = graphics.window_size();
-    let scale_factor = graphics.scale_factor();
+    let host_scale = graphics.scale_factor();
+
+    let cfg_override = config
+        .output
+        .iter()
+        .rev()
+        .find(|o| o.match_name == "winit" || o.match_name == "*");
+    let effective_scale = cfg_override.map_or(host_scale, |o| OutputScale::new(o.scale).as_f64());
+    let effective_pos = cfg_override.map_or((0, 0), |o| (o.position[0], o.position[1]));
 
     let mode = Mode {
         size,
@@ -105,28 +114,29 @@ pub fn init_winit(
     output.change_current_state(
         Some(mode),
         Some(Transform::Flipped180),
-        Some(Scale::Fractional(scale_factor)),
-        Some((0, 0).into()),
+        Some(Scale::Fractional(effective_scale)),
+        Some(effective_pos.into()),
     );
     output.set_preferred(mode);
 
-    let logical_rect = output_logical_rect(&output, mode, scale_factor);
+    let logical_rect = output_logical_rect(&output, mode, effective_scale);
     let damage_tracker = OutputDamageTracker::from_output(&output);
-    let (render_elements_scratch, tiles_scratch) = init_output_scratch();
+    let (render_elements_scratch, windows_scratch) = init_output_scratch();
 
     let output_id = outputs.insert(OutputRuntime {
         output,
         global,
         damage_tracker,
         redraw_state: RedrawState::Queued,
+        special_dim_buffer: SolidColorBuffer::default(),
         render_elements_scratch,
-        tiles_scratch,
+        windows_scratch,
     });
 
     layout.apply(LayoutOp::AddOutput {
         id: output_id,
         logical_rect,
-        scale: OutputScale::new(scale_factor),
+        scale: OutputScale::new(effective_scale),
     });
 
     loop_handle
@@ -145,6 +155,16 @@ pub fn init_winit(
 fn handle_winit_event(state: &mut State, output_id: OutputId, event: WinitEvent) {
     match event {
         WinitEvent::Resized { size, scale_factor } => {
+            let cfg_scale = state
+                .core
+                .config
+                .output
+                .iter()
+                .rev()
+                .find(|o| o.match_name == "winit" || o.match_name == "*")
+                .map(|o| OutputScale::new(o.scale).as_f64());
+            let effective_scale = cfg_scale.unwrap_or(scale_factor);
+
             let maybe_logical_rect = state.core.outputs.get_mut(output_id).map(|out_rt| {
                 let mode = Mode {
                     size,
@@ -153,18 +173,18 @@ fn handle_winit_event(state: &mut State, output_id: OutputId, event: WinitEvent)
                 out_rt.output.change_current_state(
                     Some(mode),
                     None,
-                    Some(Scale::Fractional(scale_factor)),
+                    Some(Scale::Fractional(effective_scale)),
                     None,
                 );
                 out_rt.output.set_preferred(mode);
-                output_logical_rect(&out_rt.output, mode, scale_factor)
+                output_logical_rect(&out_rt.output, mode, effective_scale)
             });
 
             if let Some(logical_rect) = maybe_logical_rect {
                 state.core.layout.apply(LayoutOp::UpdateOutput {
                     id: output_id,
                     logical_rect,
-                    scale: OutputScale::new(scale_factor),
+                    scale: OutputScale::new(effective_scale),
                 });
                 state.sync_layout_and_focus();
             }
@@ -205,8 +225,8 @@ pub fn schedule_winit_redraw(state: &mut State, output_id: OutputId) {
     }
 }
 
-/// Renders the output scene (client surfaces, popups, borders, custom cursor, and dark backdrop)
-/// via `OutputDamageTracker` using disjoint `&mut state.backend` and `&mut state.core` borrows.
+/// Renders the output scene (client surfaces, popups, borders, special scratchpad dim overlay,
+/// custom cursor, and dark backdrop) via `OutputDamageTracker` using disjoint borrows.
 pub fn render_winit(state: &mut State, output_id: OutputId) {
     let Backend::Winit(winit_backend) = &mut state.backend;
     let core = &mut state.core;
@@ -230,7 +250,6 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
     let render_outcome =
         { build_render_and_submit(winit_backend, core, output_id, age, clear_color) };
 
-    // Synchronize host window cursor visibility/icon with current client CursorImageStatus.
     match core.cursor_status {
         CursorImageStatus::Hidden | CursorImageStatus::Surface(_) => {
             winit_backend.graphics.window().set_cursor_visible(false);
@@ -259,8 +278,6 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
                 winit_backend.graphics.window().request_redraw();
             }
         } else {
-            // Zero damage (`EmptyFrame`): pace next callback via estimated VBlank timer
-            // (1_000_000_000_000 ps / refresh_mhz -> ns), then settle to `RedrawState::Idle`.
             let refresh_mhz = out_rt.output.current_mode().map_or(60_000_u64, |m| {
                 u64::try_from(m.refresh.max(1_000)).unwrap_or(60_000)
             });

@@ -1,3 +1,5 @@
+pub mod grabs;
+
 use std::{
     borrow::Cow,
     process::{Command, Stdio},
@@ -8,17 +10,22 @@ use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
         InputTime, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
+        TabletToolDescriptor,
     },
     desktop::{PopupKind, PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
     input::{
         Seat, SeatHandler, SeatState,
         dnd::{DndFocus, Source},
-        keyboard::{FilterResult, KeyboardTarget, Keysym, KeysymHandle, ModifiersState},
+        keyboard::{FilterResult, KeyboardTarget, KeysymHandle, ModifiersState},
         pointer::{
             AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
             GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
-            GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, MotionEvent,
-            PointerTarget, RelativeMotionEvent,
+            GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
+            MotionEvent, PointerTarget, RelativeMotionEvent,
+        },
+        tablet::{
+            Tablet, TabletSeatHandler,
+            tool::{self, TabletToolTarget},
         },
         touch::{
             DownEvent, FrameMarker, MotionEvent as TouchMotionEvent, OrientationEvent, ShapeEvent,
@@ -37,17 +44,18 @@ use smithay::{
         shell::xdg::ToplevelSurface,
     },
 };
+use soopr_config::{
+    BindAction, FollowMouseMode, KeyLookupQuery, ModifiersMask, load_and_validate_config,
+};
 use soopr_core::{
     id::{OutputId, WindowId},
-    layout::{Direction, LayoutOp},
+    layout::{LayoutOp, TargetMode, WorkspaceTarget},
 };
 
 use crate::{render::window_geometry_offset, state::State};
 
-/// Ordered terminal candidates spawned by `Super+Return` (`02_WM_SPEC.md` §4.2 + M1 contract).
+/// Ordered terminal candidates spawned by `Super+Return` (`02_WM_SPEC.md` §4.2 + M1/M2 contract).
 const TERMINAL_CANDIDATES: &[&str] = &["kitty", "foot", "weston-terminal"];
-/// Logical pixel step for keyboard active-split resize (`Super+Ctrl+H/J/K/L` or arrows).
-const KEYBOARD_RESIZE_STEP: f64 = 40.0;
 
 /// Surface target eligible to hold Wayland keyboard focus.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,7 +142,7 @@ impl KeyboardTarget<State> for KeyboardFocusTarget {
     }
 }
 
-/// Surface target eligible to hold Wayland pointer, touch, and DnD focus.
+/// Surface target eligible to hold Wayland pointer, touch, tablet-tool, and DnD focus.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PointerFocusTarget(pub WlSurface);
 
@@ -311,6 +319,83 @@ impl TouchTarget<State> for PointerFocusTarget {
     }
 }
 
+impl TabletToolTarget<State> for PointerFocusTarget {
+    fn proximity_in(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool: &TabletToolDescriptor,
+        tablet: &Tablet,
+        serial: Serial,
+    ) {
+        TabletToolTarget::proximity_in(&self.0, seat, data, tool, tablet, serial);
+    }
+
+    fn proximity_out(&self, seat: &Seat<State>, data: &mut State, tool: &TabletToolDescriptor) {
+        TabletToolTarget::proximity_out(&self.0, seat, data, tool);
+    }
+
+    fn down(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool: &TabletToolDescriptor,
+        event: &tool::DownEvent,
+    ) {
+        TabletToolTarget::down(&self.0, seat, data, tool, event);
+    }
+
+    fn up(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool: &TabletToolDescriptor,
+        event: &tool::UpEvent,
+    ) {
+        TabletToolTarget::up(&self.0, seat, data, tool, event);
+    }
+
+    fn motion(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool: &TabletToolDescriptor,
+        event: &tool::MotionEvent,
+    ) {
+        TabletToolTarget::motion(&self.0, seat, data, tool, event);
+    }
+
+    fn axis(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool: &TabletToolDescriptor,
+        frame: tool::AxisFrame,
+    ) {
+        TabletToolTarget::axis(&self.0, seat, data, tool, frame);
+    }
+
+    fn button(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool: &TabletToolDescriptor,
+        event: &tool::ButtonEvent,
+    ) {
+        TabletToolTarget::button(&self.0, seat, data, tool, event);
+    }
+
+    fn frame(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool: &TabletToolDescriptor,
+        time: InputTime,
+    ) {
+        TabletToolTarget::frame(&self.0, seat, data, tool, time);
+    }
+}
+
 impl DndFocus<State> for PointerFocusTarget {
     type OfferData<S>
         = WlOfferData<S>
@@ -386,84 +471,23 @@ impl SeatHandler for State {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum KeyAction {
-    None,
-    SpawnTerminal,
-    CloseActive,
-    FocusDirection(Direction),
-    SwapDirection(Direction),
-    ResizeActive { dx: f64, dy: f64 },
+impl TabletSeatHandler for State {
+    type ToolFocus = PointerFocusTarget;
+
+    fn tablet_tool_image(&mut self, _tool: &TabletToolDescriptor, image: CursorImageStatus) {
+        self.core.cursor_status = image;
+        self.schedule_all_outputs_redraw();
+    }
 }
 
-fn match_keybind(
-    modifiers: ModifiersState,
-    keysym: Keysym,
-    already_suppressed: bool,
-) -> Option<KeyAction> {
-    if !modifiers.logo || modifiers.alt {
-        return None;
+#[inline]
+const fn modifiers_to_mask(m: ModifiersState) -> ModifiersMask {
+    ModifiersMask {
+        ctrl: m.ctrl,
+        alt: m.alt,
+        shift: m.shift,
+        logo: m.logo,
     }
-
-    // `binde` (repeatable): active split resize with Super+Ctrl+<H/J/K/L or Arrow>
-    if modifiers.ctrl && !modifiers.shift {
-        return match keysym {
-            Keysym::h | Keysym::H | Keysym::Left => Some(KeyAction::ResizeActive {
-                dx: -KEYBOARD_RESIZE_STEP,
-                dy: 0.0,
-            }),
-            Keysym::l | Keysym::L | Keysym::Right => Some(KeyAction::ResizeActive {
-                dx: KEYBOARD_RESIZE_STEP,
-                dy: 0.0,
-            }),
-            Keysym::k | Keysym::K | Keysym::Up => Some(KeyAction::ResizeActive {
-                dx: 0.0,
-                dy: -KEYBOARD_RESIZE_STEP,
-            }),
-            Keysym::j | Keysym::J | Keysym::Down => Some(KeyAction::ResizeActive {
-                dx: 0.0,
-                dy: KEYBOARD_RESIZE_STEP,
-            }),
-            _ => None,
-        };
-    }
-
-    // All non-repeatable `bind` actions ignore key-repeat while held.
-    if already_suppressed {
-        return Some(KeyAction::None);
-    }
-
-    if modifiers.shift && !modifiers.ctrl {
-        return match keysym {
-            Keysym::h | Keysym::H | Keysym::Left => Some(KeyAction::SwapDirection(Direction::Left)),
-            Keysym::l | Keysym::L | Keysym::Right => {
-                Some(KeyAction::SwapDirection(Direction::Right))
-            }
-            Keysym::k | Keysym::K | Keysym::Up => Some(KeyAction::SwapDirection(Direction::Up)),
-            Keysym::j | Keysym::J | Keysym::Down => Some(KeyAction::SwapDirection(Direction::Down)),
-            _ => None,
-        };
-    }
-
-    if !modifiers.shift && !modifiers.ctrl {
-        return match keysym {
-            Keysym::Return | Keysym::KP_Enter => Some(KeyAction::SpawnTerminal),
-            Keysym::q | Keysym::Q => Some(KeyAction::CloseActive),
-            Keysym::h | Keysym::H | Keysym::Left => {
-                Some(KeyAction::FocusDirection(Direction::Left))
-            }
-            Keysym::l | Keysym::L | Keysym::Right => {
-                Some(KeyAction::FocusDirection(Direction::Right))
-            }
-            Keysym::k | Keysym::K | Keysym::Up => Some(KeyAction::FocusDirection(Direction::Up)),
-            Keysym::j | Keysym::J | Keysym::Down => {
-                Some(KeyAction::FocusDirection(Direction::Down))
-            }
-            _ => None,
-        };
-    }
-
-    None
 }
 
 impl State {
@@ -512,7 +536,7 @@ impl State {
         let time = Event::time(&evt);
         let keyboard = self.core.keyboard.clone();
 
-        let action = keyboard
+        let matched_action: Option<BindAction> = keyboard
             .input(
                 self,
                 keycode,
@@ -520,24 +544,60 @@ impl State {
                 serial,
                 time,
                 |state, modifiers, handle| {
-                    let keysym = handle.modified_sym();
+                    let modified_sym = handle.modified_sym();
+                    let raw_sym = handle
+                        .raw_syms()
+                        .first()
+                        .copied()
+                        .unwrap_or(modified_sym);
+                    // Evdev raw code is `xkb_keycode - 8`.
+                    let raw_evdev = keycode.raw().saturating_sub(8);
+                    let mods_mask = modifiers_to_mask(*modifiers);
+
                     match key_state {
                         KeyState::Pressed => {
-                            let already_suppressed = state.core.suppressed_keys.contains(&keycode);
-                            if let Some(act) = match_keybind(*modifiers, keysym, already_suppressed)
-                            {
-                                if !already_suppressed {
+                            let is_repeat = state.core.suppressed_keys.contains(&keycode);
+                            let query = KeyLookupQuery {
+                                submap: &state.core.active_submap,
+                                mods: mods_mask,
+                                modified_keysym: modified_sym.raw(),
+                                raw_keysym: raw_sym.raw(),
+                                raw_keycode: raw_evdev,
+                                on_release: false,
+                                is_repeat,
+                                session_locked: false,
+                            };
+
+                            if let Some(maybe_act) = state.core.keymap.match_key(query) {
+                                if !is_repeat {
                                     state.core.suppressed_keys.push(keycode);
                                 }
-                                FilterResult::Intercept(act)
+                                FilterResult::Intercept(maybe_act)
                             } else {
                                 FilterResult::Forward
                             }
                         }
                         KeyState::Released => {
-                            if state.core.suppressed_keys.contains(&keycode) {
+                            let was_suppressed = state.core.suppressed_keys.contains(&keycode);
+                            if was_suppressed {
                                 state.core.suppressed_keys.retain(|&k| k != keycode);
-                                FilterResult::Intercept(KeyAction::None)
+                            }
+
+                            let query = KeyLookupQuery {
+                                submap: &state.core.active_submap,
+                                mods: mods_mask,
+                                modified_keysym: modified_sym.raw(),
+                                raw_keysym: raw_sym.raw(),
+                                raw_keycode: raw_evdev,
+                                on_release: true,
+                                is_repeat: false,
+                                session_locked: false,
+                            };
+
+                            if let Some(maybe_act) = state.core.keymap.match_key(query) {
+                                FilterResult::Intercept(maybe_act)
+                            } else if was_suppressed {
+                                FilterResult::Intercept(None)
                             } else {
                                 FilterResult::Forward
                             }
@@ -545,16 +605,18 @@ impl State {
                     }
                 },
             )
-            .unwrap_or(KeyAction::None);
+            .flatten();
 
-        self.execute_key_action(action);
+        if let Some(action) = matched_action {
+            self.execute_bind_action(action);
+        }
     }
 
-    fn execute_key_action(&mut self, action: KeyAction) {
+    pub fn execute_bind_action(&mut self, action: BindAction) {
         match action {
-            KeyAction::None => {}
-            KeyAction::SpawnTerminal => self.spawn_terminal(),
-            KeyAction::CloseActive => {
+            BindAction::SpawnDefaultTerminal => self.spawn_default_terminal(),
+            BindAction::Spawn(argv) => self.spawn_command(&argv),
+            BindAction::CloseActive => {
                 if let Some(win_id) = self.core.focused_window
                     && let Some(win) = self.core.windows.get(win_id)
                 {
@@ -566,22 +628,136 @@ impl State {
                     win.toplevel.send_close();
                 }
             }
-            KeyAction::FocusDirection(dir) => {
+            BindAction::ToggleFullscreen => {
+                if let Some(win_id) = self.core.focused_window {
+                    self.core.layout.apply(LayoutOp::SetMode {
+                        window: win_id,
+                        mode: TargetMode::ToggleFullscreen,
+                    });
+                    self.sync_layout_and_focus();
+                }
+            }
+            BindAction::ToggleFloating => {
+                if let Some(win_id) = self.core.focused_window {
+                    self.core.layout.apply(LayoutOp::SetMode {
+                        window: win_id,
+                        mode: TargetMode::ToggleFloating,
+                    });
+                    self.sync_layout_and_focus();
+                }
+            }
+            BindAction::Focus(dir) => {
                 self.core.layout.apply(LayoutOp::FocusDirection(dir));
                 self.sync_layout_and_focus();
             }
-            KeyAction::SwapDirection(dir) => {
+            BindAction::Swap(dir) => {
                 self.core.layout.apply(LayoutOp::SwapDirection(dir));
                 self.sync_layout_and_focus();
             }
-            KeyAction::ResizeActive { dx, dy } => {
+            BindAction::Resize { dx, dy } => {
                 self.core.layout.apply(LayoutOp::ResizeActive { dx, dy });
                 self.sync_layout_and_focus();
+            }
+            BindAction::Workspace(index) => {
+                self.core
+                    .layout
+                    .apply(LayoutOp::SwitchWorkspace { output: None, index });
+                self.sync_layout_and_focus();
+            }
+            BindAction::MoveToWorkspace { index, follow } => {
+                if let Some(win_id) = self.core.focused_window {
+                    self.core.layout.apply(LayoutOp::MoveWindowToWorkspace {
+                        window: win_id,
+                        target: WorkspaceTarget::Number(index),
+                        follow,
+                    });
+                    self.sync_layout_and_focus();
+                }
+            }
+            BindAction::ToggleSpecial(name) => {
+                self.core
+                    .layout
+                    .apply(LayoutOp::ToggleSpecialWorkspace { name });
+                self.sync_layout_and_focus();
+            }
+            BindAction::MoveToSpecial { name, follow } => {
+                if let Some(win_id) = self.core.focused_window {
+                    self.core.layout.apply(LayoutOp::MoveWindowToWorkspace {
+                        window: win_id,
+                        target: WorkspaceTarget::Special(name),
+                        follow,
+                    });
+                    self.sync_layout_and_focus();
+                }
+            }
+            BindAction::Submap(new_submap) => {
+                let norm = if new_submap.trim().is_empty() {
+                    String::from("default")
+                } else {
+                    String::from(new_submap.trim())
+                };
+                tracing::info!(submap = %norm, "Switched active keybind submap");
+                self.core.active_submap = norm;
+            }
+            BindAction::ReloadConfig => match load_and_validate_config(&self.core.config_path) {
+                Ok(validated) => {
+                    self.apply_validated_config(validated);
+                    tracing::info!(
+                        path = %self.core.config_path.display(),
+                        "Reloaded configuration via keybind"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        line = ?err.line(),
+                        column = ?err.column(),
+                        error = %err,
+                        "Manual config reload rejected; keeping active configuration"
+                    );
+                }
+            },
+            BindAction::Exit => {
+                tracing::info!("Exit keybind triggered; stopping compositor");
+                self.core.loop_signal.stop();
+            }
+            BindAction::MoveWindow | BindAction::ResizeWindow => {
+                // Mouse-driven actions handled on pointer button press (`[[bindm]]`).
             }
         }
     }
 
-    fn spawn_terminal(&mut self) {
+    pub fn spawn_command(&mut self, argv: &[String]) {
+        self.core.reap_children();
+        let Some((program, args)) = argv.split_first() else {
+            return;
+        };
+
+        match Command::new(program)
+            .args(args)
+            .env("WAYLAND_DISPLAY", &self.core.wayland_socket_name)
+            .stdin(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                tracing::info!(
+                    command = %program,
+                    pid = child.id(),
+                    WAYLAND_DISPLAY = %self.core.wayland_socket_name,
+                    "Spawned client process"
+                );
+                self.core.spawned_children.push(child);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    command = %program,
+                    error = %err,
+                    "Failed to spawn configured command"
+                );
+            }
+        }
+    }
+
+    fn spawn_default_terminal(&mut self) {
         self.core.reap_children();
 
         for &candidate in TERMINAL_CANDIDATES {
@@ -648,16 +824,22 @@ impl State {
         let serial = SERIAL_COUNTER.next_serial();
         let hit = self.surface_under_on_output(output_id, pos);
 
-        // `input.follow_mouse = "hover"` default (`02_WM_SPEC.md` §3.2): focus tracks genuine
-        // physical pointer motion when neither pointer nor keyboard holds an active grab.
-        if let Some((win_id, _, _)) = &hit
+        // `input.follow_mouse` policy (`02_WM_SPEC.md` §3.2):
+        // - `Hover`: keyboard & layout focus follow genuine physical pointer motion (without raising floating Z-order on mere hover).
+        // - `Click` / `Sloppy`: keyboard focus stays until an explicit click or keybind.
+        if self.core.config.input.follow_mouse == FollowMouseMode::Hover
+            && let Some((win_id, _, _)) = &hit
             && !self.core.pointer.is_grabbed()
             && !self.core.keyboard.is_grabbed()
             && self.core.focused_window != Some(*win_id)
         {
-            self.core
-                .layout
-                .apply(LayoutOp::FocusWindow { window: *win_id });
+            // Update focused window without reordering floating Z-stack on passive hover.
+            if let Some(ws_id) = self.core.layout.window_workspace(win_id)
+                && let Some(ws) = self.core.layout.workspaces.get_mut(ws_id)
+            {
+                ws.focused_window = Some(*win_id);
+            }
+            self.core.layout.focused_output = Some(output_id);
             self.sync_layout_and_focus();
         }
 
@@ -696,7 +878,52 @@ impl State {
             && !self.core.keyboard.is_grabbed()
         {
             let pos = pointer.current_location();
-            if let Some((win_id, _, _)) = self.surface_under_on_output(output_id, pos) {
+            let hit = self.surface_under_on_output(output_id, pos);
+
+            // Check `[[bindm]]` (`Super + LeftClick` move, `Super + RightClick` resize) first so
+            // compositor grabs intercept the press cleanly without leaking clicks to the client!
+            let mods_mask = modifiers_to_mask(self.core.keyboard.modifier_state());
+            if let Some(mouse_action) =
+                self.core
+                    .keymap
+                    .match_mouse(&self.core.active_submap, mods_mask, button, false)
+                && let Some((win_id, target, surf_loc)) = hit
+            {
+                let start_data = GrabStartData {
+                    focus: Some((target, surf_loc)),
+                    button,
+                    location: pos,
+                };
+                // Record the depressed button inside pointer inner state before installing our grab.
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state: btn_state,
+                        serial,
+                        time: evt.time(),
+                    },
+                );
+                pointer.frame(self);
+
+                match mouse_action {
+                    BindAction::MoveWindow => {
+                        self.start_pointer_move_grab(win_id, start_data, serial);
+                        return;
+                    }
+                    BindAction::ResizeWindow => {
+                        self.start_pointer_resize_grab(win_id, start_data, None, serial);
+                        return;
+                    }
+                    other => {
+                        self.execute_bind_action(other);
+                        return;
+                    }
+                }
+            }
+
+            // Standard click-to-focus & click-to-raise on floating windows.
+            if let Some((win_id, _, _)) = hit {
                 self.core
                     .layout
                     .apply(LayoutOp::FocusWindow { window: win_id });
@@ -757,18 +984,37 @@ impl State {
         pointer.frame(self);
     }
 
-    /// Hit-tests popups first (front-to-back), then tiled window surface trees on `output_id`.
+    /// Hit-tests visible windows in **front-to-back** Z-order (`SpecialWorkspace` -> `Fullscreen` /
+    /// `Floating` top-to-bottom -> `Tiled`), checking each layer's popups above its parent surfaces.
     #[must_use]
     pub fn surface_under_on_output(
         &self,
         output_id: OutputId,
         pos: Point<f64, Logical>,
     ) -> Option<(WindowId, PointerFocusTarget, Point<f64, Logical>)> {
-        let tiles = self.core.layout.tiles_for_output(output_id);
+        let visible = self.core.layout.visible_windows_for_output(output_id);
 
-        // 1. Check popups above all tiled windows first.
-        for tile in &tiles {
-            let Some(win) = self.core.windows.get(tile.window) else {
+        // 1. Check popups of `SpecialWorkspace` windows first, then `SpecialWorkspace` surfaces.
+        if let Some(hit) = self.hit_test_layer_group(&visible, true, pos) {
+            return Some(hit);
+        }
+
+        // 2. Check popups of `RegularWorkspace` windows, then `RegularWorkspace` surfaces (front-to-back).
+        self.hit_test_layer_group(&visible, false, pos)
+    }
+
+    fn hit_test_layer_group(
+        &self,
+        visible: &[soopr_core::layout::PositionedWindow<WindowId>],
+        special_pass: bool,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WindowId, PointerFocusTarget, Point<f64, Logical>)> {
+        // First pass: popups belonging to windows in this group (front-to-back).
+        for item in visible {
+            if item.is_in_special_workspace != special_pass {
+                continue;
+            }
+            let Some(win) = self.core.windows.get(item.window) else {
                 continue;
             };
             if !win.is_mapped || !win.toplevel.alive() {
@@ -782,8 +1028,8 @@ impl State {
                 }
                 let popup_geo = popup.geometry();
                 let popup_origin = Point::<i32, Logical>::from((
-                    tile.render_rect.x.round() as i32 + popup_rel_loc.x - popup_geo.loc.x,
-                    tile.render_rect.y.round() as i32 + popup_rel_loc.y - popup_geo.loc.y,
+                    item.render_rect.x.round() as i32 + popup_rel_loc.x - popup_geo.loc.x,
+                    item.render_rect.y.round() as i32 + popup_rel_loc.y - popup_geo.loc.y,
                 ));
                 if let Some((surf, surf_loc)) = under_from_surface_tree(
                     popup.wl_surface(),
@@ -791,14 +1037,17 @@ impl State {
                     popup_origin,
                     WindowSurfaceType::ALL,
                 ) {
-                    return Some((tile.window, PointerFocusTarget(surf), surf_loc.to_f64()));
+                    return Some((item.window, PointerFocusTarget(surf), surf_loc.to_f64()));
                 }
             }
         }
 
-        // 2. Check tiled window surface trees.
-        for tile in &tiles {
-            let Some(win) = self.core.windows.get(tile.window) else {
+        // Second pass: window surface trees in front-to-back order.
+        for item in visible {
+            if item.is_in_special_workspace != special_pass {
+                continue;
+            }
+            let Some(win) = self.core.windows.get(item.window) else {
                 continue;
             };
             if !win.is_mapped || !win.toplevel.alive() {
@@ -807,13 +1056,13 @@ impl State {
             let wl_surface = win.toplevel.wl_surface();
             let win_geo_loc = window_geometry_offset(wl_surface);
             let surf_origin = Point::<i32, Logical>::from((
-                tile.render_rect.x.round() as i32 - win_geo_loc.x,
-                tile.render_rect.y.round() as i32 - win_geo_loc.y,
+                item.render_rect.x.round() as i32 - win_geo_loc.x,
+                item.render_rect.y.round() as i32 - win_geo_loc.y,
             ));
             if let Some((surf, surf_loc)) =
                 under_from_surface_tree(wl_surface, pos, surf_origin, WindowSurfaceType::ALL)
             {
-                return Some((tile.window, PointerFocusTarget(surf), surf_loc.to_f64()));
+                return Some((item.window, PointerFocusTarget(surf), surf_loc.to_f64()));
             }
         }
 

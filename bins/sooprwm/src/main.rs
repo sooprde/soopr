@@ -29,13 +29,14 @@ use std::{
 
 use ahash::AHashMap;
 use clap::{Parser, ValueEnum};
-use slotmap::SlotMap;
+use slotmap::{SlotMap, SparseSecondaryMap};
 use smithay::{
     desktop::PopupManager,
     input::pointer::CursorImageStatus,
     reexports::{
         calloop::{
             EventLoop, Interest, Mode, PostAction,
+            channel::{Event as ChannelEvent, channel},
             generic::Generic,
             signals::{Signal, Signals},
         },
@@ -43,7 +44,9 @@ use smithay::{
     },
     wayland::socket::ListeningSocketSource,
 };
-use soopr_config::SooprConfig;
+use soopr_config::{
+    ConfigWatchEvent, ConfigWatcher, ValidatedConfig, default_config_path, load_and_validate_config,
+};
 use soopr_core::layout::Layout;
 use soopr_ipc::ThemeGpuUniforms;
 use tracing_subscriber::EnvFilter;
@@ -74,6 +77,10 @@ struct Cli {
     /// Execution backend (`winit` nested window or `tty` bare-metal DRM/KMS).
     #[arg(long = "backend", value_enum, default_value_t = BackendChoice::Winit)]
     backend: BackendChoice,
+
+    /// Optional explicit path to `soopr.toml` (defaults to `~/.config/soopr/soopr.toml`).
+    #[arg(short = 'c', long = "config")]
+    config: Option<PathBuf>,
 }
 
 fn resolve_crash_log_path() -> PathBuf {
@@ -147,6 +154,28 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         ));
     }
 
+    let config_path = cli.config.unwrap_or_else(default_config_path);
+    let initial_validated = match load_and_validate_config(&config_path) {
+        Ok(validated) => {
+            tracing::info!(
+                path = %config_path.display(),
+                included_files = validated.source_files.len(),
+                "Loaded configuration"
+            );
+            validated
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %config_path.display(),
+                line = ?err.line(),
+                column = ?err.column(),
+                error = %err,
+                "Initial configuration failed validation; booting with built-in safe defaults"
+            );
+            ValidatedConfig::default()
+        }
+    };
+
     let mut event_loop: EventLoop<'static, State> =
         EventLoop::try_new().map_err(|err| format!("failed to create calloop EventLoop: {err}"))?;
     let loop_handle = event_loop.handle();
@@ -156,7 +185,6 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         Display::new().map_err(|err| format!("failed to create Wayland Display: {err}"))?;
     let display_handle = display.handle();
 
-    // Register SIGINT / SIGTERM for clean shutdown and SIGCHLD to reap spawned terminals cleanly.
     if let Ok(signals) = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGCHLD]) {
         let _ = loop_handle.insert_source(signals, |event, (), state| match event.signal() {
             Signal::SIGCHLD => {
@@ -169,7 +197,60 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         });
     }
 
-    // Register Wayland Display fd in calloop to dispatch client requests cleanly.
+    // Register atomic hot-reload channel fed by parent-directory `notify-debouncer-full` worker.
+    let (cfg_tx, cfg_rx) = channel::<ConfigWatchEvent>();
+    let _ = loop_handle.insert_source(cfg_rx, |evt, (), state| {
+        if let ChannelEvent::Msg(watch_evt) = evt {
+            match watch_evt {
+                ConfigWatchEvent::Reloaded(validated) => {
+                    let gaps_in = validated.config.general.gaps_in;
+                    let gaps_out = validated.config.general.gaps_out;
+                    let border_width = validated.config.general.border_width;
+                    state.apply_validated_config(*validated);
+                    tracing::info!(
+                        path = %state.core.config_path.display(),
+                        gaps_in,
+                        gaps_out,
+                        border_width,
+                        "Applied atomic configuration hot-reload"
+                    );
+                }
+                ConfigWatchEvent::ReloadFailed(err) => {
+                    tracing::warn!(
+                        path = %state.core.config_path.display(),
+                        line = ?err.line(),
+                        column = ?err.column(),
+                        error = %err,
+                        "Atomic config hot-reload rejected; active configuration preserved"
+                    );
+                }
+            }
+        }
+    });
+
+    let config_watcher = match ConfigWatcher::start(
+        config_path.clone(),
+        &initial_validated.watched_dirs,
+        move |watch_evt| {
+            let _ = cfg_tx.send(watch_evt);
+        },
+    ) {
+        Ok(watcher) => {
+            tracing::info!(
+                watched_dirs = ?watcher.watched_directories(),
+                "Started parent-directory configuration hot-reload watcher"
+            );
+            Some(watcher)
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Failed to start filesystem config watcher; live reload disabled"
+            );
+            None
+        }
+    };
+
     loop_handle
         .insert_source(
             Generic::new(display, Interest::READ, Mode::Level),
@@ -184,7 +265,6 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         )
         .map_err(|err| format!("failed to insert Wayland Display into calloop: {err}"))?;
 
-    // Bind automatic Wayland socket (`wayland-1`, `wayland-2`, ...) and accept clients.
     let listening_socket = ListeningSocketSource::new_auto()
         .map_err(|err| format!("failed to create Wayland listening socket: {err}"))?;
     let wayland_socket_name = listening_socket
@@ -204,17 +284,21 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         })
         .map_err(|err| format!("failed to register Wayland listening socket source: {err}"))?;
 
-    let (mut protocols, initialized_seat) = WaylandProtocolStates::new(&display_handle)?;
+    let (mut protocols, initialized_seat) =
+        WaylandProtocolStates::new(&display_handle, &initial_validated.config.input)?;
     let mut outputs = SlotMap::with_key();
-    let mut layout = Layout::default();
+    let mut layout = Layout::new(initial_validated.config.to_layout_params());
     let winit_backend = init_winit(
         &display_handle,
         &loop_handle,
+        &initial_validated.config,
         &mut outputs,
         &mut layout,
         &mut protocols,
     )?;
     let initial_output_id = winit_backend.output_id;
+
+    let autostart_cmds = initial_validated.config.autostart.commands.clone();
 
     let mut state = State {
         backend: Backend::Winit(winit_backend),
@@ -224,9 +308,15 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             loop_signal,
             clock: CompositorClock::new_live(),
             wayland_socket_name,
-            config: Arc::new(SooprConfig::default()),
+            config_path,
+            config: initial_validated.config,
+            rules: initial_validated.rules,
+            keymap: initial_validated.keymap,
+            active_submap: String::from("default"),
+            config_watcher,
             active_theme: ThemeGpuUniforms::default(),
             windows: SlotMap::with_key(),
+            rule_overrides: SparseSecondaryMap::new(),
             layout,
             surface_to_window: AHashMap::new(),
             popups: PopupManager::default(),
@@ -244,15 +334,20 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         },
     };
 
+    // Launch non-blocking parallel `[autostart]` commands when present in `soopr.toml`.
+    for argv in &autostart_cmds {
+        state.spawn_command(argv);
+    }
+
     state.core.clock.sync_live();
     tracing::info!(
         WAYLAND_DISPLAY = %state.core.wayland_socket_name,
+        config = %state.core.config_path.display(),
         theme = %state.core.active_theme.theme_name,
         startup_elapsed_ms = state.core.clock.now().as_millis(),
-        "Wayland socket ready; press Super+Return to spawn a terminal, Super+Q to close"
+        "Wayland socket ready; Super+Return=terminal, Super+Shift+Space=float, Super+F=fullscreen, Super+S=scratchpad"
     );
 
-    // Render the initial dark solid frame `[0.09, 0.09, 0.12, 1.0]` immediately on startup.
     render_winit(&mut state, initial_output_id);
 
     event_loop
@@ -266,7 +361,6 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
 
     state.core.reap_children();
 
-    // Remove global output cleanly before dropping Display.
     for (_, out_rt) in &state.core.outputs {
         state
             .core

@@ -4,7 +4,7 @@ use slotmap::SlotMap;
 use crate::{
     geometry::{LogicalRect, OutputScale, snap_to_physical_grid},
     id::SplitNodeId,
-    layout::{Direction, LayoutElement, PositionedTile},
+    layout::{Direction, LayoutElement, PositionedTile, PositionedWindow, WindowPlacement},
 };
 
 /// Minimum allowed split ratio (`10%`) for an internal BSP node (`02_WM_SPEC.md` §1.2).
@@ -402,6 +402,47 @@ impl<W: LayoutElement> DwindleTree<W> {
                         render_rect,
                         configure_size: (cfg_w, cfg_h),
                         is_focused: focused == Some(window),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Appends tiled windows as [`PositionedWindow`] entries in tree order into `out`.
+    pub fn collect_positioned_windows(
+        &self,
+        focused: Option<W>,
+        is_in_special_workspace: bool,
+        out: &mut Vec<PositionedWindow<W>>,
+    ) {
+        let Some(root_id) = self.root else {
+            return;
+        };
+
+        let mut stack = Vec::with_capacity(self.nodes.len());
+        stack.push(root_id);
+
+        while let Some(node_id) = stack.pop() {
+            let Some(node) = self.nodes.get(node_id) else {
+                continue;
+            };
+            match node.kind {
+                SplitNodeKind::Internal { first, second, .. } => {
+                    stack.push(second);
+                    stack.push(first);
+                }
+                SplitNodeKind::Leaf { window } => {
+                    let render_rect = node.cached_rect;
+                    let cfg_w = saturating_positive_i32(render_rect.width.round());
+                    let cfg_h = saturating_positive_i32(render_rect.height.round());
+                    out.push(PositionedWindow {
+                        window,
+                        render_rect,
+                        configure_size: (cfg_w, cfg_h),
+                        placement: WindowPlacement::Tiled,
+                        is_focused: focused == Some(window),
+                        is_in_special_workspace,
+                        is_fullscreen_direct_scanout_candidate: false,
                     });
                 }
             }
