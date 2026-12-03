@@ -1,0 +1,145 @@
+pub mod winit;
+
+// Keep `smithay-drm-extras` linked and verified at the pinned Smithay commit ahead of M4 TTY backend.
+use smithay_drm_extras as _;
+
+use smithay::reexports::{
+    calloop::{LoopHandle, RegistrationToken},
+    wayland_server::protocol::wl_surface::WlSurface,
+};
+
+use self::winit::WinitBackend;
+
+/// Static backend enum (avoiding `Box<dyn Backend>` dynamic dispatch and lifetime erasure).
+pub enum Backend {
+    Winit(WinitBackend),
+}
+
+impl Backend {
+    pub fn early_import(&mut self, _surface: &WlSurface) {
+        match self {
+            Self::Winit(_) => {
+                // Early DMA-BUF import is unnecessary in nested Winit mode;
+                // bare-metal TTY backend arrives in Milestone 4.
+            }
+        }
+    }
+}
+
+/// Per-output independent refresh state machine supporting mixed-Hz setups without global locks.
+#[derive(Debug, Default)]
+pub enum RedrawState {
+    #[default]
+    Idle,
+    /// Redraw is scheduled to execute at the end of the current `calloop` dispatch tick.
+    Queued,
+    /// Atomic page-flip has been submitted; awaiting hardware VBlank completion.
+    WaitingForVBlank { redraw_needed: bool },
+    /// Previous frame produced zero damage (`EmptyFrame`); pacing timer active.
+    WaitingForEstimatedVBlank {
+        token: RegistrationToken,
+        redraw_needed: bool,
+    },
+}
+
+impl RedrawState {
+    /// Requests a redraw on this output. Returns `true` when the caller should schedule an
+    /// immediate/end-of-tick render callback.
+    pub fn queue_redraw<T>(&mut self, loop_handle: &LoopHandle<'_, T>) -> bool {
+        match std::mem::take(self) {
+            Self::Idle => {
+                *self = Self::Queued;
+                true
+            }
+            Self::Queued => {
+                *self = Self::Queued;
+                false
+            }
+            Self::WaitingForVBlank { .. } => {
+                *self = Self::WaitingForVBlank {
+                    redraw_needed: true,
+                };
+                false
+            }
+            Self::WaitingForEstimatedVBlank { token, .. } => {
+                loop_handle.remove(token);
+                *self = Self::Queued;
+                true
+            }
+        }
+    }
+
+    /// Marks that a frame was submitted and is awaiting VBlank completion.
+    pub fn mark_waiting_for_vblank(&mut self) {
+        *self = Self::WaitingForVBlank {
+            redraw_needed: false,
+        };
+    }
+
+    /// Marks that the frame had zero damage and an estimated VBlank timer is active.
+    pub fn mark_waiting_for_estimated_vblank(&mut self, token: RegistrationToken) {
+        *self = Self::WaitingForEstimatedVBlank {
+            token,
+            redraw_needed: false,
+        };
+    }
+
+    /// Completes a real or estimated VBlank cycle. Returns `true` if another redraw was queued
+    /// while waiting and must now be scheduled.
+    pub fn on_vblank(&mut self) -> bool {
+        match std::mem::take(self) {
+            Self::WaitingForVBlank { redraw_needed }
+            | Self::WaitingForEstimatedVBlank { redraw_needed, .. } => {
+                if redraw_needed {
+                    *self = Self::Queued;
+                    true
+                } else {
+                    *self = Self::Idle;
+                    false
+                }
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::{
+        EventLoop,
+        timer::{TimeoutAction, Timer},
+    };
+
+    use super::RedrawState;
+
+    #[test]
+    fn redraw_state_machine_transitions_cleanly() -> Result<(), smithay::reexports::calloop::Error>
+    {
+        let event_loop: EventLoop<'static, ()> = EventLoop::try_new()?;
+        let handle = event_loop.handle();
+
+        let mut state = RedrawState::default();
+        assert!(state.queue_redraw(&handle));
+        assert!(!state.queue_redraw(&handle));
+
+        state.mark_waiting_for_vblank();
+        assert!(!state.queue_redraw(&handle));
+        assert!(state.on_vblank());
+
+        let token = handle.insert_source(
+            Timer::from_duration(Duration::from_millis(16)),
+            |_, (), ()| TimeoutAction::Drop,
+        )?;
+        state.mark_waiting_for_estimated_vblank(token);
+        assert!(state.queue_redraw(&handle));
+
+        state.mark_waiting_for_vblank();
+        assert!(!state.on_vblank());
+        Ok(())
+    }
+}

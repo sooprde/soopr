@@ -1,0 +1,14 @@
+[package]
+name = "soopr-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure Wayland-free core types, geometry math, and layout primitives for sooprwm"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+slotmap.workspace = true

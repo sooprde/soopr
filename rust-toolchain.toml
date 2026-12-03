@@ -1,0 +1,4 @@
+# Workspace target: Rust 1.88+, edition = "2024", Cargo resolver = "3" (configured in Cargo.toml)
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt"]

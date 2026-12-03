@@ -1,0 +1,13 @@
+[package]
+name = "soopr-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Configuration schema, validator, and format-preserving mutator for soopr"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true

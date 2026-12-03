@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/soopr-core",
+    "crates/soopr-ipc",
+    "crates/soopr-config",
+    "crates/soopr-theme",
+    "bins/sooprwm",
+    "bins/sooprctl",
+    "bins/sooprtheme",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
+[workspace.dependencies]
+# Internal workspace crates
+soopr-core = { path = "crates/soopr-core" }
+soopr-ipc = { path = "crates/soopr-ipc" }
+soopr-config = { path = "crates/soopr-config" }
+soopr-theme = { path = "crates/soopr-theme" }
+
+# Core Wayland & Backend Stack (tanpa xwayland in-process, backend_x11, atau renderer_glow)
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402d2c3d92e624955e805a68604454", default-features = false, features = [
+    "wayland_frontend",
+    "desktop",
+    "renderer_gl",
+    "renderer_multi",
+    "backend_winit",
+    "backend_drm",
+    "backend_gbm",
+    "backend_gbm_has_fd_for_plane",
+    "backend_gbm_has_create_with_modifiers2",
+    "backend_egl",
+    "backend_udev",
+    "backend_libinput",
+    "backend_session",
+    "backend_session_libseat",
+    "use_system_lib",
+] }
+smithay-drm-extras = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402d2c3d92e624955e805a68604454", default-features = false, features = [
+    "display-info",
+] }
+
+# Ecosystem crates
+calloop = { version = "0.14.5", features = ["executor", "signals"] }
+clap = { version = "4.5", features = ["derive"] }
+mimalloc = { version = "0.1", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+slotmap = { version = "1.1.1", features = ["serde"] }
+tracing = "0.1.37"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

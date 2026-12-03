@@ -1,0 +1,17 @@
+[package]
+name = "sooprctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lightweight NDJSON CLI controller for sooprwm and sooprtheme"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+soopr-config.workspace = true
+soopr-ipc.workspace = true
+tracing = { workspace = true, features = ["max_level_trace", "release_max_level_debug"] }
+tracing-subscriber.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "sooprtheme"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Out-of-process perceptual theming daemon for the soopr desktop ecosystem"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+soopr-config.workspace = true
+soopr-ipc.workspace = true
+soopr-theme.workspace = true
+tracing = { workspace = true, features = ["max_level_trace", "release_max_level_debug"] }
+tracing-subscriber.workspace = true

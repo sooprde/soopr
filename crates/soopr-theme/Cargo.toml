@@ -1,0 +1,13 @@
+[package]
+name = "soopr-theme"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Perceptual Oklab/OKLCH color science and non-destructive template engine for soopr"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
