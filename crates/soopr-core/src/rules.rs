@@ -197,23 +197,19 @@ impl RuleEngine {
         let mut window_rules = Vec::with_capacity(window_specs.len());
         for (idx, spec) in window_specs.iter().enumerate() {
             let app_id_regex = match spec.match_app_id {
-                Some(ref pat) => {
-                    Some(Regex::new(pat).map_err(|err| RuleCompileError {
-                        rule_index: idx,
-                        pattern: pat.clone(),
-                        message: err.to_string(),
-                    })?)
-                }
+                Some(ref pat) => Some(Regex::new(pat).map_err(|err| RuleCompileError {
+                    rule_index: idx,
+                    pattern: pat.clone(),
+                    message: err.to_string(),
+                })?),
                 None => None,
             };
             let title_regex = match spec.match_title {
-                Some(ref pat) => {
-                    Some(Regex::new(pat).map_err(|err| RuleCompileError {
-                        rule_index: idx,
-                        pattern: pat.clone(),
-                        message: err.to_string(),
-                    })?)
-                }
+                Some(ref pat) => Some(Regex::new(pat).map_err(|err| RuleCompileError {
+                    rule_index: idx,
+                    pattern: pat.clone(),
+                    message: err.to_string(),
+                })?),
                 None => None,
             };
             window_rules.push(CompiledWindowRule {
@@ -226,13 +222,11 @@ impl RuleEngine {
         let mut layer_rules = Vec::with_capacity(layer_specs.len());
         for (idx, spec) in layer_specs.iter().enumerate() {
             let namespace_regex = match spec.match_namespace {
-                Some(ref pat) => {
-                    Some(Regex::new(pat).map_err(|err| RuleCompileError {
-                        rule_index: idx,
-                        pattern: pat.clone(),
-                        message: err.to_string(),
-                    })?)
-                }
+                Some(ref pat) => Some(Regex::new(pat).map_err(|err| RuleCompileError {
+                    rule_index: idx,
+                    pattern: pat.clone(),
+                    message: err.to_string(),
+                })?),
                 None => None,
             };
             layer_rules.push(CompiledLayerRule {

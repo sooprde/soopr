@@ -14,8 +14,9 @@ pub use keybind::{
 pub use schema::{
     AnimationsConfig, AutostartConfig, BlurConfig, ConfigError, DecorationConfig, DwindleConfig,
     FollowMouseMode, GeneralConfig, InputConfig, LayerRuleConfigEntry, MAX_INCLUDE_DEPTH,
-    OutputConfigEntry, ShadowConfig, SooprConfig, ValidatedConfig, VrrPolicy,
-    WindowRuleConfigEntry, default_config_path, load_and_validate_config, parse_and_validate_str,
+    OutputConfigEntry, OutputModeSelector, OutputTransformSpec, ShadowConfig, SooprConfig,
+    ValidatedConfig, VrrPolicy, WindowRuleConfigEntry, default_config_path,
+    load_and_validate_config, parse_and_validate_str,
 };
 pub use watcher::{ConfigWatchEvent, ConfigWatcher, WATCHER_DEBOUNCE_DURATION};
 
@@ -192,7 +193,10 @@ action = "resize_window"
         for d in 0..=5 {
             let path = dir.join(format!("f{d}.toml"));
             let content = if d < 5 {
-                format!("include = [\"f{}.toml\"]\n[general]\ngaps_in = {d}.0\n", d + 1)
+                format!(
+                    "include = [\"f{}.toml\"]\n[general]\ngaps_in = {d}.0\n",
+                    d + 1
+                )
             } else {
                 String::from("[general]\ngaps_in = 5.0\n")
             };
@@ -261,10 +265,8 @@ action = "resize_window"
         let _keep_alive = watcher;
 
         // 1. Simulate Vim/Neovim or `mv` atomic inode replacement (`write .bak` -> `rename`).
-        let staging = std::env::temp_dir().join(format!(
-            "soopr-atomic-staging-{}.toml",
-            std::process::id()
-        ));
+        let staging =
+            std::env::temp_dir().join(format!("soopr-atomic-staging-{}.toml", std::process::id()));
         assert!(fs::write(&staging, "[general]\ngaps_in = 14.0\n").is_ok());
         assert!(fs::rename(&staging, &root_path).is_ok());
 
@@ -285,7 +287,10 @@ action = "resize_window"
             .is_ok()
         );
         let second_evt = rx.recv_timeout(Duration::from_secs(3));
-        assert!(second_evt.is_ok(), "timed out waiting for corrupt TOML rejection");
+        assert!(
+            second_evt.is_ok(),
+            "timed out waiting for corrupt TOML rejection"
+        );
         match second_evt {
             Ok(ConfigWatchEvent::ReloadFailed(err)) => {
                 assert_eq!(err.line(), Some(3));
@@ -295,5 +300,69 @@ action = "resize_window"
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_mode_and_transform_selectors_parse_and_validate() {
+        use std::path::Path;
+
+        use super::{OutputModeSelector, OutputTransformSpec};
+
+        assert_eq!(
+            OutputModeSelector::parse("preferred"),
+            Ok(OutputModeSelector::Preferred)
+        );
+        assert_eq!(
+            OutputModeSelector::parse("1920x1080"),
+            Ok(OutputModeSelector::Resolution {
+                width: 1920,
+                height: 1080
+            })
+        );
+        assert_eq!(
+            OutputModeSelector::parse("2560x1440@239.97Hz"),
+            Ok(OutputModeSelector::ResolutionRefresh {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 239_970
+            })
+        );
+        assert!(OutputModeSelector::parse("invalid-mode").is_err());
+
+        assert_eq!(
+            OutputTransformSpec::parse("90"),
+            Ok(OutputTransformSpec::Rotate90)
+        );
+        assert_eq!(
+            OutputTransformSpec::parse("flipped-270"),
+            Ok(OutputTransformSpec::Flipped270)
+        );
+        assert!(OutputTransformSpec::parse("45deg").is_err());
+
+        let valid = parse_and_validate_str(
+            r#"
+[[output]]
+match_name = "DP-1"
+mode = "2560x1440@240"
+scale = 1.25
+transform = "90"
+"#,
+            Path::new("virtual.toml"),
+        );
+        assert!(valid.is_ok(), "expected valid [[output]], got: {valid:?}");
+        if let Ok(v) = valid {
+            assert_eq!(v.config.output.first().and_then(|o| o.position), None);
+        }
+
+        let invalid = parse_and_validate_str(
+            r#"
+[[output]]
+match_name = "DP-1"
+mode = "1920x1080"
+transform = "bogus"
+"#,
+            Path::new("virtual.toml"),
+        );
+        assert!(invalid.is_err());
     }
 }

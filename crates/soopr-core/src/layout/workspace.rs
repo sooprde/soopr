@@ -289,10 +289,7 @@ impl<W: LayoutElement> Workspace<W> {
             (WindowPlacement::Tiled | WindowPlacement::Floating, TargetMode::ToggleFullscreen) => {
                 TargetMode::Fullscreen
             }
-            (
-                WindowPlacement::Fullscreen { was_floating },
-                TargetMode::ToggleFullscreen,
-            ) => {
+            (WindowPlacement::Fullscreen { was_floating }, TargetMode::ToggleFullscreen) => {
                 if was_floating {
                     TargetMode::Floating
                 } else {
@@ -341,7 +338,9 @@ impl<W: LayoutElement> Workspace<W> {
                 if self.floating.remove(&window).is_none() {
                     return false;
                 }
-                let focus_hint = self.focused_window.filter(|w| *w != window && self.tree.contains(w));
+                let focus_hint = self
+                    .focused_window
+                    .filter(|w| *w != window && self.tree.contains(w));
                 let _ = self.tree.insert(
                     window,
                     focus_hint,

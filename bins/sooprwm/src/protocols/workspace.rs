@@ -10,9 +10,7 @@ use smithay::{
     output::Output,
     reexports::{
         wayland_protocols::ext::workspace::v1::server::{
-            ext_workspace_group_handle_v1::{
-                self, ExtWorkspaceGroupHandleV1, GroupCapabilities,
-            },
+            ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1, GroupCapabilities},
             ext_workspace_handle_v1::{
                 self, ExtWorkspaceHandleV1, State as ExtWorkspaceState, WorkspaceCapabilities,
             },
@@ -112,10 +110,8 @@ pub struct ExtWorkspaceManagerState {
 impl ExtWorkspaceManagerState {
     #[must_use]
     pub fn new(display_handle: &DisplayHandle) -> Self {
-        let global = display_handle.create_global::<State, ExtWorkspaceManagerV1, _>(
-            1,
-            ExtWorkspaceGlobalData,
-        );
+        let global = display_handle
+            .create_global::<State, ExtWorkspaceManagerV1, _>(1, ExtWorkspaceGlobalData);
         Self {
             global,
             sessions: IndexMap::new(),
@@ -124,6 +120,11 @@ impl ExtWorkspaceManagerState {
 }
 
 impl GlobalDispatch2<ExtWorkspaceManagerV1, State> for ExtWorkspaceGlobalData {
+    /// Workspace introspection/control is privileged: hidden from sandboxed clients.
+    fn can_view(&self, client: &Client) -> bool {
+        crate::protocols::sandbox::client_is_trusted(client)
+    }
+
     fn bind(
         &self,
         state: &mut State,
@@ -264,8 +265,8 @@ impl Dispatch2<ExtWorkspaceHandleV1, State> for ExtWorkspaceHandleUserData {
                     );
                 }
             }
-            ext_workspace_handle_v1::Request::Remove | ext_workspace_handle_v1::Request::Destroy => {
-            }
+            ext_workspace_handle_v1::Request::Remove
+            | ext_workspace_handle_v1::Request::Destroy => {}
             _ => {}
         }
     }
@@ -279,10 +280,7 @@ fn enqueue_request_for_handle(
 ) {
     for session in ext_state.sessions.values_mut() {
         if session.manager.client().as_ref() == Some(client)
-            && session
-                .workspaces
-                .values()
-                .any(|rec| rec.handle == *handle)
+            && session.workspaces.values().any(|rec| rec.handle == *handle)
         {
             session.pending_requests.push(req);
             return;
@@ -298,7 +296,12 @@ impl State {
         for req in requests {
             match req {
                 PendingWorkspaceRequest::Activate(ws_id) => {
-                    let Some(kind) = self.core.layout.workspaces.get(ws_id).map(|ws| ws.kind.clone())
+                    let Some(kind) = self
+                        .core
+                        .layout
+                        .workspaces
+                        .get(ws_id)
+                        .map(|ws| ws.kind.clone())
                     else {
                         continue;
                     };
@@ -333,8 +336,12 @@ impl State {
                 }
                 PendingWorkspaceRequest::Deactivate(ws_id) => {
                     if self.core.layout.active_special_workspace == Some(ws_id)
-                        && let Some(WorkspaceKind::Special(name)) =
-                            self.core.layout.workspaces.get(ws_id).map(|ws| ws.kind.clone())
+                        && let Some(WorkspaceKind::Special(name)) = self
+                            .core
+                            .layout
+                            .workspaces
+                            .get(ws_id)
+                            .map(|ws| ws.kind.clone())
                     {
                         self.core
                             .layout
@@ -406,7 +413,13 @@ impl State {
             return;
         };
 
-        for session in self.core.protocols.ext_workspace_state.sessions.values_mut() {
+        for session in self
+            .core
+            .protocols
+            .ext_workspace_state
+            .sessions
+            .values_mut()
+        {
             if session.manager.client().as_ref() != Some(&bound_client) {
                 continue;
             }
@@ -431,7 +444,12 @@ impl State {
             .layout
             .monitors
             .keys()
-            .filter_map(|&oid| self.core.outputs.get(oid).map(|rt| (oid, rt.output.clone())))
+            .filter_map(|&oid| {
+                self.core
+                    .outputs
+                    .get(oid)
+                    .map(|rt| (oid, rt.output.clone()))
+            })
             .collect();
         let desired_workspaces = self.collect_desired_ext_workspaces();
 

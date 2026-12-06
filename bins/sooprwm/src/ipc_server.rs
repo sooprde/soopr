@@ -31,9 +31,7 @@ use soopr_config::{
 use soopr_core::{
     geometry::LogicalRect,
     id::{OutputId, WindowId, WorkspaceId},
-    layout::{
-        Direction, LayoutOp, TargetMode, WorkspaceTarget, workspace::WorkspaceKind,
-    },
+    layout::{Direction, LayoutOp, TargetMode, WorkspaceTarget, workspace::WorkspaceKind},
 };
 use soopr_ipc::{
     Action, DpmsAction, Event, IpcDirection, LayerInfo, LayerInteractivityInfo, LayerLevelInfo,
@@ -107,7 +105,11 @@ impl EventSource for IpcSocketSource {
             .process_events(readiness, token, |r, _| callback(r, &mut ()))
     }
 
-    fn register(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> calloop::Result<()> {
+    fn register(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
         self.inner.interest = if self.want_write.get() {
             Interest::BOTH
         } else {
@@ -318,7 +320,11 @@ impl IpcServerState {
         self.pending.config_outcome = Some(Err(error));
     }
 
-    fn disconnect_client(&mut self, client_id: IpcClientId, loop_handle: &LoopHandle<'static, State>) {
+    fn disconnect_client(
+        &mut self,
+        client_id: IpcClientId,
+        loop_handle: &LoopHandle<'static, State>,
+    ) {
         if let Some(client) = self.clients.remove(client_id)
             && let Some(token) = client.token
         {
@@ -598,7 +604,10 @@ impl State {
             }
 
             if line_too_long {
-                tracing::warn!(?client_id, "Disconnecting IPC client exceeding 64 KiB request limit");
+                tracing::warn!(
+                    ?client_id,
+                    "Disconnecting IPC client exceeding 64 KiB request limit"
+                );
                 if let Some(mut removed) = self.core.ipc.clients.remove(client_id) {
                     removed.token = None;
                 }
@@ -755,9 +764,8 @@ impl State {
                     let updated_toml =
                         set_dotted_key_preserving_format(&base_toml, &dotted_key, &toml_value)
                             .map_err(|err| err.to_string())?;
-                    let validated =
-                        parse_and_validate_str(&updated_toml, &self.core.config_path)
-                            .map_err(|err| err.to_string())?;
+                    let validated = parse_and_validate_str(&updated_toml, &self.core.config_path)
+                        .map_err(|err| err.to_string())?;
                     self.core.ephemeral_config_toml = Some(updated_toml);
                     self.apply_validated_config(validated);
                     self.core.ipc.mark_config_reloaded();
@@ -766,8 +774,19 @@ impl State {
             }
             Request::ApplyTheme(theme) => {
                 self.core.active_theme = theme;
-                let Backend::Winit(wb) = &mut self.backend;
-                wb.full_redraw = 4;
+                match &mut self.backend {
+                    Backend::Winit(wb) => {
+                        wb.full_redraw = 4;
+                    }
+                    Backend::Tty(_) => {
+                        for (_, out_rt) in &mut self.core.outputs {
+                            out_rt.damage_tracker =
+                                smithay::backend::renderer::damage::OutputDamageTracker::from_output(
+                                    &out_rt.output,
+                                );
+                        }
+                    }
+                }
                 self.core.ipc.mark_theme_changed();
                 self.schedule_all_outputs_redraw();
                 Ok(Response::Handled)
@@ -797,9 +816,10 @@ impl State {
                     match &ws.kind {
                         WorkspaceKind::Regular(num) => {
                             let n = *num;
-                            self.core
-                                .layout
-                                .apply(LayoutOp::SwitchWorkspace { output: None, index: n });
+                            self.core.layout.apply(LayoutOp::SwitchWorkspace {
+                                output: None,
+                                index: n,
+                            });
                         }
                         WorkspaceKind::Special(name) => {
                             if self.core.layout.active_special_workspace != Some(ws_id) {
@@ -874,9 +894,10 @@ impl State {
                     return Err(format!("workspace `{index}` out of range 1..=10"));
                 }
                 self.core.focused_on_demand_layer = None;
-                self.core
-                    .layout
-                    .apply(LayoutOp::SwitchWorkspace { output: None, index });
+                self.core.layout.apply(LayoutOp::SwitchWorkspace {
+                    output: None,
+                    index,
+                });
                 self.sync_layout_and_focus();
                 Ok(())
             }
@@ -937,6 +958,9 @@ impl State {
                         DpmsAction::Off => false,
                         DpmsAction::Toggle => !out_rt.dpms_on,
                     };
+                }
+                if matches!(self.backend, Backend::Tty(_)) {
+                    crate::backend::tty::apply_tty_dpms_state(self);
                 }
                 self.core.ipc.mark_outputs_dirty();
                 self.schedule_all_outputs_redraw();
@@ -1026,8 +1050,7 @@ impl State {
                 workspaces: self.build_ipc_workspaces(),
             });
         }
-        if let Some((id, name, output, focused)) =
-            self.core.ipc.pending.activated_workspace.take()
+        if let Some((id, name, output, focused)) = self.core.ipc.pending.activated_workspace.take()
         {
             batch.push(Event::WorkspaceActivated {
                 id,
@@ -1042,8 +1065,14 @@ impl State {
                 windows: self.build_ipc_windows(),
             });
         } else {
-            let changed: Vec<WindowId> =
-                self.core.ipc.pending.changed_windows.iter().copied().collect();
+            let changed: Vec<WindowId> = self
+                .core
+                .ipc
+                .pending
+                .changed_windows
+                .iter()
+                .copied()
+                .collect();
             for win_id in changed {
                 if let Some(info) = self.build_single_ipc_window(win_id) {
                     batch.push(Event::WindowOpenedOrChanged { window: info });
@@ -1400,7 +1429,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        std::env::temp_dir().join(format!("soopr-ipc-test-{tag}-{}-{nanos}.sock", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "soopr-ipc-test-{tag}-{}-{nanos}.sock",
+            std::process::id()
+        ))
     }
 
     #[test]

@@ -1,34 +1,59 @@
 pub mod compositor;
 pub mod layer;
+pub mod sandbox;
 pub mod selection;
 pub mod workspace;
 pub mod xdg;
 
+use indexmap::IndexMap;
 use smithay::{
+    backend::drm::DrmNode,
     input::{
         Seat, SeatState,
         keyboard::{KeyboardHandle, XkbConfig},
         pointer::PointerHandle,
+        touch::TouchHandle,
     },
     output::Output,
     reexports::wayland_server::{DisplayHandle, protocol::wl_output::WlOutput},
     wayland::{
         alpha_modifier::AlphaModifierState,
+        commit_timing::CommitTimingManagerState,
         compositor::CompositorState,
         cursor_shape::CursorShapeManagerState,
         dmabuf::DmabufState,
+        drm_lease::DrmLeaseState,
+        drm_syncobj::DrmSyncobjState,
+        fifo::FifoManagerState,
         fixes::FixesState,
         foreign_toplevel_list::ForeignToplevelListState,
         fractional_scale::FractionalScaleManagerState,
+        input_method::InputMethodManagerState,
+        keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         output::{OutputHandler, OutputManagerState},
-        selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
+        pointer_constraints::PointerConstraintsState,
+        pointer_gestures::PointerGesturesState,
+        pointer_warp::PointerWarpManager as PointerWarpManagerState,
+        presentation::PresentationState,
+        relative_pointer::RelativePointerManagerState,
+        security_context::SecurityContextState,
+        selection::{
+            data_device::DataDeviceState,
+            ext_data_control::DataControlState as ExtDataControlState,
+            primary_selection::PrimarySelectionState,
+            wlr_data_control::DataControlState as WlrDataControlState,
+        },
         shell::{
             wlr_layer::WlrLayerShellState,
             xdg::{XdgShellState, decoration::XdgDecorationState, dialog::XdgDialogState},
         },
         shm::ShmState,
         single_pixel_buffer::SinglePixelBufferState,
+        tablet_manager::TabletManagerState,
+        text_input::TextInputManagerState,
         viewporter::ViewporterState,
+        virtual_keyboard::VirtualKeyboardManagerState,
+        virtual_pointer::VirtualPointerManagerState,
         xdg_activation::XdgActivationState,
         xdg_system_bell::XdgSystemBellState,
         xdg_toplevel_icon::XdgToplevelIconManager as XdgToplevelIconManagerState,
@@ -37,13 +62,33 @@ use smithay::{
 };
 use soopr_config::InputConfig;
 
-use crate::{protocols::workspace::ExtWorkspaceManagerState, state::State};
+use crate::{
+    protocols::{sandbox::client_is_trusted, workspace::ExtWorkspaceManagerState},
+    state::State,
+};
 
-/// Central container for registered Wayland protocol globals (Milestones 0–3a).
+/// Central container for registered Wayland protocol globals (Milestones 0–4).
 pub struct WaylandProtocolStates {
     pub compositor_state: CompositorState,
     pub shm_state: ShmState,
     pub dmabuf_state: DmabufState,
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
+    pub drm_lease_states: IndexMap<DrmNode, DrmLeaseState>,
+    #[expect(
+        dead_code,
+        reason = "Keeps wp_fifo_manager_v1 global alive for Display lifetime (dispatched via Dispatch2)"
+    )]
+    pub fifo_manager_state: FifoManagerState,
+    #[expect(
+        dead_code,
+        reason = "Keeps wp_commit_timing_manager_v1 global alive for Display lifetime (dispatched via Dispatch2)"
+    )]
+    pub commit_timing_manager_state: CommitTimingManagerState,
+    #[expect(
+        dead_code,
+        reason = "Keeps wp_presentation (v2) global alive for Display lifetime (dispatched via Dispatch2)"
+    )]
+    pub presentation_state: PresentationState,
     pub xdg_shell_state: XdgShellState,
     #[expect(
         dead_code,
@@ -100,8 +145,61 @@ pub struct WaylandProtocolStates {
     )]
     pub cursor_shape_state: CursorShapeManagerState,
     pub seat_state: SeatState<State>,
+    #[expect(
+        dead_code,
+        reason = "Keeps zwp_tablet_manager_v2 global alive for Display lifetime"
+    )]
+    pub tablet_manager_state: TabletManagerState,
+    #[expect(
+        dead_code,
+        reason = "Keeps zwp_virtual_keyboard_manager_v1 global alive for Display lifetime"
+    )]
+    pub virtual_keyboard_state: VirtualKeyboardManagerState,
+    #[expect(
+        dead_code,
+        reason = "Keeps zwlr_virtual_pointer_manager_v1 global alive for Display lifetime"
+    )]
+    pub virtual_pointer_state: VirtualPointerManagerState,
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
+    pub ext_data_control_state: ExtDataControlState,
+    pub wlr_data_control_state: WlrDataControlState,
+    #[expect(
+        dead_code,
+        reason = "Keeps zwp_pointer_constraints_v1 global alive for Display lifetime"
+    )]
+    pub pointer_constraints_state: PointerConstraintsState,
+    #[expect(
+        dead_code,
+        reason = "Keeps zwp_relative_pointer_manager_v1 global alive for Display lifetime"
+    )]
+    pub relative_pointer_state: RelativePointerManagerState,
+    #[expect(
+        dead_code,
+        reason = "Keeps wp_pointer_warp_v1 global alive for Display lifetime"
+    )]
+    pub pointer_warp_state: PointerWarpManagerState,
+    #[expect(
+        dead_code,
+        reason = "Keeps zwp_pointer_gestures_v1 global alive for Display lifetime"
+    )]
+    pub pointer_gestures_state: PointerGesturesState,
+    pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
+    #[expect(
+        dead_code,
+        reason = "Keeps zwp_text_input_manager_v3 global alive for Display lifetime"
+    )]
+    pub text_input_state: TextInputManagerState,
+    #[expect(
+        dead_code,
+        reason = "Keeps zwp_input_method_manager_v2 global alive for Display lifetime"
+    )]
+    pub input_method_state: InputMethodManagerState,
+    #[expect(
+        dead_code,
+        reason = "Keeps wp_security_context_manager_v1 global alive for Display lifetime"
+    )]
+    pub security_context_state: SecurityContextState,
     #[expect(
         dead_code,
         reason = "Keeps wl_output / zxdg_output_manager_v1 global alive for Display lifetime"
@@ -119,6 +217,7 @@ pub struct InitializedSeat {
     pub seat: Seat<State>,
     pub keyboard: KeyboardHandle<State>,
     pub pointer: PointerHandle<State>,
+    pub touch: TouchHandle<State>,
 }
 
 impl WaylandProtocolStates {
@@ -129,6 +228,10 @@ impl WaylandProtocolStates {
         let compositor_state = CompositorState::new::<State>(display_handle);
         let shm_state = ShmState::new::<State>(display_handle, Vec::new());
         let dmabuf_state = DmabufState::new();
+        let fifo_manager_state = FifoManagerState::new::<State>(display_handle);
+        let commit_timing_manager_state = CommitTimingManagerState::new::<State>(display_handle);
+        let presentation_state =
+            PresentationState::new::<State>(display_handle, libc::CLOCK_MONOTONIC as u32);
         let xdg_shell_state = XdgShellState::new::<State>(display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<State>(display_handle);
         let xdg_dialog_state = XdgDialogState::new::<State>(display_handle);
@@ -139,9 +242,12 @@ impl WaylandProtocolStates {
         let xdg_toplevel_tag_state = XdgToplevelTagManagerState::new::<State>(display_handle);
         let xdg_system_bell_state = XdgSystemBellState::new::<State>(display_handle);
 
-        let layer_shell_state = WlrLayerShellState::new::<State>(display_handle);
+        // Layer-shell and foreign-toplevel-list expose panels/window titles: trusted clients only.
+        let layer_shell_state =
+            WlrLayerShellState::new_with_filter::<State, _>(display_handle, client_is_trusted);
         let ext_workspace_state = ExtWorkspaceManagerState::new(display_handle);
-        let foreign_toplevel_list_state = ForeignToplevelListState::new::<State>(display_handle);
+        let foreign_toplevel_list_state =
+            ForeignToplevelListState::new_with_filter::<State>(display_handle, client_is_trusted);
 
         let viewporter_state = ViewporterState::new::<State>(display_handle);
         let fractional_scale_state = FractionalScaleManagerState::new::<State>(display_handle);
@@ -150,6 +256,11 @@ impl WaylandProtocolStates {
         let cursor_shape_state = CursorShapeManagerState::new::<State>(display_handle);
 
         let mut seat_state = SeatState::<State>::new();
+        let tablet_manager_state = TabletManagerState::new::<State>(display_handle);
+        let virtual_keyboard_state =
+            VirtualKeyboardManagerState::new::<State, _>(display_handle, client_is_trusted);
+        let virtual_pointer_state =
+            VirtualPointerManagerState::new::<State, _>(display_handle, client_is_trusted);
         let mut seat = seat_state.new_wl_seat(display_handle, "seat-0");
 
         let xkb = XkbConfig {
@@ -175,10 +286,39 @@ impl WaylandProtocolStates {
             .map_err(|err| format!("failed to initialize XKB keyboard on seat-0: {err}"))?;
 
         let pointer = seat.add_pointer();
-        let _touch = seat.add_touch();
+        let touch = seat.add_touch();
 
         let data_device_state = DataDeviceState::new::<State>(display_handle);
         let primary_selection_state = PrimarySelectionState::new::<State>(display_handle);
+
+        // M3b: privileged clipboard managers (`cliphist`, `wl-paste --watch`) are hidden from
+        // `wp-security-context-v1` sandboxed clients via the global filter.
+        let ext_data_control_state = ExtDataControlState::new::<State, _>(
+            display_handle,
+            Some(&primary_selection_state),
+            client_is_trusted,
+        );
+        let wlr_data_control_state = WlrDataControlState::new::<State, _>(
+            display_handle,
+            Some(&primary_selection_state),
+            client_is_trusted,
+        );
+
+        // M3b: gaming / VM pointer & keyboard protocols.
+        let pointer_constraints_state = PointerConstraintsState::new::<State>(display_handle);
+        let relative_pointer_state = RelativePointerManagerState::new::<State>(display_handle);
+        let pointer_warp_state = PointerWarpManagerState::new::<State>(display_handle);
+        let pointer_gestures_state = PointerGesturesState::new::<State>(display_handle);
+        let keyboard_shortcuts_inhibit_state =
+            KeyboardShortcutsInhibitState::new::<State>(display_handle);
+
+        // M3b: IME (text-input-v3 for clients, input-method-v2 only for trusted IME daemons)
+        // and wp-security-context-v1 (a sandboxed client may not mint further contexts).
+        let text_input_state = TextInputManagerState::new::<State>(display_handle);
+        let input_method_state =
+            InputMethodManagerState::new::<State, _>(display_handle, client_is_trusted);
+        let security_context_state =
+            SecurityContextState::new::<State, _>(display_handle, client_is_trusted);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<State>(display_handle);
         let fixes_state = FixesState::new::<State>(display_handle);
 
@@ -187,6 +327,11 @@ impl WaylandProtocolStates {
                 compositor_state,
                 shm_state,
                 dmabuf_state,
+                drm_syncobj_state: None,
+                drm_lease_states: IndexMap::new(),
+                fifo_manager_state,
+                commit_timing_manager_state,
+                presentation_state,
                 xdg_shell_state,
                 xdg_decoration_state,
                 xdg_dialog_state,
@@ -203,8 +348,21 @@ impl WaylandProtocolStates {
                 alpha_modifier_state,
                 cursor_shape_state,
                 seat_state,
+                tablet_manager_state,
+                virtual_keyboard_state,
+                virtual_pointer_state,
                 data_device_state,
                 primary_selection_state,
+                ext_data_control_state,
+                wlr_data_control_state,
+                pointer_constraints_state,
+                relative_pointer_state,
+                pointer_warp_state,
+                pointer_gestures_state,
+                keyboard_shortcuts_inhibit_state,
+                text_input_state,
+                input_method_state,
+                security_context_state,
                 output_manager_state,
                 fixes_state,
             },
@@ -212,6 +370,7 @@ impl WaylandProtocolStates {
                 seat,
                 keyboard,
                 pointer,
+                touch,
             },
         ))
     }
@@ -234,7 +393,7 @@ mod tests {
     use crate::state::State;
 
     #[test]
-    fn all_m3a_wayland_globals_register_cleanly_on_display() -> Result<(), String> {
+    fn all_m3b_wayland_globals_register_cleanly_on_display() -> Result<(), String> {
         let display = Display::<State>::new().map_err(|e| e.to_string())?;
         let dh = display.handle();
         let _initialized = WaylandProtocolStates::new(&dh, &InputConfig::default())?;

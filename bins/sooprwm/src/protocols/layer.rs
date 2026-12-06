@@ -2,9 +2,10 @@ use std::sync::Mutex;
 
 use smithay::{
     backend::renderer::{
-        BufferType, ContextId, ImportMemWl, Renderer, buffer_dimensions, buffer_has_alpha,
+        BufferType, ContextId, ImportMemWl, Renderer, Texture, buffer_dimensions, buffer_has_alpha,
         element::{Id, Kind, texture::TextureRenderElement},
-        gles::{GlesRenderer, GlesTexture},
+        gles::GlesTexture,
+        multigpu::MultiTexture,
         utils::DamageBag,
     },
     desktop::{
@@ -48,12 +49,12 @@ pub struct TrackedLayerSurface {
 }
 
 /// Fast-path GPU-uploaded texture for `Layer::Background` `wl_shm` surfaces (`awww` optimization,
-/// `01_ARCHITECTURE.md` §4.3 item 2). Uploading immediately to `GlesTexture` and calling
+/// `01_ARCHITECTURE.md` §4.3 item 2). Uploading immediately to VRAM and calling
 /// `wl_buffer.release()` allows `awww-daemon` to `munmap` its `~19 MB` shared memory pool down to `< 3.5 MiB` RSS.
-pub struct FastShmLayerTexture {
+pub struct FastShmLayerTexture<T: smithay::backend::renderer::Texture> {
     pub element_id: Id,
-    pub context_id: ContextId<GlesTexture>,
-    pub texture: GlesTexture,
+    pub context_id: ContextId<T>,
+    pub texture: T,
     pub buffer_dims: Size<i32, BufferCoord>,
     pub buffer_scale: i32,
     pub buffer_transform: Transform,
@@ -68,7 +69,7 @@ struct FastShmHookRegistered {
     installed: bool,
 }
 
-type FastShmUserData = Mutex<Option<FastShmLayerTexture>>;
+type FastShmUserData<T> = Mutex<Option<FastShmLayerTexture<T>>>;
 
 impl WlrLayerShellHandler for State {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
@@ -93,7 +94,13 @@ impl WlrLayerShellHandler for State {
                     .and_then(|oid| self.core.outputs.get(oid))
                     .map(|rt| rt.output.clone())
             })
-            .or_else(|| self.core.outputs.values().next().map(|rt| rt.output.clone()));
+            .or_else(|| {
+                self.core
+                    .outputs
+                    .values()
+                    .next()
+                    .map(|rt| rt.output.clone())
+            });
 
         let Some(output) = resolved_output else {
             // 0-output headless state: gracefully close layer surface rather than panicking.
@@ -167,7 +174,7 @@ impl WlrLayerShellHandler for State {
 
 impl State {
     /// Intercepts `wl_shm` commits on `Layer::Background` surfaces (`awww-daemon`), immediately
-    /// uploading pixel data into VRAM (`GlesTexture`) and firing `wl_buffer.release()` on the spot
+    /// uploading pixel data into VRAM and firing `wl_buffer.release()` on the spot
     /// so `awww` releases its `~19 MB` shared memory pool immediately (`01_ARCHITECTURE.md` §4.3).
     pub fn preprocess_background_layer_shm_commit(&mut self, surface: &WlSurface) {
         let Some(tracked) = self.core.tracked_layers.get(&surface.id()) else {
@@ -179,181 +186,24 @@ impl State {
             return;
         }
 
-        let Backend::Winit(winit_backend) = &mut self.backend;
-        let renderer: &mut GlesRenderer = winit_backend.graphics.renderer();
-        let ctx_id = renderer.context_id();
-
         let mut should_install_hook = false;
 
-        compositor::with_states(surface, |states| {
-            states
-                .data_map
-                .insert_if_missing_threadsafe(|| FastShmUserData::new(None));
-            let hook_tracker = states
-                .data_map
-                .get_or_insert_threadsafe(|| Mutex::new(FastShmHookRegistered::default()));
-            if let Ok(mut hg) = hook_tracker.lock()
-                && !hg.installed
-            {
-                hg.installed = true;
-                should_install_hook = true;
+        match &mut self.backend {
+            Backend::Winit(winit_backend) => {
+                should_install_hook =
+                    preprocess_shm_with_renderer(winit_backend.graphics.renderer(), surface);
             }
-
-            let is_shm_new = {
-                let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
-                match attrs_guard.current().buffer.as_ref() {
-                    Some(BufferAssignment::NewBuffer(buf)) => {
-                        matches!(
-                            smithay::backend::renderer::buffer_type(buf),
-                            Some(BufferType::Shm)
-                        )
-                    }
-                    _ => false,
-                }
-            };
-
-            if is_shm_new {
-                let (wl_buf, buffer_scale, buffer_transform, raw_damage) = {
-                    let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
-                    let attrs = attrs_guard.current();
-                    let Some(BufferAssignment::NewBuffer(buf)) = attrs.buffer.take() else {
-                        return;
-                    };
-                    let scale = attrs.buffer_scale.max(1);
-                    let transform: Transform = attrs.buffer_transform.into();
-                    let dmg: Vec<Damage> = std::mem::take(&mut attrs.damage);
-                    (buf, scale, transform, dmg)
-                };
-
-                let Some(dims) = buffer_dimensions(&wl_buf) else {
-                    wl_buf.release();
-                    if let Some(slot) = states.data_map.get::<FastShmUserData>()
-                        && let Ok(mut guard) = slot.lock()
-                    {
-                        *guard = None;
-                    }
-                    return;
-                };
-
-                let is_opaque = !buffer_has_alpha(&wl_buf).unwrap_or(true);
-                let surface_size = dims.to_logical(buffer_scale, buffer_transform);
-                let (src_logical, dst_logical) = resolve_viewport_geometry(states, surface_size);
-
-                let full_buf_rect = Rectangle::from_size(dims);
-                let mut buffer_damage: Vec<Rectangle<i32, BufferCoord>> = raw_damage
-                    .into_iter()
-                    .filter_map(|d| match d {
-                        Damage::Buffer(r) => r.intersection(full_buf_rect),
-                        Damage::Surface(r) => {
-                            let local_rect = map_dst_rect_to_surface_local(
-                                r,
-                                src_logical,
-                                dst_logical,
-                                surface_size,
-                            );
-                            local_rect
-                                .to_i32_up()
-                                .to_buffer(buffer_scale, buffer_transform, &surface_size)
-                                .intersection(full_buf_rect)
-                        }
-                    })
-                    .collect();
-
-                if buffer_damage.is_empty() {
-                    buffer_damage.push(full_buf_rect);
-                }
-
-                match renderer.import_shm_buffer(&wl_buf, Some(states), &buffer_damage) {
-                    Ok(tex) => {
-                        if let Some(slot) = states.data_map.get::<FastShmUserData>()
-                            && let Ok(mut guard) = slot.lock()
-                        {
-                            match guard.as_mut() {
-                                Some(existing)
-                                    if existing.context_id == ctx_id
-                                        && existing.buffer_dims == dims =>
-                                {
-                                    existing.texture = tex;
-                                    existing.buffer_scale = buffer_scale;
-                                    existing.buffer_transform = buffer_transform;
-                                    existing.src_logical = src_logical;
-                                    existing.dst_logical = dst_logical;
-                                    existing.is_opaque = is_opaque;
-                                    existing.damage_bag.add(buffer_damage);
-                                }
-                                _ => {
-                                    let mut bag = DamageBag::default();
-                                    bag.add([full_buf_rect]);
-                                    *guard = Some(FastShmLayerTexture {
-                                        element_id: Id::from_wayland_resource(surface),
-                                        context_id: ctx_id,
-                                        texture: tex,
-                                        buffer_dims: dims,
-                                        buffer_scale,
-                                        buffer_transform,
-                                        src_logical,
-                                        dst_logical,
-                                        is_opaque,
-                                        damage_bag: bag,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "Failed to upload background layer wl_shm buffer into GlesRenderer"
-                        );
-                    }
-                }
-
-                // Instant CPU memory release (`awww` immediately munmaps its ~19 MB SHM pool!).
-                wl_buf.release();
-                return;
-            }
-
-            // Handle `BufferAssignment::Removed`, non-SHM `NewBuffer` (DMA-BUF), or viewport-only commits.
-            let buffer_state_kind = {
-                let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
-                match attrs_guard.current().buffer.as_ref() {
-                    Some(BufferAssignment::Removed) | Some(BufferAssignment::NewBuffer(_)) => true,
-                    None => false,
-                }
-            };
-
-            if buffer_state_kind {
-                // Either unmapped (`Removed`) or switched to DMA-BUF/1px buffer: drop cached SHM texture.
-                if let Some(slot) = states.data_map.get::<FastShmUserData>()
-                    && let Ok(mut guard) = slot.lock()
+            Backend::Tty(tty_backend) => {
+                if tty_backend.session_active
+                    && !tty_backend.is_suspending
+                    && tty_backend.any_output_awake
+                    && let Ok(mut renderer) =
+                        tty_backend.gpus.single_renderer(&tty_backend.render_gpu)
                 {
-                    *guard = None;
-                }
-            } else {
-                // Metadata/viewport-only commit on an existing fast-SHM surface: refresh viewport view!
-                let existing_dims = states
-                    .data_map
-                    .get::<FastShmUserData>()
-                    .and_then(|s| s.lock().ok())
-                    .and_then(|g| {
-                        g.as_ref()
-                            .map(|f| (f.buffer_dims, f.buffer_scale, f.buffer_transform))
-                    });
-
-                if let Some((dims, b_scale, b_transform)) = existing_dims {
-                    let surface_size = dims.to_logical(b_scale, b_transform);
-                    let (src_logical, dst_logical) =
-                        resolve_viewport_geometry(states, surface_size);
-                    if let Some(slot) = states.data_map.get::<FastShmUserData>()
-                        && let Ok(mut guard) = slot.lock()
-                        && let Some(fast) = guard.as_mut()
-                    {
-                        fast.src_logical = src_logical;
-                        fast.dst_logical = dst_logical;
-                    }
+                    should_install_hook = preprocess_shm_with_renderer(&mut renderer, surface);
                 }
             }
-        });
+        }
 
         if should_install_hook {
             add_destruction_hook(surface, |_: &mut Self, surf| {
@@ -364,11 +214,15 @@ impl State {
 
     /// Processes `wl_surface.commit` for a tracked `wlr-layer-shell-v1` surface.
     pub fn handle_layer_surface_commit(&mut self, surface: &WlSurface) {
-        let Some((desktop_layer, output, initial_configure_sent, was_mapped)) = self
-            .core
-            .tracked_layers
-            .get(&surface.id())
-            .map(|t| (t.desktop_layer.clone(), t.output.clone(), t.initial_configure_sent, t.is_mapped))
+        let Some((desktop_layer, output, initial_configure_sent, was_mapped)) =
+            self.core.tracked_layers.get(&surface.id()).map(|t| {
+                (
+                    t.desktop_layer.clone(),
+                    t.output.clone(),
+                    t.initial_configure_sent,
+                    t.is_mapped,
+                )
+            })
         else {
             return;
         };
@@ -393,7 +247,8 @@ impl State {
             return;
         }
 
-        let is_now_mapped = cached.last_acked.is_some() && surface_has_standard_or_fast_buffer(surface);
+        let is_now_mapped =
+            cached.last_acked.is_some() && surface_has_standard_or_fast_buffer(surface);
         let newly_mapped = !was_mapped && is_now_mapped;
         let newly_unmapped = was_mapped && !is_now_mapped;
 
@@ -638,36 +493,220 @@ fn find_exclusive_layer_on(outputs: &[Output], level: WlrLayer) -> Option<Deskto
     None
 }
 
+fn preprocess_shm_with_renderer<R>(renderer: &mut R, surface: &WlSurface) -> bool
+where
+    R: Renderer + ImportMemWl,
+    R::TextureId: Texture + Clone + Send + 'static,
+{
+    let ctx_id = renderer.context_id();
+    let mut should_install_hook = false;
+
+    compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(|| FastShmUserData::<R::TextureId>::new(None));
+        let hook_tracker = states
+            .data_map
+            .get_or_insert_threadsafe(|| Mutex::new(FastShmHookRegistered::default()));
+        if let Ok(mut hg) = hook_tracker.lock()
+            && !hg.installed
+        {
+            hg.installed = true;
+            should_install_hook = true;
+        }
+
+        let is_shm_new = {
+            let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
+            match attrs_guard.current().buffer.as_ref() {
+                Some(BufferAssignment::NewBuffer(buf)) => {
+                    matches!(
+                        smithay::backend::renderer::buffer_type(buf),
+                        Some(BufferType::Shm)
+                    )
+                }
+                _ => false,
+            }
+        };
+
+        if is_shm_new {
+            let (wl_buf, buffer_scale, buffer_transform, raw_damage) = {
+                let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
+                let attrs = attrs_guard.current();
+                let Some(BufferAssignment::NewBuffer(buf)) = attrs.buffer.take() else {
+                    return;
+                };
+                let scale = attrs.buffer_scale.max(1);
+                let transform: Transform = attrs.buffer_transform.into();
+                let dmg: Vec<Damage> = std::mem::take(&mut attrs.damage);
+                (buf, scale, transform, dmg)
+            };
+
+            let Some(dims) = buffer_dimensions(&wl_buf) else {
+                wl_buf.release();
+                if let Some(slot) = states.data_map.get::<FastShmUserData<R::TextureId>>()
+                    && let Ok(mut guard) = slot.lock()
+                {
+                    *guard = None;
+                }
+                return;
+            };
+
+            let is_opaque = !buffer_has_alpha(&wl_buf).unwrap_or(true);
+            let surface_size = dims.to_logical(buffer_scale, buffer_transform);
+            let (src_logical, dst_logical) = resolve_viewport_geometry(states, surface_size);
+
+            let full_buf_rect = Rectangle::from_size(dims);
+            let mut buffer_damage: Vec<Rectangle<i32, BufferCoord>> = raw_damage
+                .into_iter()
+                .filter_map(|d| match d {
+                    Damage::Buffer(r) => r.intersection(full_buf_rect),
+                    Damage::Surface(r) => {
+                        let local_rect =
+                            map_dst_rect_to_surface_local(r, src_logical, dst_logical, surface_size);
+                        local_rect
+                            .to_i32_up()
+                            .to_buffer(buffer_scale, buffer_transform, &surface_size)
+                            .intersection(full_buf_rect)
+                    }
+                })
+                .collect();
+
+            if buffer_damage.is_empty() {
+                buffer_damage.push(full_buf_rect);
+            }
+
+            match renderer.import_shm_buffer(&wl_buf, Some(states), &buffer_damage) {
+                Ok(tex) => {
+                    if let Some(slot) = states.data_map.get::<FastShmUserData<R::TextureId>>()
+                        && let Ok(mut guard) = slot.lock()
+                    {
+                        match guard.as_mut() {
+                            Some(existing)
+                                if existing.context_id == ctx_id && existing.buffer_dims == dims =>
+                            {
+                                existing.texture = tex;
+                                existing.buffer_scale = buffer_scale;
+                                existing.buffer_transform = buffer_transform;
+                                existing.src_logical = src_logical;
+                                existing.dst_logical = dst_logical;
+                                existing.is_opaque = is_opaque;
+                                existing.damage_bag.add(buffer_damage);
+                            }
+                            _ => {
+                                let mut bag = DamageBag::default();
+                                bag.add([full_buf_rect]);
+                                *guard = Some(FastShmLayerTexture {
+                                    element_id: Id::from_wayland_resource(surface),
+                                    context_id: ctx_id,
+                                    texture: tex,
+                                    buffer_dims: dims,
+                                    buffer_scale,
+                                    buffer_transform,
+                                    src_logical,
+                                    dst_logical,
+                                    is_opaque,
+                                    damage_bag: bag,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to upload background layer wl_shm buffer into renderer"
+                    );
+                }
+            }
+
+            // Instant CPU memory release (`awww` immediately munmaps its ~19 MB SHM pool!).
+            wl_buf.release();
+            return;
+        }
+
+        let buffer_state_kind = {
+            let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
+            match attrs_guard.current().buffer.as_ref() {
+                Some(BufferAssignment::Removed) | Some(BufferAssignment::NewBuffer(_)) => true,
+                None => false,
+            }
+        };
+
+        if buffer_state_kind {
+            if let Some(slot) = states.data_map.get::<FastShmUserData<R::TextureId>>()
+                && let Ok(mut guard) = slot.lock()
+            {
+                *guard = None;
+            }
+        } else {
+            let existing_dims = states
+                .data_map
+                .get::<FastShmUserData<R::TextureId>>()
+                .and_then(|s| s.lock().ok())
+                .and_then(|g| {
+                    g.as_ref()
+                        .map(|f| (f.buffer_dims, f.buffer_scale, f.buffer_transform))
+                });
+
+            if let Some((dims, b_scale, b_transform)) = existing_dims {
+                let surface_size = dims.to_logical(b_scale, b_transform);
+                let (src_logical, dst_logical) = resolve_viewport_geometry(states, surface_size);
+                if let Some(slot) = states.data_map.get::<FastShmUserData<R::TextureId>>()
+                    && let Ok(mut guard) = slot.lock()
+                    && let Some(fast) = guard.as_mut()
+                {
+                    fast.src_logical = src_logical;
+                    fast.dst_logical = dst_logical;
+                }
+            }
+        }
+    });
+
+    should_install_hook
+}
+
+fn fast_shm_dst_logical(states: &compositor::SurfaceData) -> Option<Size<i32, Logical>> {
+    states
+        .data_map
+        .get::<FastShmUserData<GlesTexture>>()
+        .and_then(|s| s.lock().ok())
+        .and_then(|g| g.as_ref().map(|f| f.dst_logical))
+        .or_else(|| {
+            states
+                .data_map
+                .get::<FastShmUserData<MultiTexture>>()
+                .and_then(|s| s.lock().ok())
+                .and_then(|g| g.as_ref().map(|f| f.dst_logical))
+        })
+}
+
 /// Checks whether `surface` currently has either a standard `RendererSurfaceState` view OR an
 /// uploaded `FastShmLayerTexture` (`awww` fast-released SHM wallpaper).
 #[must_use]
 pub fn surface_has_standard_or_fast_buffer(surface: &WlSurface) -> bool {
-    let has_standard = smithay::backend::renderer::utils::with_renderer_surface_state(
-        surface,
-        |state| state.view().is_some(),
-    )
-    .unwrap_or(false);
+    let has_standard =
+        smithay::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
+            state.view().is_some()
+        })
+        .unwrap_or(false);
     if has_standard {
         return true;
     }
-    compositor::with_states(surface, |states| {
-        states
-            .data_map
-            .get::<FastShmUserData>()
-            .and_then(|s| s.lock().ok())
-            .is_some_and(|g| g.is_some())
-    })
+    compositor::with_states(surface, |states| fast_shm_dst_logical(states).is_some())
 }
 
-/// Builds a `TextureRenderElement<GlesTexture>` if `surface` holds an active `FastShmLayerTexture`.
+/// Builds a `TextureRenderElement<T>` if `surface` holds an active `FastShmLayerTexture<T>`.
 #[must_use]
-pub fn render_element_from_fast_shm_layer(
+pub fn render_element_from_fast_shm_layer<T>(
     surface: &WlSurface,
     phys_location: Point<i32, Physical>,
     alpha: f32,
-) -> Option<TextureRenderElement<GlesTexture>> {
+) -> Option<TextureRenderElement<T>>
+where
+    T: Texture + Clone + Send + 'static,
+{
     compositor::with_states(surface, |states| {
-        let slot = states.data_map.get::<FastShmUserData>()?;
+        let slot = states.data_map.get::<FastShmUserData<T>>()?;
         let guard = slot.lock().ok()?;
         let fast = guard.as_ref()?;
 
@@ -715,24 +754,18 @@ pub fn main_layer_surface_logical_rect(
     let out_loc = output.current_location().to_f64();
     let local_loc = layer_local_origin(output, layer);
 
-    let main_size = compositor::with_states(layer.wl_surface(), |states| {
-        states
-            .data_map
-            .get::<FastShmUserData>()
-            .and_then(|s| s.lock().ok())
-            .and_then(|g| g.as_ref().map(|f| f.dst_logical))
-    })
-    .or_else(|| {
-        let geo = layer.geometry();
-        (geo.size.w > 0 && geo.size.h > 0).then_some(geo.size)
-    })
-    .unwrap_or_else(|| {
-        let cached = layer.cached_state();
-        cached
-            .last_acked
-            .and_then(|c| c.state.size)
-            .unwrap_or(cached.size)
-    });
+    let main_size = compositor::with_states(layer.wl_surface(), fast_shm_dst_logical)
+        .or_else(|| {
+            let geo = layer.geometry();
+            (geo.size.w > 0 && geo.size.h > 0).then_some(geo.size)
+        })
+        .unwrap_or_else(|| {
+            let cached = layer.cached_state();
+            cached
+                .last_acked
+                .and_then(|c| c.state.size)
+                .unwrap_or(cached.size)
+        });
 
     LogicalRect::new(
         out_loc.x + f64::from(local_loc.x),
@@ -761,11 +794,7 @@ pub fn hit_test_desktop_layer(
 
     // Fallback hit-test for `FastShmLayerTexture` background surfaces (where `RendererSurfaceState.view` is `None`).
     let hit_fast = compositor::with_states(layer.wl_surface(), |states| {
-        let dst = states
-            .data_map
-            .get::<FastShmUserData>()
-            .and_then(|s| s.lock().ok())
-            .and_then(|g| g.as_ref().map(|f| f.dst_logical))?;
+        let dst = fast_shm_dst_logical(states)?;
         let bounds = Rectangle::<f64, Logical>::from_size(dst.to_f64());
         if !bounds.contains(rel_point) {
             return None;
@@ -783,7 +812,12 @@ pub fn hit_test_desktop_layer(
 
 fn clear_fast_shm_texture(surface: &WlSurface) {
     compositor::with_states(surface, |states| {
-        if let Some(slot) = states.data_map.get::<FastShmUserData>()
+        if let Some(slot) = states.data_map.get::<FastShmUserData<GlesTexture>>()
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = None;
+        }
+        if let Some(slot) = states.data_map.get::<FastShmUserData<MultiTexture>>()
             && let Ok(mut guard) = slot.lock()
         {
             *guard = None;

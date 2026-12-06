@@ -1,4 +1,11 @@
-use std::{path::PathBuf, process::Child, sync::Arc};
+use std::{
+    path::PathBuf,
+    process::Child,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use ahash::AHashMap;
 use slotmap::{SlotMap, SparseSecondaryMap};
@@ -14,6 +21,7 @@ use smithay::{
         Seat,
         keyboard::{KeyboardHandle, XkbConfig},
         pointer::{CursorImageStatus, PointerHandle},
+        touch::TouchHandle,
     },
     output::{Output, Scale},
     reexports::{
@@ -24,11 +32,10 @@ use smithay::{
             protocol::wl_surface::WlSurface,
         },
     },
-    utils::{Logical, Size},
+    utils::{Logical, Point, Size},
     wayland::{
-        compositor::CompositorClientState,
-        foreign_toplevel_list::ForeignToplevelHandle,
-        security_context::SecurityContext,
+        compositor::CompositorClientState, foreign_toplevel_list::ForeignToplevelHandle,
+        keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor, security_context::SecurityContext,
         shell::xdg::ToplevelSurface,
     },
 };
@@ -47,6 +54,7 @@ use crate::{
     ipc_server::IpcServerState,
     protocols::{WaylandProtocolStates, layer::TrackedLayerSurface},
     render::SooprRenderElement,
+    xwayland::XWaylandSatelliteSupervisor,
 };
 
 /// Top-level compositor state partitioned into disjoint `backend` and `core` fields
@@ -62,6 +70,7 @@ impl State {
     pub fn schedule_output_redraw(&mut self, output_id: OutputId) {
         match &self.backend {
             Backend::Winit(_) => schedule_winit_redraw(self, output_id),
+            Backend::Tty(_) => crate::backend::tty::kms::schedule_tty_redraw(self, output_id),
         }
     }
 
@@ -80,9 +89,9 @@ impl State {
             || self.core.config.input.kb_variant != validated.config.input.kb_variant
             || self.core.config.input.kb_model != validated.config.input.kb_model
             || self.core.config.input.kb_options != validated.config.input.kb_options;
-        let repeat_changed =
-            self.core.config.input.repeat_delay_ms != validated.config.input.repeat_delay_ms
-                || self.core.config.input.repeat_rate_hz != validated.config.input.repeat_rate_hz;
+        let repeat_changed = self.core.config.input.repeat_delay_ms
+            != validated.config.input.repeat_delay_ms
+            || self.core.config.input.repeat_rate_hz != validated.config.input.repeat_rate_hz;
 
         self.core.config = validated.config;
         self.core.rules = validated.rules;
@@ -93,8 +102,19 @@ impl State {
             params: self.core.config.to_layout_params(),
         });
 
-        // 2. Apply matching `[[output]]` scale/position overrides (including `"winit"` nested output).
-        self.apply_configured_output_scales();
+        // 2. Apply matching `[[output]]` mode/transform/scale/position overrides and `[input]` device properties.
+        let is_tty = match &mut self.backend {
+            Backend::Winit(_) => false,
+            Backend::Tty(tty) => {
+                tty.apply_input_config_to_all_devices(&self.core.config.input);
+                true
+            }
+        };
+        if is_tty {
+            crate::backend::tty::kms::apply_tty_output_configs(self);
+        } else {
+            self.apply_configured_output_scales();
+        }
         let output_ids: Vec<OutputId> = self.core.outputs.keys().collect();
         for out_id in output_ids {
             self.rearrange_layers_for_output(out_id);
@@ -139,8 +159,9 @@ impl State {
             }
         }
 
-        let Backend::Winit(winit_backend) = &mut self.backend;
-        winit_backend.full_redraw = 4;
+        if let Backend::Winit(winit_backend) = &mut self.backend {
+            winit_backend.full_redraw = 4;
+        }
 
         self.core.ipc.mark_outputs_dirty();
         self.core.ipc.mark_workspaces_dirty();
@@ -168,14 +189,15 @@ impl State {
                 continue;
             };
             let safe_scale = OutputScale::new(cfg_entry.scale);
-            let loc = (cfg_entry.position[0], cfg_entry.position[1]).into();
+            let loc = cfg_entry.position.map(|[x, y]| (x, y).into());
             out_rt.output.change_current_state(
                 None,
                 None,
                 Some(Scale::Fractional(safe_scale.as_f64())),
-                Some(loc),
+                loc,
             );
 
+            let effective_loc = out_rt.output.current_location();
             let logical_size = out_rt
                 .output
                 .current_transform()
@@ -183,8 +205,8 @@ impl State {
                 .to_f64()
                 .to_logical(safe_scale.as_f64());
             let rect = LogicalRect::new(
-                f64::from(cfg_entry.position[0]),
-                f64::from(cfg_entry.position[1]),
+                f64::from(effective_loc.x),
+                f64::from(effective_loc.y),
                 logical_size.w,
                 logical_size.h,
             );
@@ -206,11 +228,55 @@ impl State {
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
     /// Populated when a client connects via `wp-security-context-v1` (e.g., Flatpak sandbox, M3b).
-    #[expect(
-        dead_code,
-        reason = "Populated by SecurityContextHandler in Milestone 3b for sandbox global filtering"
-    )]
     pub security_context: Option<SecurityContext>,
+    /// Number of in-flight `linux-drm-syncobj-v1` `eventfd` blockers held by this client (capped at 64).
+    pub active_syncobj_blockers: AtomicUsize,
+}
+
+impl ClientState {
+    /// Hard per-client limit on active `linux-drm-syncobj-v1` blockers (`04_IMPLEMENTATION_PLAN.md` M4).
+    pub const MAX_SYNCOBJ_BLOCKERS_PER_CLIENT: usize = 64;
+
+    /// `true` for clients that entered through a `wp-security-context-v1` listener socket and
+    /// therefore must never see privileged globals (data-control, IME, layer-shell, ...).
+    #[must_use]
+    pub const fn is_sandboxed(&self) -> bool {
+        self.security_context.is_some()
+    }
+
+    /// Reserves one `linux-drm-syncobj-v1` blocker slot if under [`Self::MAX_SYNCOBJ_BLOCKERS_PER_CLIENT`].
+    #[must_use]
+    pub fn try_acquire_syncobj_blocker_slot(&self) -> bool {
+        let mut cur = self.active_syncobj_blockers.load(Ordering::Acquire);
+        while cur < Self::MAX_SYNCOBJ_BLOCKERS_PER_CLIENT {
+            match self.active_syncobj_blockers.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
+
+    /// Releases a previously acquired `linux-drm-syncobj-v1` blocker slot.
+    pub fn release_syncobj_blocker_slot(&self) {
+        let mut cur = self.active_syncobj_blockers.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.active_syncobj_blockers.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 impl ClientData for ClientState {
@@ -303,21 +369,30 @@ pub struct CoreState {
     pub focused_window: Option<WindowId>,
 
     // --- Seat, Input, & Clipboard State ---
-    #[expect(
-        dead_code,
-        reason = "Primary Seat handle retained alive for upcoming Wayland seat protocol extensions"
-    )]
     pub seat: Seat<State>,
     pub keyboard: KeyboardHandle<State>,
     pub pointer: PointerHandle<State>,
+    pub touch: TouchHandle<State>,
     pub cursor_status: CursorImageStatus,
     pub dnd_icon: Option<WlSurface>,
     pub suppressed_keys: Vec<Keycode>,
     pub clipboard_suppression_counter: u32,
+    /// Number of clipboard/primary selection changes that were *not* classified as echoes.
+    pub clipboard_effective_changes: u64,
+    /// Last absolute pointer position reported by the host (winit) used to derive relative deltas.
+    pub last_host_pointer_pos: Option<Point<f64, Logical>>,
+    /// `(surface, hint)` committed by a `zwp_locked_pointer_v1` client; consumed with `.take()`
+    /// before every `ConstraintRemove` is processed (one-shot lock recursion guard).
+    pub cursor_position_hint: Option<(WlSurface, Point<f64, Logical>)>,
+    /// Shortcut inhibitor currently active for the keyboard-focused surface (focus-gated).
+    pub active_shortcut_inhibitor: Option<KeyboardShortcutsInhibitor>,
     pub spawned_children: Vec<Child>,
 
     // --- Output Arena ---
     pub outputs: SlotMap<OutputId, OutputRuntime>,
+
+    // --- Lazy `xwayland-satellite` Supervisor (0 processes until the first X11 client) ---
+    pub xwayland_satellite: XWaylandSatelliteSupervisor,
 
     // --- Non-Blocking NDJSON IPC Server (`$SOOPR_SOCKET`) ---
     pub ipc: IpcServerState,
@@ -331,5 +406,33 @@ impl CoreState {
     pub fn reap_children(&mut self) {
         self.spawned_children
             .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::ClientState;
+
+    #[test]
+    fn syncobj_blocker_cap_enforces_max_64_slots_per_client() {
+        let client = ClientState::default();
+        for _ in 0..ClientState::MAX_SYNCOBJ_BLOCKERS_PER_CLIENT {
+            assert!(client.try_acquire_syncobj_blocker_slot());
+        }
+        assert_eq!(
+            client.active_syncobj_blockers.load(Ordering::Acquire),
+            ClientState::MAX_SYNCOBJ_BLOCKERS_PER_CLIENT
+        );
+        // 65th concurrent blocker must be rejected to prevent FD exhaustion.
+        assert!(!client.try_acquire_syncobj_blocker_slot());
+
+        client.release_syncobj_blocker_slot();
+        assert_eq!(
+            client.active_syncobj_blockers.load(Ordering::Acquire),
+            ClientState::MAX_SYNCOBJ_BLOCKERS_PER_CLIENT - 1
+        );
+        assert!(client.try_acquire_syncobj_blocker_slot());
     }
 }

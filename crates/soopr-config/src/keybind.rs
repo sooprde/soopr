@@ -58,7 +58,9 @@ impl KeyTrigger {
 
         if let Some(code_str) = trimmed.strip_prefix("code:") {
             let code = code_str.trim().parse::<u32>().map_err(|_| {
-                KeybindParseError(format!("invalid raw keycode `{trimmed}` (expected `code:<u32>`)"))
+                KeybindParseError(format!(
+                    "invalid raw keycode `{trimmed}` (expected `code:<u32>`)"
+                ))
             })?;
             return Ok(Self::RawKeycode(code));
         }

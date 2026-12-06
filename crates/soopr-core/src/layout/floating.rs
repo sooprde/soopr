@@ -475,8 +475,18 @@ impl<W: LayoutElement> FloatingStack<W> {
         let slack_x = (area.width - clamped_w).max(0.0);
         let slack_y = (area.height - clamped_h).max(0.0);
         let step_offset = f64::from((cascade_idx % 8).saturating_add(1)) * CASCADE_STEP;
-        let x = area.x + if slack_x > 1.0 { step_offset % slack_x } else { 0.0 };
-        let y = area.y + if slack_y > 1.0 { step_offset % slack_y } else { 0.0 };
+        let x = area.x
+            + if slack_x > 1.0 {
+                step_offset % slack_x
+            } else {
+                0.0
+            };
+        let y = area.y
+            + if slack_y > 1.0 {
+                step_offset % slack_y
+            } else {
+                0.0
+            };
 
         LogicalRect::new(x, y, clamped_w, clamped_h).clamp_within_bounds(area)
     }
@@ -542,10 +552,10 @@ fn apply_magnetic_snap<W: LayoutElement>(
             continue;
         }
         let o = other.snapped_rect;
-        let vert_overlap =
-            interval_overlap(rect.y, rect.y + rect.height, o.y, o.y + o.height) > -MAGNETIC_SNAP_DISTANCE;
-        let horiz_overlap =
-            interval_overlap(rect.x, rect.x + rect.width, o.x, o.x + o.width) > -MAGNETIC_SNAP_DISTANCE;
+        let vert_overlap = interval_overlap(rect.y, rect.y + rect.height, o.y, o.y + o.height)
+            > -MAGNETIC_SNAP_DISTANCE;
+        let horiz_overlap = interval_overlap(rect.x, rect.x + rect.width, o.x, o.x + o.width)
+            > -MAGNETIC_SNAP_DISTANCE;
 
         if vert_overlap {
             // Left of `other` with gap, or right of `other` with gap, or aligned edges.

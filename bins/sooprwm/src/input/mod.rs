@@ -1,3 +1,4 @@
+pub mod constraints;
 pub mod grabs;
 
 use std::{
@@ -8,9 +9,13 @@ use std::{
 
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        InputTime, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
-        TabletToolDescriptor,
+        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, DeviceCapability, Event,
+        GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent as _,
+        GestureSwipeUpdateEvent as _, InputBackend, InputEvent, InputTime, KeyState,
+        KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+        ProximityState, TabletToolButtonEvent, TabletToolDescriptor,
+        TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState,
+        TouchEvent,
     },
     desktop::{
         LayerSurface as DesktopLayerSurface, PopupKind, PopupManager, WindowSurfaceType,
@@ -19,7 +24,9 @@ use smithay::{
     input::{
         Seat, SeatHandler, SeatState,
         dnd::{DndFocus, Source},
-        keyboard::{FilterResult, KeyboardTarget, KeysymHandle, ModifiersState},
+        keyboard::{
+            FilterResult, KeyboardTarget, Keysym, KeysymHandle, ModifiersState, keysyms as xkb,
+        },
         pointer::{
             AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
             GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
@@ -27,7 +34,7 @@ use smithay::{
             MotionEvent, PointerTarget, RelativeMotionEvent,
         },
         tablet::{
-            Tablet, TabletSeatHandler,
+            Tablet, TabletDescriptor, TabletSeatHandler, TabletSeatTrait,
             tool::{self, TabletToolTarget},
         },
         touch::{
@@ -38,7 +45,7 @@ use smithay::{
     reexports::wayland_server::{DisplayHandle, Resource, protocol::wl_surface::WlSurface},
     utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Serial},
     wayland::{
-        pointer_constraints::PointerConstraintsHandler,
+        input_method::InputMethodSeat,
         seat::WaylandFocus,
         selection::{
             data_device::{WlOfferData, set_data_device_focus},
@@ -48,18 +55,25 @@ use smithay::{
             wlr_layer::{KeyboardInteractivity, Layer as WlrLayer},
             xdg::ToplevelSurface,
         },
+        virtual_keyboard::{
+            VirtualKeyboardBackend, VirtualKeyboardHandler, VirtualKeyboardSpecialEvent,
+        },
+        virtual_pointer::{VirtualPointerBackend, VirtualPointerHandler},
     },
 };
 use soopr_config::{
     BindAction, FollowMouseMode, KeyLookupQuery, ModifiersMask, load_and_validate_config,
 };
 use soopr_core::{
+    geometry::LogicalRect,
     id::{OutputId, WindowId},
     layout::{LayoutOp, TargetMode, WindowPlacement, WorkspaceTarget},
 };
 use soopr_ipc::SOOPR_SOCKET_ENV;
 
 use crate::{
+    backend::Backend,
+    input::constraints::is_input_grab_escape_hatch,
     protocols::layer::{hit_test_desktop_layer, surface_has_standard_or_fast_buffer},
     render::window_geometry_offset,
     state::State,
@@ -464,9 +478,6 @@ impl DndFocus<State> for PointerFocusTarget {
     }
 }
 
-/// Required by Smithay's `impl PointerTarget<State> for WlSurface`; full global advertised in M3b.
-impl PointerConstraintsHandler for State {}
-
 impl SeatHandler for State {
     type KeyboardFocus = KeyboardFocusTarget;
     type PointerFocus = PointerFocusTarget;
@@ -483,6 +494,14 @@ impl SeatHandler for State {
             .and_then(|surf| dh.get_client(surf.id()).ok());
         set_data_device_focus(dh, seat, client.clone());
         set_primary_focus(dh, seat, client);
+
+        // M3b: shortcut inhibitors and pointer constraints are strictly focus-gated.
+        let kb_surface = focused
+            .and_then(WaylandFocus::wl_surface)
+            .map(Cow::into_owned);
+        self.sync_shortcut_inhibitor_with_focus(kb_surface.as_ref());
+        self.sync_pointer_constraint_with_keyboard_focus(kb_surface.as_ref());
+        self.try_activate_pointer_constraint(kb_surface.as_ref());
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -510,7 +529,129 @@ const fn modifiers_to_mask(m: ModifiersState) -> ModifiersMask {
     }
 }
 
+/// Extracts a Linux Virtual Terminal number (`1..=12`) from either XKB `XF86Switch_VT_1..12`
+/// keysyms or an explicit `Ctrl+Alt+F1..F12` chord (`01_ARCHITECTURE.md` §4.1).
+#[must_use]
+pub fn extract_vt_switch_target(
+    mods: &ModifiersState,
+    modified_sym: Keysym,
+    raw_sym: Keysym,
+) -> Option<i32> {
+    let mod_raw = modified_sym.raw();
+    if (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&mod_raw) {
+        return i32::try_from(mod_raw - xkb::KEY_XF86Switch_VT_1 + 1).ok();
+    }
+    let sym_raw = raw_sym.raw();
+    if (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym_raw) {
+        return i32::try_from(sym_raw - xkb::KEY_XF86Switch_VT_1 + 1).ok();
+    }
+    if mods.ctrl && mods.alt && !mods.logo {
+        if (xkb::KEY_F1..=xkb::KEY_F12).contains(&sym_raw) {
+            return i32::try_from(sym_raw - xkb::KEY_F1 + 1).ok();
+        }
+        if (xkb::KEY_F1..=xkb::KEY_F12).contains(&mod_raw) {
+            return i32::try_from(mod_raw - xkb::KEY_F1 + 1).ok();
+        }
+    }
+    None
+}
+
+/// Clamps an arbitrary global logical point `target` onto the union of active monitor rectangles,
+/// returning `(Some(output_id), clamped_pos)` or `None` when 0 monitors are active (Invariant #1).
+#[must_use]
+pub fn clamp_point_to_monitors(
+    monitors: &[(OutputId, LogicalRect)],
+    target: Point<f64, Logical>,
+) -> Option<(OutputId, Point<f64, Logical>)> {
+    if monitors.is_empty() {
+        return None;
+    }
+
+    for &(out_id, rect) in monitors {
+        if rect.contains_point(target.x, target.y) {
+            return Some((out_id, target));
+        }
+    }
+
+    let mut best: Option<(OutputId, Point<f64, Logical>, f64)> = None;
+    for &(out_id, rect) in monitors {
+        let max_x = (rect.x + rect.width - 1e-6).max(rect.x);
+        let max_y = (rect.y + rect.height - 1e-6).max(rect.y);
+        let cx = target.x.clamp(rect.x, max_x);
+        let cy = target.y.clamp(rect.y, max_y);
+        let dx = target.x - cx;
+        let dy = target.y - cy;
+        let dist_sq = dx.mul_add(dx, dy * dy);
+        if best.is_none_or(|(_, _, prev_dist)| dist_sq < prev_dist) {
+            best = Some((out_id, Point::from((cx, cy)), dist_sq));
+        }
+    }
+
+    best.map(|(id, pt, _)| (id, pt))
+}
+
+#[derive(Debug)]
+enum InterceptedKeyAction {
+    Bind(BindAction),
+    VtSwitch(i32),
+}
+
 impl State {
+    /// Processes bare-metal `libinput` (and virtual input) events across all seat capabilities:
+    /// keyboard, relative/absolute pointer, touchpad 3/4-finger gestures, touchscreen, and tablet.
+    pub fn process_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
+        match event {
+            InputEvent::DeviceAdded { device } => self.on_device_added::<B>(device),
+            InputEvent::DeviceRemoved { device } => self.on_device_removed::<B>(device),
+            InputEvent::Keyboard { event } => self.on_keyboard_key_internal::<B>(event, true),
+            InputEvent::PointerMotion { event } => self.on_pointer_motion::<B>(event),
+            InputEvent::PointerMotionAbsolute { event } => {
+                if let Some(output_id) = self.preferred_absolute_input_output() {
+                    self.on_pointer_motion_absolute::<B>(output_id, event);
+                }
+            }
+            InputEvent::PointerButton { event } => {
+                let pos = self.core.pointer.current_location();
+                if let Some(output_id) = self.output_at_or_focused(pos) {
+                    self.on_pointer_button::<B>(output_id, event);
+                } else {
+                    // 0-active-output safety: forward button release/press cleanly with zero `.unwrap()`.
+                    let serial = SERIAL_COUNTER.next_serial();
+                    let pointer = self.core.pointer.clone();
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            button: event.button_code(),
+                            state: event.state(),
+                            serial,
+                            time: event.time(),
+                        },
+                    );
+                    pointer.frame(self);
+                }
+            }
+            InputEvent::PointerAxis { event } => self.on_pointer_axis::<B>(event),
+            InputEvent::GestureSwipeBegin { event } => self.on_gesture_swipe_begin::<B>(event),
+            InputEvent::GestureSwipeUpdate { event } => self.on_gesture_swipe_update::<B>(event),
+            InputEvent::GestureSwipeEnd { event } => self.on_gesture_swipe_end::<B>(event),
+            InputEvent::GesturePinchBegin { event } => self.on_gesture_pinch_begin::<B>(event),
+            InputEvent::GesturePinchUpdate { event } => self.on_gesture_pinch_update::<B>(event),
+            InputEvent::GesturePinchEnd { event } => self.on_gesture_pinch_end::<B>(event),
+            InputEvent::GestureHoldBegin { event } => self.on_gesture_hold_begin::<B>(event),
+            InputEvent::GestureHoldEnd { event } => self.on_gesture_hold_end::<B>(event),
+            InputEvent::TouchDown { event } => self.on_touch_down::<B>(event),
+            InputEvent::TouchMotion { event } => self.on_touch_motion::<B>(event),
+            InputEvent::TouchUp { event } => self.on_touch_up::<B>(event),
+            InputEvent::TouchFrame { event } => self.on_touch_frame::<B>(event),
+            InputEvent::TouchCancel { event } => self.on_touch_cancel::<B>(event),
+            InputEvent::TabletToolProximity { event } => self.on_tablet_tool_proximity::<B>(event),
+            InputEvent::TabletToolAxis { event } => self.on_tablet_tool_axis::<B>(event),
+            InputEvent::TabletToolTip { event } => self.on_tablet_tool_tip::<B>(event),
+            InputEvent::TabletToolButton { event } => self.on_tablet_tool_button::<B>(event),
+            _ => {}
+        }
+    }
+
     /// Processes windowed input events (keyboard XKB, pointer motion, buttons, scroll axis).
     pub fn process_input_event_windowed<B: InputBackend>(
         &mut self,
@@ -518,7 +659,7 @@ impl State {
         event: InputEvent<B>,
     ) {
         match event {
-            InputEvent::Keyboard { event } => self.on_keyboard_key::<B>(event),
+            InputEvent::Keyboard { event } => self.on_keyboard_key_internal::<B>(event, false),
             InputEvent::PointerMotionAbsolute { event } => {
                 self.on_pointer_motion_absolute::<B>(output_id, event);
             }
@@ -532,7 +673,7 @@ impl State {
         }
     }
 
-    /// Releases any currently depressed keys on the seat when host window focus is lost.
+    /// Releases any currently depressed keys on the seat when host window focus or VT session is lost.
     pub fn release_all_pressed_keys(&mut self) {
         let keyboard = self.core.keyboard.clone();
         for keycode in keyboard.pressed_keys() {
@@ -549,14 +690,38 @@ impl State {
         self.core.suppressed_keys.clear();
     }
 
-    fn on_keyboard_key<B: InputBackend>(&mut self, evt: B::KeyboardKeyEvent) {
+    fn on_device_added<B: InputBackend>(&mut self, device: B::Device) {
+        if device.has_capability(DeviceCapability::TabletTool) {
+            self.core
+                .seat
+                .tablet_seat()
+                .add_wp_tablet(&self.core.display_handle, &TabletDescriptor::from(&device));
+        }
+    }
+
+    fn on_device_removed<B: InputBackend>(&mut self, device: B::Device) {
+        if device.has_capability(DeviceCapability::TabletTool) {
+            let tablet_seat = self.core.seat.tablet_seat();
+            tablet_seat.remove_tablet(&TabletDescriptor::from(&device));
+            if tablet_seat.count_tablets() == 0 {
+                tablet_seat.clear_tools();
+            }
+        }
+    }
+
+    fn on_keyboard_key_internal<B: InputBackend>(
+        &mut self,
+        evt: B::KeyboardKeyEvent,
+        allow_vt_switch: bool,
+    ) {
         let keycode: Keycode = evt.key_code();
         let key_state = evt.state();
         let serial = SERIAL_COUNTER.next_serial();
         let time = Event::time(&evt);
         let keyboard = self.core.keyboard.clone();
+        let is_tty = allow_vt_switch && matches!(self.backend, Backend::Tty(_));
 
-        let matched_action: Option<BindAction> = keyboard
+        let matched_action: Option<InterceptedKeyAction> = keyboard
             .input(
                 self,
                 keycode,
@@ -565,11 +730,7 @@ impl State {
                 time,
                 |state, modifiers, handle| {
                     let modified_sym = handle.modified_sym();
-                    let raw_sym = handle
-                        .raw_syms()
-                        .first()
-                        .copied()
-                        .unwrap_or(modified_sym);
+                    let raw_sym = handle.raw_syms().first().copied().unwrap_or(modified_sym);
                     // Evdev raw code is `xkb_keycode - 8`.
                     let raw_evdev = keycode.raw().saturating_sub(8);
                     let mods_mask = modifiers_to_mask(*modifiers);
@@ -577,6 +738,38 @@ impl State {
                     match key_state {
                         KeyState::Pressed => {
                             let is_repeat = state.core.suppressed_keys.contains(&keycode);
+
+                            // M3b escape hatch: always reaches the compositor while a client
+                            // holds a pointer constraint or a shortcuts inhibitor.
+                            if state.input_grab_active()
+                                && (is_input_grab_escape_hatch(modifiers, modified_sym)
+                                    || is_input_grab_escape_hatch(modifiers, raw_sym))
+                            {
+                                state.release_input_grabs();
+                                if !is_repeat {
+                                    state.core.suppressed_keys.push(keycode);
+                                }
+                                return FilterResult::Intercept(None);
+                            }
+
+                            // Bare-metal VT switching (`Ctrl+Alt+F1..F12` / `XF86Switch_VT_1..12`).
+                            if is_tty
+                                && !state.compositor_shortcuts_inhibited()
+                                && let Some(vt_num) =
+                                    extract_vt_switch_target(modifiers, modified_sym, raw_sym)
+                            {
+                                if !is_repeat {
+                                    state.core.suppressed_keys.push(keycode);
+                                }
+                                return FilterResult::Intercept(Some(
+                                    InterceptedKeyAction::VtSwitch(vt_num),
+                                ));
+                            }
+
+                            // `keyboard-shortcuts-inhibit-v1`: focused client gets every key.
+                            if state.compositor_shortcuts_inhibited() {
+                                return FilterResult::Forward;
+                            }
                             let query = KeyLookupQuery {
                                 submap: &state.core.active_submap,
                                 mods: mods_mask,
@@ -592,7 +785,7 @@ impl State {
                                 if !is_repeat {
                                     state.core.suppressed_keys.push(keycode);
                                 }
-                                FilterResult::Intercept(maybe_act)
+                                FilterResult::Intercept(maybe_act.map(InterceptedKeyAction::Bind))
                             } else {
                                 FilterResult::Forward
                             }
@@ -601,6 +794,14 @@ impl State {
                             let was_suppressed = state.core.suppressed_keys.contains(&keycode);
                             if was_suppressed {
                                 state.core.suppressed_keys.retain(|&k| k != keycode);
+                            }
+
+                            if state.compositor_shortcuts_inhibited() {
+                                return if was_suppressed {
+                                    FilterResult::Intercept(None)
+                                } else {
+                                    FilterResult::Forward
+                                };
                             }
 
                             let query = KeyLookupQuery {
@@ -615,7 +816,7 @@ impl State {
                             };
 
                             if let Some(maybe_act) = state.core.keymap.match_key(query) {
-                                FilterResult::Intercept(maybe_act)
+                                FilterResult::Intercept(maybe_act.map(InterceptedKeyAction::Bind))
                             } else if was_suppressed {
                                 FilterResult::Intercept(None)
                             } else {
@@ -627,8 +828,14 @@ impl State {
             )
             .flatten();
 
-        if let Some(action) = matched_action {
-            self.execute_bind_action(action);
+        match matched_action {
+            Some(InterceptedKeyAction::Bind(action)) => self.execute_bind_action(action),
+            Some(InterceptedKeyAction::VtSwitch(vt_num)) => {
+                if let Backend::Tty(ref mut tty) = self.backend {
+                    tty.switch_vt(vt_num);
+                }
+            }
+            None => {}
         }
     }
 
@@ -681,9 +888,10 @@ impl State {
             }
             BindAction::Workspace(index) => {
                 self.core.focused_on_demand_layer = None;
-                self.core
-                    .layout
-                    .apply(LayoutOp::SwitchWorkspace { output: None, index });
+                self.core.layout.apply(LayoutOp::SwitchWorkspace {
+                    output: None,
+                    index,
+                });
                 self.sync_layout_and_focus();
             }
             BindAction::MoveToWorkspace { index, follow } => {
@@ -753,19 +961,29 @@ impl State {
         }
     }
 
+    /// Exports the compositor session to a child: Wayland socket, IPC socket and, when the lazy
+    /// `xwayland-satellite` sockets are bound, `DISPLAY=:<N>` (no process runs until first use).
+    /// Also unblocks `SIGINT`/`SIGTERM`/`SIGCHLD` masked by `calloop::Signals` on the parent thread.
+    fn apply_session_env(&self, cmd: &mut Command) {
+        cmd.env("WAYLAND_DISPLAY", &self.core.wayland_socket_name)
+            .env(SOOPR_SOCKET_ENV, &self.core.ipc.socket_path)
+            .stdin(Stdio::null());
+        if let Some(display) = self.core.xwayland_satellite.display_env() {
+            cmd.env("DISPLAY", display);
+        }
+        crate::xwayland::reset_child_signal_mask(cmd);
+    }
+
     pub fn spawn_command(&mut self, argv: &[String]) {
         self.core.reap_children();
         let Some((program, args)) = argv.split_first() else {
             return;
         };
 
-        match Command::new(program)
-            .args(args)
-            .env("WAYLAND_DISPLAY", &self.core.wayland_socket_name)
-            .env(SOOPR_SOCKET_ENV, &self.core.ipc.socket_path)
-            .stdin(Stdio::null())
-            .spawn()
-        {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        self.apply_session_env(&mut cmd);
+        match cmd.spawn() {
             Ok(child) => {
                 tracing::info!(
                     command = %program,
@@ -790,12 +1008,9 @@ impl State {
         self.core.reap_children();
 
         for &candidate in TERMINAL_CANDIDATES {
-            match Command::new(candidate)
-                .env("WAYLAND_DISPLAY", &self.core.wayland_socket_name)
-                .env(SOOPR_SOCKET_ENV, &self.core.ipc.socket_path)
-                .stdin(Stdio::null())
-                .spawn()
-            {
+            let mut cmd = Command::new(candidate);
+            self.apply_session_env(&mut cmd);
+            match cmd.spawn() {
                 Ok(child) => {
                     tracing::info!(
                         terminal = candidate,
@@ -850,7 +1065,18 @@ impl State {
             return;
         };
 
-        let pos = evt.position_transformed(output_logical_size) + output_loc;
+        let host_pos = evt.position_transformed(output_logical_size) + output_loc;
+        let host_delta = self
+            .core
+            .last_host_pointer_pos
+            .replace(host_pos)
+            .map_or_else(Point::default, |prev| host_pos - prev);
+
+        // M3b pointer constraints: `locked` only emits relative deltas, `confined` clamps.
+        let Some(pos) = self.constrain_host_motion(output_id, host_pos, host_delta, evt.time())
+        else {
+            return;
+        };
         let serial = SERIAL_COUNTER.next_serial();
         let scene_hit = self.hit_test_scene_on_output(output_id, pos);
 
@@ -877,22 +1103,580 @@ impl State {
 
         let under = scene_hit.map(|(_, target, surf_loc)| (target, surf_loc));
         let pointer = self.core.pointer.clone();
+        let focus_before = self.pointer_focus_surface().map(|s| s.id());
         pointer.motion(
             self,
-            under,
+            under.clone(),
             &MotionEvent {
                 location: pos,
                 serial,
                 time: evt.time(),
             },
         );
+        if host_delta.x != 0.0 || host_delta.y != 0.0 {
+            pointer.relative_motion(
+                self,
+                under,
+                &RelativeMotionEvent {
+                    delta: host_delta,
+                    delta_unaccel: host_delta,
+                    time: evt.time(),
+                },
+            );
+        }
         pointer.frame(self);
+
+        // Pointer entered a new surface: a pending lock/confine request may now be granted.
+        if self.pointer_focus_surface().map(|s| s.id()) != focus_before {
+            let kb_surface = self.keyboard_focus_surface();
+            self.try_activate_pointer_constraint(kb_surface.as_ref());
+        }
 
         if matches!(self.core.cursor_status, CursorImageStatus::Surface(_))
             || self.core.dnd_icon.is_some()
+            || matches!(self.backend, Backend::Tty(_))
         {
             self.schedule_output_redraw(output_id);
         }
+    }
+
+    fn collect_monitor_rects(&self) -> Vec<(OutputId, LogicalRect)> {
+        self.core
+            .layout
+            .monitors
+            .iter()
+            .map(|(&id, m)| (id, m.logical_rect))
+            .collect()
+    }
+
+    fn output_at_or_focused(&self, pos: Point<f64, Logical>) -> Option<OutputId> {
+        let monitors = self.collect_monitor_rects();
+        clamp_point_to_monitors(&monitors, pos)
+            .map(|(id, _)| id)
+            .or(self.core.layout.focused_output)
+    }
+
+    fn preferred_absolute_input_output(&self) -> Option<OutputId> {
+        // Prefer built-in panel (`eDP-*` / `DSI-*`) for integrated touchscreens/digitizers,
+        // falling back to focused output or first active output.
+        self.core
+            .outputs
+            .iter()
+            .find_map(|(id, rt)| {
+                let name = rt.output.name();
+                (name.starts_with("eDP") || name.starts_with("DSI")).then_some(id)
+            })
+            .or(self.core.layout.focused_output)
+            .or_else(|| self.core.outputs.keys().next())
+    }
+
+    fn transform_absolute_on_output<B: InputBackend, E: AbsolutePositionEvent<B>>(
+        &self,
+        output_id: OutputId,
+        evt: &E,
+    ) -> Option<Point<f64, Logical>> {
+        let out_rt = self.core.outputs.get(output_id)?;
+        let mode = out_rt.output.current_mode()?;
+        let scale = out_rt.output.current_scale().fractional_scale();
+        let transform = out_rt.output.current_transform();
+        let logical_size = transform
+            .transform_size(mode.size)
+            .to_f64()
+            .to_logical(scale)
+            .to_i32_round();
+        let raw_size = transform.invert().transform_size(logical_size);
+        let pt_in_output = transform
+            .transform_point_in(evt.position_transformed(raw_size), &raw_size.to_f64());
+        Some(pt_in_output + out_rt.output.current_location().to_f64())
+    }
+
+    fn on_pointer_motion<B: InputBackend>(&mut self, evt: B::PointerMotionEvent) {
+        let delta = evt.delta();
+        let delta_unaccel = evt.delta_unaccel();
+        let pointer = self.core.pointer.clone();
+        let prev_pos = pointer.current_location();
+        let monitors = self.collect_monitor_rects();
+
+        let prev_output = clamp_point_to_monitors(&monitors, prev_pos).map(|(id, _)| id);
+        let Some((cand_output, clamped_target)) =
+            clamp_point_to_monitors(&monitors, prev_pos + delta)
+        else {
+            // 0 outputs connected (e.g. headless/unplugged dock): forward relative motion safely.
+            if delta.x != 0.0
+                || delta.y != 0.0
+                || delta_unaccel.x != 0.0
+                || delta_unaccel.y != 0.0
+            {
+                pointer.relative_motion(
+                    self,
+                    None,
+                    &RelativeMotionEvent {
+                        delta,
+                        delta_unaccel,
+                        time: evt.time(),
+                    },
+                );
+                pointer.frame(self);
+            }
+            return;
+        };
+
+        let constraint_output = prev_output.unwrap_or(cand_output);
+        let Some(pos) = self.constrain_pointer_motion(
+            constraint_output,
+            clamped_target,
+            delta,
+            delta_unaccel,
+            evt.time(),
+        ) else {
+            return;
+        };
+
+        let output_id = clamp_point_to_monitors(&monitors, pos)
+            .map_or(cand_output, |(id, _)| id);
+        let serial = SERIAL_COUNTER.next_serial();
+        let scene_hit = self.hit_test_scene_on_output(output_id, pos);
+
+        if self.core.config.input.follow_mouse == FollowMouseMode::Hover
+            && let Some((SceneHitOwner::Window(win_id), _, _)) = &scene_hit
+            && self.core.focused_on_demand_layer.is_none()
+            && !self.core.pointer.is_grabbed()
+            && !self.core.keyboard.is_grabbed()
+            && self.core.focused_window != Some(*win_id)
+        {
+            if let Some(ws_id) = self.core.layout.window_workspace(win_id)
+                && let Some(ws) = self.core.layout.workspaces.get_mut(ws_id)
+            {
+                ws.focused_window = Some(*win_id);
+            }
+            self.core.layout.focused_output = Some(output_id);
+            self.sync_layout_and_focus();
+        } else if !self.core.pointer.is_grabbed()
+            && self.core.layout.focused_output != Some(output_id)
+            && prev_output != Some(output_id)
+        {
+            self.core.layout.focused_output = Some(output_id);
+        }
+
+        let under = scene_hit.map(|(_, target, surf_loc)| (target, surf_loc));
+        let focus_before = self.pointer_focus_surface().map(|s| s.id());
+        pointer.motion(
+            self,
+            under.clone(),
+            &MotionEvent {
+                location: pos,
+                serial,
+                time: evt.time(),
+            },
+        );
+        if delta.x != 0.0
+            || delta.y != 0.0
+            || delta_unaccel.x != 0.0
+            || delta_unaccel.y != 0.0
+        {
+            pointer.relative_motion(
+                self,
+                under,
+                &RelativeMotionEvent {
+                    delta,
+                    delta_unaccel,
+                    time: evt.time(),
+                },
+            );
+        }
+        pointer.frame(self);
+
+        if self.pointer_focus_surface().map(|s| s.id()) != focus_before {
+            let kb_surface = self.keyboard_focus_surface();
+            self.try_activate_pointer_constraint(kb_surface.as_ref());
+        }
+
+        if matches!(self.backend, Backend::Tty(_))
+            || matches!(self.core.cursor_status, CursorImageStatus::Surface(_))
+            || self.core.dnd_icon.is_some()
+        {
+            self.schedule_output_redraw(output_id);
+            if let Some(prev_out) = prev_output
+                && prev_out != output_id
+            {
+                self.schedule_output_redraw(prev_out);
+            }
+        }
+    }
+
+    fn on_gesture_swipe_begin<B: InputBackend>(&mut self, evt: B::GestureSwipeBeginEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.core.pointer.clone();
+        pointer.gesture_swipe_begin(
+            self,
+            &GestureSwipeBeginEvent {
+                serial,
+                time: evt.time(),
+                fingers: evt.fingers(),
+            },
+        );
+    }
+
+    fn on_gesture_swipe_update<B: InputBackend>(&mut self, evt: B::GestureSwipeUpdateEvent) {
+        let pointer = self.core.pointer.clone();
+        pointer.gesture_swipe_update(
+            self,
+            &GestureSwipeUpdateEvent {
+                time: evt.time(),
+                delta: evt.delta(),
+            },
+        );
+    }
+
+    fn on_gesture_swipe_end<B: InputBackend>(&mut self, evt: B::GestureSwipeEndEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.core.pointer.clone();
+        pointer.gesture_swipe_end(
+            self,
+            &GestureSwipeEndEvent {
+                serial,
+                time: evt.time(),
+                cancelled: evt.cancelled(),
+            },
+        );
+    }
+
+    fn on_gesture_pinch_begin<B: InputBackend>(&mut self, evt: B::GesturePinchBeginEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.core.pointer.clone();
+        pointer.gesture_pinch_begin(
+            self,
+            &GesturePinchBeginEvent {
+                serial,
+                time: evt.time(),
+                fingers: evt.fingers(),
+            },
+        );
+    }
+
+    fn on_gesture_pinch_update<B: InputBackend>(&mut self, evt: B::GesturePinchUpdateEvent) {
+        let pointer = self.core.pointer.clone();
+        pointer.gesture_pinch_update(
+            self,
+            &GesturePinchUpdateEvent {
+                time: evt.time(),
+                delta: evt.delta(),
+                scale: evt.scale(),
+                rotation: evt.rotation(),
+            },
+        );
+    }
+
+    fn on_gesture_pinch_end<B: InputBackend>(&mut self, evt: B::GesturePinchEndEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.core.pointer.clone();
+        pointer.gesture_pinch_end(
+            self,
+            &GesturePinchEndEvent {
+                serial,
+                time: evt.time(),
+                cancelled: evt.cancelled(),
+            },
+        );
+    }
+
+    fn on_gesture_hold_begin<B: InputBackend>(&mut self, evt: B::GestureHoldBeginEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.core.pointer.clone();
+        pointer.gesture_hold_begin(
+            self,
+            &GestureHoldBeginEvent {
+                serial,
+                time: evt.time(),
+                fingers: evt.fingers(),
+            },
+        );
+    }
+
+    fn on_gesture_hold_end<B: InputBackend>(&mut self, evt: B::GestureHoldEndEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.core.pointer.clone();
+        pointer.gesture_hold_end(
+            self,
+            &GestureHoldEndEvent {
+                serial,
+                time: evt.time(),
+                cancelled: evt.cancelled(),
+            },
+        );
+    }
+
+    fn focus_scene_target_on_press(&mut self, output_id: OutputId, pos: Point<f64, Logical>) {
+        if self.core.pointer.is_grabbed() || self.core.keyboard.is_grabbed() {
+            return;
+        }
+        match self.hit_test_scene_on_output(output_id, pos) {
+            Some((SceneHitOwner::Window(win_id), _, _)) => {
+                self.core.focused_on_demand_layer = None;
+                self.core
+                    .layout
+                    .apply(LayoutOp::FocusWindow { window: win_id });
+                self.sync_layout_and_focus();
+            }
+            Some((SceneHitOwner::Layer(layer), _, _))
+                if layer.cached_state().keyboard_interactivity
+                    == KeyboardInteractivity::OnDemand
+                    && self.is_layer_eligible_for_on_demand_focus(&layer) =>
+            {
+                self.core.focused_on_demand_layer = Some(layer);
+                self.sync_layout_and_focus();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_touch_down<B: InputBackend>(&mut self, evt: B::TouchDownEvent) {
+        let Some(output_id) = self.preferred_absolute_input_output() else {
+            return;
+        };
+        let Some(touch_loc) = self.transform_absolute_on_output(output_id, &evt) else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        self.focus_scene_target_on_press(output_id, touch_loc);
+
+        let under = self
+            .hit_test_scene_on_output(output_id, touch_loc)
+            .map(|(_, target, loc)| (target, loc));
+        let touch = self.core.touch.clone();
+        touch.down(
+            self,
+            under,
+            &DownEvent {
+                slot: evt.slot(),
+                location: touch_loc,
+                serial,
+                time: evt.time(),
+            },
+        );
+    }
+
+    fn on_touch_motion<B: InputBackend>(&mut self, evt: B::TouchMotionEvent) {
+        let Some(output_id) = self.preferred_absolute_input_output() else {
+            return;
+        };
+        let Some(touch_loc) = self.transform_absolute_on_output(output_id, &evt) else {
+            return;
+        };
+        let under = self
+            .hit_test_scene_on_output(output_id, touch_loc)
+            .map(|(_, target, loc)| (target, loc));
+        let touch = self.core.touch.clone();
+        touch.motion(
+            self,
+            under,
+            &TouchMotionEvent {
+                slot: evt.slot(),
+                location: touch_loc,
+                time: evt.time(),
+            },
+        );
+    }
+
+    fn on_touch_up<B: InputBackend>(&mut self, evt: B::TouchUpEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let touch = self.core.touch.clone();
+        touch.up(
+            self,
+            &UpEvent {
+                slot: evt.slot(),
+                serial,
+                time: evt.time(),
+            },
+        );
+    }
+
+    fn on_touch_frame<B: InputBackend>(&mut self, _evt: B::TouchFrameEvent) {
+        let touch = self.core.touch.clone();
+        touch.frame(self);
+    }
+
+    fn on_touch_cancel<B: InputBackend>(&mut self, _evt: B::TouchCancelEvent) {
+        let touch = self.core.touch.clone();
+        touch.cancel(self);
+    }
+
+    fn on_tablet_tool_proximity<B: InputBackend>(&mut self, evt: B::TabletToolProximityEvent) {
+        let Some(output_id) = self.preferred_absolute_input_output() else {
+            return;
+        };
+        let Some(pointer_location) = self.transform_absolute_on_output(output_id, &evt) else {
+            return;
+        };
+
+        let dh = self.core.display_handle.clone();
+        let tablet_seat = self.core.seat.tablet_seat();
+        let tool_desc = evt.tool();
+        let tablet = tablet_seat.get_tablet(&TabletDescriptor::from(&evt.device()));
+        let tool = tablet_seat
+            .get_tool(&tool_desc)
+            .unwrap_or_else(|| tablet_seat.add_wp_tool(self, &dh, &tool_desc));
+
+        let under = self
+            .hit_test_scene_on_output(output_id, pointer_location)
+            .map(|(_, target, loc)| (target, loc));
+        let pointer = self.core.pointer.clone();
+        pointer.motion(
+            self,
+            under.clone(),
+            &MotionEvent {
+                location: pointer_location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: evt.time(),
+            },
+        );
+        pointer.frame(self);
+
+        if let Some(tablet) = tablet {
+            let frame = tool::AxisFrame {
+                pressure: evt.pressure_has_changed().then(|| evt.pressure()),
+                distance: evt.distance_has_changed().then(|| evt.distance()),
+                tilt: evt.tilt_has_changed().then(|| evt.tilt()),
+                rotation: evt.rotation_has_changed().then(|| evt.rotation()),
+                slider: evt.slider_has_changed().then(|| evt.slider_position()),
+                wheel: evt
+                    .wheel_has_changed()
+                    .then(|| (evt.wheel_delta(), evt.wheel_delta_discrete())),
+            };
+
+            match evt.state() {
+                ProximityState::In => {
+                    tool.proximity_in(
+                        self,
+                        under,
+                        tablet,
+                        &tool::ProximityInEvent {
+                            location: pointer_location,
+                            axis: Some(frame),
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: evt.time(),
+                        },
+                    );
+                }
+                ProximityState::Out => {
+                    tool.proximity_out(
+                        self,
+                        &tool::ProximityOutEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: evt.time(),
+                        },
+                    );
+                }
+            }
+            tool.frame(self, evt.time());
+        }
+
+        if matches!(self.backend, Backend::Tty(_)) {
+            self.schedule_output_redraw(output_id);
+        }
+    }
+
+    fn on_tablet_tool_axis<B: InputBackend>(&mut self, evt: B::TabletToolAxisEvent) {
+        let Some(output_id) = self.preferred_absolute_input_output() else {
+            return;
+        };
+        let Some(pointer_location) = self.transform_absolute_on_output(output_id, &evt) else {
+            return;
+        };
+
+        let tablet_seat = self.core.seat.tablet_seat();
+        let tool = tablet_seat.get_tool(&evt.tool());
+        let under = self
+            .hit_test_scene_on_output(output_id, pointer_location)
+            .map(|(_, target, loc)| (target, loc));
+        let time = evt.time();
+        let pointer = self.core.pointer.clone();
+        pointer.motion(
+            self,
+            under.clone(),
+            &MotionEvent {
+                location: pointer_location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+
+        if let Some(tool) = tool {
+            let frame = tool::AxisFrame {
+                pressure: evt.pressure_has_changed().then(|| evt.pressure()),
+                distance: evt.distance_has_changed().then(|| evt.distance()),
+                tilt: evt.tilt_has_changed().then(|| evt.tilt()),
+                rotation: evt.rotation_has_changed().then(|| evt.rotation()),
+                slider: evt.slider_has_changed().then(|| evt.slider_position()),
+                wheel: evt
+                    .wheel_has_changed()
+                    .then(|| (evt.wheel_delta(), evt.wheel_delta_discrete())),
+            };
+            tool.axis(self, frame);
+            tool.motion(
+                self,
+                under,
+                &tool::MotionEvent {
+                    location: pointer_location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            tool.frame(self, time);
+        }
+
+        pointer.frame(self);
+        if matches!(self.backend, Backend::Tty(_)) {
+            self.schedule_output_redraw(output_id);
+        }
+    }
+
+    fn on_tablet_tool_tip<B: InputBackend>(&mut self, evt: B::TabletToolTipEvent) {
+        let Some(tool) = self.core.seat.tablet_seat().get_tool(&evt.tool()) else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        match evt.tip_state() {
+            TabletToolTipState::Down => {
+                tool.down(
+                    self,
+                    &tool::DownEvent {
+                        serial,
+                        time: evt.time(),
+                    },
+                );
+                let pos = self.core.pointer.current_location();
+                if let Some(output_id) = self.output_at_or_focused(pos) {
+                    self.focus_scene_target_on_press(output_id, pos);
+                }
+            }
+            TabletToolTipState::Up => {
+                tool.up(
+                    self,
+                    &tool::UpEvent {
+                        serial,
+                        time: evt.time(),
+                    },
+                );
+            }
+        }
+        tool.frame(self, evt.time());
+    }
+
+    fn on_tablet_tool_button<B: InputBackend>(&mut self, evt: B::TabletToolButtonEvent) {
+        let Some(tool) = self.core.seat.tablet_seat().get_tool(&evt.tool()) else {
+            return;
+        };
+        tool.button(
+            self,
+            &tool::ButtonEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                button: evt.button(),
+                state: evt.button_state(),
+                time: evt.time(),
+            },
+        );
+        tool.frame(self, evt.time());
     }
 
     fn on_pointer_button<B: InputBackend>(
@@ -1054,8 +1838,7 @@ impl State {
 
         // 2. `Layer::Top` (Waybar is hidden behind fullscreen windows unless a `Top` surface holds `Exclusive`).
         if let Some(ref output) = output_opt
-            && let Some(hit) =
-                hit_test_wlr_layer_level(output, WlrLayer::Top, has_fullscreen, pos)
+            && let Some(hit) = hit_test_wlr_layer_level(output, WlrLayer::Top, has_fullscreen, pos)
         {
             return Some(hit);
         }
@@ -1071,9 +1854,7 @@ impl State {
         }
 
         // 5. `Layer::Bottom` & `Layer::Background` (occluded when a regular window is fullscreen).
-        if !has_fullscreen
-            && let Some(ref output) = output_opt
-        {
+        if !has_fullscreen && let Some(ref output) = output_opt {
             if let Some(hit) = hit_test_wlr_layer_level(output, WlrLayer::Bottom, false, pos) {
                 return Some(hit);
             }
@@ -1202,4 +1983,211 @@ fn hit_test_wlr_layer_level(
     }
 
     None
+}
+
+impl VirtualKeyboardHandler for State {
+    fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
+        let keyboard = self.core.keyboard.clone();
+        match event {
+            InputEvent::DeviceAdded { device }
+            | InputEvent::Special(VirtualKeyboardSpecialEvent::KeymapChanged { device }) => {
+                if let Some(keymap) = device.keymap()
+                    && let Err(err) = keyboard.set_keymap_from_keymap_file(self, keymap)
+                {
+                    tracing::warn!(error = ?err, "Failed to apply zwp_virtual_keyboard_v1 keymap");
+                }
+            }
+            InputEvent::Keyboard { event } => {
+                let device = event.device();
+                let grab_client = self.core.seat.input_method().keyboard_grab_client();
+                if grab_client.is_some() && grab_client == device.client() {
+                    // Forward IME virtual keyboard bypass directly to focused surface to avoid infinite grab loop.
+                    keyboard.input_forward_bypassing_grab(
+                        self,
+                        event.key_code(),
+                        event.state(),
+                        SERIAL_COUNTER.next_serial(),
+                        Event::time(&event),
+                        true,
+                    );
+                } else {
+                    self.on_keyboard_key_internal::<VirtualKeyboardBackend>(event, false);
+                }
+            }
+            InputEvent::Special(VirtualKeyboardSpecialEvent::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            }) => {
+                keyboard.with_xkb_state(self, |mut context| {
+                    context.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group);
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl VirtualPointerHandler for State {
+    fn process_virtual_pointer_event(&mut self, event: InputEvent<VirtualPointerBackend>) {
+        match event {
+            InputEvent::PointerMotionAbsolute { event } => {
+                let requested_output_id = event.device().output().and_then(|target_out| {
+                    self.core
+                        .outputs
+                        .iter()
+                        .find_map(|(id, rt)| (rt.output == target_out).then_some(id))
+                });
+                if let Some(output_id) =
+                    requested_output_id.or_else(|| self.preferred_absolute_input_output())
+                {
+                    self.on_pointer_motion_absolute::<VirtualPointerBackend>(output_id, event);
+                }
+            }
+            other => self.process_input_event(other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{os::unix::process::ExitStatusExt, process::Command, time::Duration};
+
+    use slotmap::SlotMap;
+    use smithay::{
+        input::keyboard::{Keysym, ModifiersState, keysyms as xkb},
+        reexports::rustix::process::{Signal as RustixSignal, kill_process},
+        utils::Point,
+    };
+    use soopr_core::{geometry::LogicalRect, id::OutputId};
+
+    use super::{clamp_point_to_monitors, extract_vt_switch_target};
+
+    #[test]
+    fn vt_switch_extraction_handles_xf86_and_ctrl_alt_fn() {
+        let plain = ModifiersState::default();
+        assert_eq!(
+            extract_vt_switch_target(&plain, Keysym::new(xkb::KEY_XF86Switch_VT_3), Keysym::F3),
+            Some(3)
+        );
+        assert_eq!(
+            extract_vt_switch_target(&plain, Keysym::new(xkb::KEY_XF86Switch_VT_12), Keysym::F12),
+            Some(12)
+        );
+
+        let ctrl_alt = ModifiersState {
+            ctrl: true,
+            alt: true,
+            ..ModifiersState::default()
+        };
+        assert_eq!(
+            extract_vt_switch_target(&ctrl_alt, Keysym::F1, Keysym::F1),
+            Some(1)
+        );
+        assert_eq!(
+            extract_vt_switch_target(&ctrl_alt, Keysym::F7, Keysym::F7),
+            Some(7)
+        );
+
+        // Super+Ctrl+Alt+F3 or Alt+F4 must NOT trigger VT switch.
+        let with_logo = ModifiersState {
+            ctrl: true,
+            alt: true,
+            logo: true,
+            ..ModifiersState::default()
+        };
+        assert_eq!(
+            extract_vt_switch_target(&with_logo, Keysym::F3, Keysym::F3),
+            None
+        );
+        let alt_only = ModifiersState {
+            alt: true,
+            ..ModifiersState::default()
+        };
+        assert_eq!(
+            extract_vt_switch_target(&alt_only, Keysym::F4, Keysym::F4),
+            None
+        );
+    }
+
+    #[test]
+    fn clamp_point_to_monitors_handles_zero_and_multi_monitor_layouts() {
+        assert_eq!(clamp_point_to_monitors(&[], Point::from((50.0, 50.0))), None);
+
+        let mut sm: SlotMap<OutputId, ()> = SlotMap::with_key();
+        let left = sm.insert(());
+        let right = sm.insert(());
+        let monitors = [
+            (left, LogicalRect::new(0.0, 0.0, 1920.0, 1080.0)),
+            (right, LogicalRect::new(1920.0, 0.0, 2560.0, 1440.0)),
+        ];
+
+        assert_eq!(
+            clamp_point_to_monitors(&monitors, Point::from((1925.0, 500.0))),
+            Some((right, Point::from((1925.0, 500.0))))
+        );
+        let (clamped_id, clamped_pt) =
+            clamp_point_to_monitors(&monitors, Point::from((-40.0, -20.0)))
+                .unwrap_or((right, Point::default()));
+        assert_eq!(clamped_id, left);
+        assert_eq!(clamped_pt, Point::from((0.0, 0.0)));
+    }
+
+    #[test]
+    fn reset_child_signal_mask_unblocks_sigterm_inherited_from_parent() -> Result<(), String> {
+        // Spawn a dedicated OS thread so blocking SIGTERM does not perturb sibling test threads.
+        std::thread::spawn(|| -> Result<(), String> {
+            // SAFETY: Valid `sigset_t` initialized via `sigemptyset`/`sigaddset` and applied only
+            // to this ephemeral test thread via `pthread_sigmask`.
+            unsafe {
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                if libc::sigemptyset(&mut mask) != 0 {
+                    return Err(String::from("sigemptyset failed"));
+                }
+                if libc::sigaddset(&mut mask, libc::SIGTERM) != 0 {
+                    return Err(String::from("sigaddset(SIGTERM) failed"));
+                }
+                if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+                    return Err(String::from("pthread_sigmask(SIG_BLOCK) failed"));
+                }
+            }
+
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            crate::xwayland::reset_child_signal_mask(&mut cmd);
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to spawn `sleep 30`: {e}"))?;
+            // Give the child a brief window to pass `execve("sleep")` with the reset signal mask.
+            std::thread::sleep(Duration::from_millis(25));
+
+            let raw_pid = i32::try_from(child.id()).map_err(|e| e.to_string())?;
+            let Some(pid) = smithay::reexports::rustix::process::Pid::from_raw(raw_pid) else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(String::from("invalid child PID"));
+            };
+
+            if let Err(err) = kill_process(pid, RustixSignal::TERM) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("kill_process(SIGTERM) failed: {err}"));
+            }
+
+            let status = child
+                .wait()
+                .map_err(|e| format!("failed waiting on child: {e}"))?;
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGTERM),
+                "child with reset_child_signal_mask must terminate immediately on SIGTERM"
+            );
+            Ok(())
+        })
+        .join()
+        .map_err(|_| String::from("worker thread panicked"))?
+    }
 }

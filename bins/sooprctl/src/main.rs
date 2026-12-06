@@ -193,7 +193,9 @@ fn parse_workspace_index(raw: &str) -> Result<u8, String> {
     if (1..=10).contains(&idx) {
         Ok(idx)
     } else {
-        Err(format!("workspace `{idx}` is out of range (expected 1..=10)"))
+        Err(format!(
+            "workspace `{idx}` is out of range (expected 1..=10)"
+        ))
     }
 }
 
@@ -201,9 +203,9 @@ fn parse_dispatch_action(action: &str, args: &[String]) -> Result<Action, String
     let norm = action.trim().to_ascii_lowercase();
     match norm.as_str() {
         "focus" | "movefocus" => {
-            let dir = args
-                .first()
-                .ok_or_else(|| String::from("`dispatch focus` requires a direction (`left|right|up|down`)"))?;
+            let dir = args.first().ok_or_else(|| {
+                String::from("`dispatch focus` requires a direction (`left|right|up|down`)")
+            })?;
             Ok(Action::Focus(parse_direction(dir)?))
         }
         "focus-window" | "focus_window" | "focuswindow" => {
@@ -217,9 +219,9 @@ fn parse_dispatch_action(action: &str, args: &[String]) -> Result<Action, String
             Ok(Action::FocusWindow { id })
         }
         "swap" | "swapwindow" => {
-            let dir = args
-                .first()
-                .ok_or_else(|| String::from("`dispatch swap` requires a direction (`left|right|up|down`)"))?;
+            let dir = args.first().ok_or_else(|| {
+                String::from("`dispatch swap` requires a direction (`left|right|up|down`)")
+            })?;
             Ok(Action::Swap(parse_direction(dir)?))
         }
         "resize" | "resizeactive" => {
@@ -304,7 +306,9 @@ fn parse_dispatch_action(action: &str, args: &[String]) -> Result<Action, String
         }
         "spawn" | "exec" => {
             if args.is_empty() {
-                return Err(String::from("`dispatch spawn` requires `<program> [args...]`"));
+                return Err(String::from(
+                    "`dispatch spawn` requires `<program> [args...]`",
+                ));
             }
             Ok(Action::Spawn {
                 command: args.to_vec(),
@@ -422,7 +426,9 @@ fn send_one_shot(socket_path: &Path, req: &Request) -> Result<Response, String> 
         .read_line(&mut reply_line)
         .map_err(|err| format!("failed to read IPC reply: {err}"))?;
     if n == 0 {
-        return Err(String::from("compositor closed IPC connection before replying"));
+        return Err(String::from(
+            "compositor closed IPC connection before replying",
+        ));
     }
 
     let reply: Reply = serde_json::from_str(&reply_line)
@@ -454,7 +460,9 @@ fn stream_events(socket_path: &Path) -> Result<(), String> {
         .read_line(&mut line)
         .map_err(|err| format!("failed to read EventStream handshake: {err}"))?;
     if n == 0 {
-        return Err(String::from("compositor closed EventStream before handshake"));
+        return Err(String::from(
+            "compositor closed EventStream before handshake",
+        ));
     }
     let handshake: Reply = serde_json::from_str(&line)
         .map_err(|err| format!("invalid EventStream handshake `{}`: {err}", line.trim()))?;

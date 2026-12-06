@@ -265,7 +265,8 @@ impl<W: LayoutElement> Layout<W> {
         let mut detached_workspaces = Vec::with_capacity(usize::from(NUM_REGULAR_WORKSPACES));
 
         for num in 1..=NUM_REGULAR_WORKSPACES {
-            let ws_id = workspaces.insert_with_key(|id| Workspace::new(id, WorkspaceKind::Regular(num)));
+            let ws_id =
+                workspaces.insert_with_key(|id| Workspace::new(id, WorkspaceKind::Regular(num)));
             numbered_workspaces.insert(num, ws_id);
             detached_workspaces.push(ws_id);
         }
@@ -370,9 +371,9 @@ impl<W: LayoutElement> Layout<W> {
                 if let Some(&id) = self.numbered_workspaces.get(&clamped) {
                     id
                 } else {
-                    let id = self.workspaces.insert_with_key(|k| {
-                        Workspace::new(k, WorkspaceKind::Regular(clamped))
-                    });
+                    let id = self
+                        .workspaces
+                        .insert_with_key(|k| Workspace::new(k, WorkspaceKind::Regular(clamped)));
                     self.numbered_workspaces.insert(clamped, id);
                     self.detached_workspaces.push(id);
                     id
@@ -552,7 +553,12 @@ impl<W: LayoutElement> Layout<W> {
                 scratch.clear();
                 let spec_metrics = self.special_workspace_metrics(out_id);
                 let spec_focus = global_focus.filter(|w| spec_ws.elements.contains_key(w));
-                spec_ws.collect_all_windows_for_configure(spec_metrics, spec_focus, false, &mut scratch);
+                spec_ws.collect_all_windows_for_configure(
+                    spec_metrics,
+                    spec_focus,
+                    false,
+                    &mut scratch,
+                );
                 for item in scratch.drain(..) {
                     all.push((out_id, item));
                 }
@@ -621,8 +627,8 @@ impl<W: LayoutElement> Layout<W> {
     ) -> (i32, i32) {
         let ws_id = self.resolve_insert_workspace_readonly(target_ws);
         let metrics = self.workspace_metrics(ws_id);
-        let explicit_rect =
-            explicit_size.map(|(w, h)| LogicalRect::new(metrics.working_area.x, metrics.working_area.y, w, h));
+        let explicit_rect = explicit_size
+            .map(|(w, h)| LogicalRect::new(metrics.working_area.x, metrics.working_area.y, w, h));
 
         let rect = if let Some(ws_id) = ws_id
             && let Some(ws) = self.workspaces.get(ws_id)
@@ -689,8 +695,8 @@ impl<W: LayoutElement> Layout<W> {
             let ws_id = if !self.detached_workspaces.is_empty() {
                 self.detached_workspaces.remove(0)
             } else {
-                let overflow_num = u8::try_from(self.workspaces.len().saturating_add(1))
-                    .unwrap_or(u8::MAX);
+                let overflow_num =
+                    u8::try_from(self.workspaces.len().saturating_add(1)).unwrap_or(u8::MAX);
                 self.workspaces
                     .insert_with_key(|k| Workspace::new(k, WorkspaceKind::Regular(overflow_num)))
             };
@@ -1439,12 +1445,8 @@ pub fn compute_output_working_metrics_with_zone(
         {
             let x1 = zr.x.max(safe_out.x).min(safe_out.x + safe_out.width);
             let y1 = zr.y.max(safe_out.y).min(safe_out.y + safe_out.height);
-            let x2 = (zr.x + zr.width)
-                .max(x1)
-                .min(safe_out.x + safe_out.width);
-            let y2 = (zr.y + zr.height)
-                .max(y1)
-                .min(safe_out.y + safe_out.height);
+            let x2 = (zr.x + zr.width).max(x1).min(safe_out.x + safe_out.width);
+            let y2 = (zr.y + zr.height).max(y1).min(safe_out.y + safe_out.height);
             if x2 - x1 >= min_unit && y2 - y1 >= min_unit {
                 LogicalRect::new(x1, y1, x2 - x1, y2 - y1).snap_edges(scale, (min_unit, min_unit))
             } else {

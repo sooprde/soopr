@@ -19,8 +19,8 @@ use smithay::{
         },
         wayland_server::DisplayHandle,
     },
-    utils::Transform,
-    wayland::dmabuf::DmabufFeedbackBuilder,
+    utils::{Clock, Monotonic, Time, Transform},
+    wayland::{dmabuf::DmabufFeedbackBuilder, presentation::Refresh},
 };
 use soopr_config::SooprConfig;
 use soopr_core::{
@@ -32,7 +32,10 @@ use soopr_core::{
 use crate::{
     backend::{Backend, RedrawState},
     protocols::WaylandProtocolStates,
-    render::{build_output_render_elements, init_output_scratch, post_render_output},
+    render::{
+        build_output_render_elements, fallback_presentation_flags, flush_unblocked_clients,
+        init_output_scratch, post_render_output, pre_repaint_output,
+    },
     state::{OutputRuntime, State},
 };
 
@@ -92,7 +95,9 @@ pub fn init_winit(
         .rev()
         .find(|o| o.match_name == "winit" || o.match_name == "*");
     let effective_scale = cfg_override.map_or(host_scale, |o| OutputScale::new(o.scale).as_f64());
-    let effective_pos = cfg_override.map_or((0, 0), |o| (o.position[0], o.position[1]));
+    let effective_pos = cfg_override
+        .and_then(|o| o.position)
+        .map_or((0, 0), |[x, y]| (x, y));
 
     let mode = Mode {
         size,
@@ -192,8 +197,9 @@ fn handle_winit_event(state: &mut State, output_id: OutputId, event: WinitEvent)
                 state.sync_layout_and_focus();
             }
 
-            let Backend::Winit(winit_backend) = &mut state.backend;
-            winit_backend.full_redraw = 4;
+            if let Backend::Winit(winit_backend) = &mut state.backend {
+                winit_backend.full_redraw = 4;
+            }
             schedule_winit_redraw(state, output_id);
         }
         WinitEvent::Focus(focused) => {
@@ -222,8 +228,7 @@ pub fn schedule_winit_redraw(state: &mut State, output_id: OutputId) {
         .get_mut(output_id)
         .is_some_and(|out_rt| out_rt.redraw_state.queue_redraw(&state.core.loop_handle));
 
-    if should_schedule {
-        let Backend::Winit(winit_backend) = &mut state.backend;
+    if should_schedule && let Backend::Winit(winit_backend) = &mut state.backend {
         winit_backend.graphics.window().request_redraw();
     }
 }
@@ -231,18 +236,29 @@ pub fn schedule_winit_redraw(state: &mut State, output_id: OutputId) {
 /// Renders the output scene (client surfaces, popups, borders, special scratchpad dim overlay,
 /// custom cursor, and dark backdrop) via `OutputDamageTracker` using disjoint borrows.
 pub fn render_winit(state: &mut State, output_id: OutputId) {
-    let Backend::Winit(winit_backend) = &mut state.backend;
-    let core = &mut state.core;
-
-    if !core.outputs.contains_key(output_id) {
+    if !state.core.outputs.contains_key(output_id) {
         return;
     }
 
-    let clear_color = if !core
+    let refresh_mhz = state
+        .core
         .outputs
         .get(output_id)
-        .is_none_or(|rt| rt.dpms_on)
-    {
+        .and_then(|rt| rt.output.current_mode())
+        .map_or(60_000_u64, |m| {
+            u64::try_from(m.refresh.max(1_000)).unwrap_or(60_000)
+        });
+    let period = Duration::from_nanos(1_000_000_000_000 / refresh_mhz);
+    let mono_now = Clock::<Monotonic>::new().now();
+    let frame_target = Time::<Monotonic>::from(Duration::from(mono_now).saturating_add(period));
+    pre_repaint_output(state, output_id, frame_target);
+
+    let Backend::Winit(winit_backend) = &mut state.backend else {
+        return;
+    };
+    let core = &mut state.core;
+
+    let clear_color = if !core.outputs.get(output_id).is_none_or(|rt| rt.dpms_on) {
         [0.0, 0.0, 0.0, 1.0]
     } else if core.active_theme.theme_name == "soopr-default-dark" {
         core.config.background_color
@@ -275,45 +291,59 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
     let frame_time = core.clock.now();
 
     if let Some((had_damage, render_states)) = render_outcome {
-        post_render_output(core, output_id, Some(&render_states), frame_time);
-
-        let Some(out_rt) = core.outputs.get_mut(output_id) else {
-            return;
-        };
+        let (mut pres_feedback, unblocked_clients) = post_render_output(
+            core,
+            output_id,
+            Some(&render_states),
+            None,
+            None,
+            frame_time,
+        );
 
         if had_damage {
-            out_rt.redraw_state.mark_waiting_for_vblank();
-            if out_rt.redraw_state.on_vblank() || winit_backend.full_redraw > 0 {
-                winit_backend.graphics.window().request_redraw();
+            if let Some(mut fb) = pres_feedback.take() {
+                fb.presented(
+                    Clock::<Monotonic>::new().now(),
+                    Refresh::fixed(period),
+                    0,
+                    fallback_presentation_flags(),
+                );
+            }
+            if let Some(out_rt) = core.outputs.get_mut(output_id) {
+                out_rt.redraw_state.mark_waiting_for_vblank();
+                if out_rt.redraw_state.on_vblank() || winit_backend.full_redraw > 0 {
+                    winit_backend.graphics.window().request_redraw();
+                }
             }
         } else {
-            let refresh_mhz = out_rt.output.current_mode().map_or(60_000_u64, |m| {
-                u64::try_from(m.refresh.max(1_000)).unwrap_or(60_000)
-            });
-            let period = Duration::from_nanos(1_000_000_000_000 / refresh_mhz);
-
-            match core.loop_handle.insert_source(
-                Timer::from_duration(period),
-                move |_, (), state| {
-                    let needs_redraw = state
-                        .core
-                        .outputs
-                        .get_mut(output_id)
-                        .is_some_and(|rt| rt.redraw_state.on_vblank());
-                    if needs_redraw {
-                        let Backend::Winit(wb) = &mut state.backend;
-                        wb.graphics.window().request_redraw();
+            if let Some(mut discarded) = pres_feedback.take() {
+                discarded.discarded();
+            }
+            if let Some(out_rt) = core.outputs.get_mut(output_id) {
+                match core.loop_handle.insert_source(
+                    Timer::from_duration(period),
+                    move |_, (), state| {
+                        let needs_redraw = state
+                            .core
+                            .outputs
+                            .get_mut(output_id)
+                            .is_some_and(|rt| rt.redraw_state.on_vblank());
+                        if needs_redraw && let Backend::Winit(wb) = &mut state.backend {
+                            wb.graphics.window().request_redraw();
+                        }
+                        TimeoutAction::Drop
+                    },
+                ) {
+                    Ok(token) => out_rt.redraw_state.mark_waiting_for_estimated_vblank(token),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed to arm estimated VBlank timer");
+                        out_rt.redraw_state = RedrawState::Idle;
                     }
-                    TimeoutAction::Drop
-                },
-            ) {
-                Ok(token) => out_rt.redraw_state.mark_waiting_for_estimated_vblank(token),
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to arm estimated VBlank timer");
-                    out_rt.redraw_state = RedrawState::Idle;
                 }
             }
         }
+
+        flush_unblocked_clients(state, unblocked_clients);
     }
 }
 

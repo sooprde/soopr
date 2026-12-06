@@ -633,7 +633,10 @@ fn mode_transitions_and_mixed_dpi_workspace_migration_have_zero_drift() {
         window: w1,
         mode: TargetMode::ToggleFloating,
     });
-    assert_eq!(layout.window_placement(&w1), Some(WindowPlacement::Floating));
+    assert_eq!(
+        layout.window_placement(&w1),
+        Some(WindowPlacement::Floating)
+    );
 
     layout.apply(LayoutOp::SetMode {
         window: w1,
@@ -648,7 +651,10 @@ fn mode_transitions_and_mixed_dpi_workspace_migration_have_zero_drift() {
         window: w1,
         mode: TargetMode::ToggleFullscreen,
     });
-    assert_eq!(layout.window_placement(&w1), Some(WindowPlacement::Floating));
+    assert_eq!(
+        layout.window_placement(&w1),
+        Some(WindowPlacement::Floating)
+    );
 
     layout.apply(LayoutOp::SetMode {
         window: w1,

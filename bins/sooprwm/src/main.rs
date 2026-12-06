@@ -17,6 +17,7 @@ mod ipc_server;
 mod protocols;
 mod render;
 mod state;
+mod xwayland;
 
 use std::{
     backtrace::Backtrace,
@@ -55,18 +56,50 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     backend::{
         Backend,
+        tty::{init_tty, initialize_tty_gpus_and_globals},
         winit::{init_winit, render_winit},
     },
     clock::CompositorClock,
     ipc_server::{IpcServerState, compute_ipc_socket_path},
     protocols::WaylandProtocolStates,
     state::{ClientState, CoreState, State},
+    xwayland::{SatelliteConfig, XWaylandSatelliteSupervisor},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum BackendChoice {
+    /// Automatically selects `winit` when `WAYLAND_DISPLAY` or `DISPLAY` is set, else `tty`.
+    Auto,
+    /// Nested desktop window backend (`winit`).
+    Winit,
+    /// Bare-metal DRM/KMS + `libseat` + `udev` + `libinput` backend (alias: `udev`).
+    #[value(alias = "udev")]
+    Tty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedBackend {
     Winit,
     Tty,
+}
+
+#[must_use]
+const fn resolve_backend_choice(
+    choice: BackendChoice,
+    has_wayland_env: bool,
+    has_x11_env: bool,
+) -> ResolvedBackend {
+    match choice {
+        BackendChoice::Winit => ResolvedBackend::Winit,
+        BackendChoice::Tty => ResolvedBackend::Tty,
+        BackendChoice::Auto => {
+            if has_wayland_env || has_x11_env {
+                ResolvedBackend::Winit
+            } else {
+                ResolvedBackend::Tty
+            }
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -76,8 +109,8 @@ enum BackendChoice {
     about = "Clean-room Wayland compositor for soopr"
 )]
 struct Cli {
-    /// Execution backend (`winit` nested window or `tty` bare-metal DRM/KMS).
-    #[arg(long = "backend", value_enum, default_value_t = BackendChoice::Winit)]
+    /// Execution backend (`auto`, `winit` nested window, or `tty`/`udev` bare-metal DRM/KMS).
+    #[arg(long = "backend", value_enum, default_value_t = BackendChoice::Auto)]
     backend: BackendChoice,
 
     /// Optional explicit path to `soopr.toml` (defaults to `~/.config/soopr/soopr.toml`).
@@ -150,11 +183,9 @@ fn install_lock_free_panic_hook() {
 }
 
 fn run_compositor(cli: Cli) -> Result<(), String> {
-    if cli.backend == BackendChoice::Tty {
-        return Err(String::from(
-            "TTY bare-metal backend is scheduled for Milestone 4; run with `--backend winit`",
-        ));
-    }
+    let has_wayland_env = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11_env = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let resolved_backend = resolve_backend_choice(cli.backend, has_wayland_env, has_x11_env);
 
     let config_path = cli.config.unwrap_or_else(default_config_path);
     let initial_validated = match load_and_validate_config(&config_path) {
@@ -191,6 +222,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         let _ = loop_handle.insert_source(signals, |event, (), state| match event.signal() {
             Signal::SIGCHLD => {
                 state.core.reap_children();
+                state.core.xwayland_satellite.reap(&state.core.loop_handle);
             }
             sig => {
                 tracing::info!(signal = ?sig, "Received termination signal; shutting down");
@@ -289,26 +321,59 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         })
         .map_err(|err| format!("failed to register Wayland listening socket source: {err}"))?;
 
+    // Lazy X11: sockets are bound and watched now; `xwayland-satellite` itself is only spawned
+    // when the first X11 client connects (0 processes / 0 MB while idle).
+    let satellite_cfg = SatelliteConfig::system_default(wayland_socket_name.clone());
+    let mut xwayland_satellite = match XWaylandSatelliteSupervisor::bind(satellite_cfg.clone()) {
+        Ok(mut supervisor) => {
+            if let Err(err) = supervisor.register(&loop_handle) {
+                tracing::warn!(error = %err, "Failed to watch X11 sockets; X11 clients disabled");
+                XWaylandSatelliteSupervisor::disabled(satellite_cfg)
+            } else {
+                tracing::info!(
+                    DISPLAY = ?supervisor.display_env(),
+                    "X11 sockets ready; xwayland-satellite will start lazily on first X11 client"
+                );
+                supervisor
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to bind X11 sockets; X11 clients disabled");
+            XWaylandSatelliteSupervisor::disabled(satellite_cfg)
+        }
+    };
+    // Keep the binding explicit so the `mut` above documents that `register` mutated it.
+    let _ = &mut xwayland_satellite;
+
     let (mut protocols, initialized_seat) =
         WaylandProtocolStates::new(&display_handle, &initial_validated.config.input)?;
     let ipc_socket_path = compute_ipc_socket_path(&wayland_socket_name);
     let ipc = IpcServerState::bind_and_register(ipc_socket_path, &loop_handle)?;
     let mut outputs = SlotMap::with_key();
     let mut layout = Layout::new(initial_validated.config.to_layout_params());
-    let winit_backend = init_winit(
-        &display_handle,
-        &loop_handle,
-        &initial_validated.config,
-        &mut outputs,
-        &mut layout,
-        &mut protocols,
-    )?;
-    let initial_output_id = winit_backend.output_id;
+    let (backend, initial_winit_output, initial_tty_devices) = match resolved_backend {
+        ResolvedBackend::Winit => {
+            let winit_backend = init_winit(
+                &display_handle,
+                &loop_handle,
+                &initial_validated.config,
+                &mut outputs,
+                &mut layout,
+                &mut protocols,
+            )?;
+            let out_id = winit_backend.output_id;
+            (Backend::Winit(winit_backend), Some(out_id), Vec::new())
+        }
+        ResolvedBackend::Tty => {
+            let (tty_backend, initial_devices) = init_tty(&loop_handle, &initial_validated.config)?;
+            (Backend::Tty(tty_backend), None, initial_devices)
+        }
+    };
 
     let autostart_cmds = initial_validated.config.autostart.commands.clone();
 
     let mut state = State {
-        backend: Backend::Winit(winit_backend),
+        backend,
         core: CoreState {
             display_handle,
             loop_handle,
@@ -334,16 +399,26 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             seat: initialized_seat.seat,
             keyboard: initialized_seat.keyboard,
             pointer: initialized_seat.pointer,
+            touch: initialized_seat.touch,
             cursor_status: CursorImageStatus::default_named(),
             dnd_icon: None,
             suppressed_keys: Vec::with_capacity(8),
             clipboard_suppression_counter: 0,
+            clipboard_effective_changes: 0,
+            last_host_pointer_pos: None,
+            cursor_position_hint: None,
+            active_shortcut_inhibitor: None,
             spawned_children: Vec::new(),
             outputs,
+            xwayland_satellite,
             ipc,
             protocols,
         },
     };
+
+    if resolved_backend == ResolvedBackend::Tty {
+        initialize_tty_gpus_and_globals(&mut state, initial_tty_devices)?;
+    }
 
     // Launch non-blocking parallel `[autostart]` commands when present in `soopr.toml`.
     for argv in &autostart_cmds {
@@ -352,6 +427,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
 
     state.core.clock.sync_live();
     tracing::info!(
+        backend = ?resolved_backend,
         WAYLAND_DISPLAY = %state.core.wayland_socket_name,
         SOOPR_SOCKET = %state.core.ipc.socket_path.display(),
         config = %state.core.config_path.display(),
@@ -360,7 +436,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         "Wayland & NDJSON IPC sockets ready; Super+Return=terminal, Super+Shift+Space=float, Super+F=fullscreen, Super+S=scratchpad"
     );
 
-    render_winit(&mut state, initial_output_id);
+    if let Some(initial_output_id) = initial_winit_output {
+        render_winit(&mut state, initial_output_id);
+    }
 
     event_loop
         .run(None, &mut state, |state| {
@@ -373,6 +451,10 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         .map_err(|err| format!("calloop event loop exited with error: {err}"))?;
 
     state.core.reap_children();
+    state
+        .core
+        .xwayland_satellite
+        .shutdown(&state.core.loop_handle);
 
     let output_handles: Vec<smithay::output::Output> = state
         .core
@@ -389,6 +471,10 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             .core
             .display_handle
             .remove_global::<State>(out_rt.global.clone());
+    }
+
+    if let Backend::Tty(ref mut tty) = state.backend {
+        tty.shutdown(&state.core.loop_handle, &state.core.display_handle);
     }
 
     tracing::info!("sooprwm shut down cleanly");
@@ -416,5 +502,52 @@ fn main() -> ExitCode {
             tracing::error!(error = %err, "Fatal startup error");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{BackendChoice, Cli, ResolvedBackend, resolve_backend_choice};
+
+    #[test]
+    fn backend_auto_detects_nested_vs_bare_metal_tty() {
+        assert_eq!(
+            resolve_backend_choice(BackendChoice::Auto, false, false),
+            ResolvedBackend::Tty
+        );
+        assert_eq!(
+            resolve_backend_choice(BackendChoice::Auto, true, false),
+            ResolvedBackend::Winit
+        );
+        assert_eq!(
+            resolve_backend_choice(BackendChoice::Auto, false, true),
+            ResolvedBackend::Winit
+        );
+        assert_eq!(
+            resolve_backend_choice(BackendChoice::Tty, true, true),
+            ResolvedBackend::Tty
+        );
+        assert_eq!(
+            resolve_backend_choice(BackendChoice::Winit, false, false),
+            ResolvedBackend::Winit
+        );
+    }
+
+    #[test]
+    fn cli_accepts_tty_udev_alias_and_winit_flags() -> Result<(), clap::Error> {
+        let default_cli = Cli::try_parse_from(["sooprwm"])?;
+        assert_eq!(default_cli.backend, BackendChoice::Auto);
+
+        let tty_cli = Cli::try_parse_from(["sooprwm", "--backend", "tty"])?;
+        assert_eq!(tty_cli.backend, BackendChoice::Tty);
+
+        let udev_cli = Cli::try_parse_from(["sooprwm", "--backend", "udev"])?;
+        assert_eq!(udev_cli.backend, BackendChoice::Tty);
+
+        let winit_cli = Cli::try_parse_from(["sooprwm", "--backend", "winit"])?;
+        assert_eq!(winit_cli.backend, BackendChoice::Winit);
+        Ok(())
     }
 }

@@ -219,9 +219,9 @@ impl PointerGrab<State> for ResizeSurfaceGrab {
             let step_dx = dx - self.last_delta.0;
             let step_dy = dy - self.last_delta.1;
             self.last_delta = (dx, dy);
-            data.core
-                .layout
-                .apply(LayoutOp::FocusWindow { window: self.window });
+            data.core.layout.apply(LayoutOp::FocusWindow {
+                window: self.window,
+            });
             data.core.layout.apply(LayoutOp::ResizeActive {
                 dx: step_dx,
                 dy: step_dy,
@@ -374,9 +374,7 @@ impl State {
             self.core.layout.window_placement(&window),
             Some(WindowPlacement::Floating)
         );
-        self.core
-            .layout
-            .apply(LayoutOp::FocusWindow { window });
+        self.core.layout.apply(LayoutOp::FocusWindow { window });
         self.sync_layout_and_focus();
 
         let Some(rect) = self.core.windows.get(window).map(|w| w.render_rect) else {
@@ -408,9 +406,7 @@ impl State {
             return;
         }
 
-        self.core
-            .layout
-            .apply(LayoutOp::FocusWindow { window });
+        self.core.layout.apply(LayoutOp::FocusWindow { window });
         self.sync_layout_and_focus();
 
         let is_floating = matches!(placement, WindowPlacement::Floating);

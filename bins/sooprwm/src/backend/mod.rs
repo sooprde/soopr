@@ -1,27 +1,28 @@
+pub mod tty;
 pub mod winit;
-
-// Keep `smithay-drm-extras` linked and verified at the pinned Smithay commit ahead of M4 TTY backend.
-use smithay_drm_extras as _;
 
 use smithay::reexports::{
     calloop::{LoopHandle, RegistrationToken},
     wayland_server::protocol::wl_surface::WlSurface,
 };
 
-use self::winit::WinitBackend;
+use self::{tty::TtyBackend, winit::WinitBackend};
 
 /// Static backend enum (avoiding `Box<dyn Backend>` dynamic dispatch and lifetime erasure).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Static enum stored once inside top-level `State` (`01_ARCHITECTURE.md` §3.1)"
+)]
 pub enum Backend {
     Winit(WinitBackend),
+    Tty(TtyBackend),
 }
 
 impl Backend {
-    pub fn early_import(&mut self, _surface: &WlSurface) {
+    pub fn early_import(&mut self, surface: &WlSurface) {
         match self {
-            Self::Winit(_) => {
-                // Early DMA-BUF import is unnecessary in nested Winit mode;
-                // bare-metal TTY backend arrives in Milestone 4.
-            }
+            Self::Winit(_) => {}
+            Self::Tty(tty) => tty.early_import_if_awake(surface),
         }
     }
 }
@@ -67,6 +68,14 @@ impl RedrawState {
                 true
             }
         }
+    }
+
+    /// Cancels any active estimated-VBlank timer and resets the state machine to `Idle`.
+    pub fn reset_to_idle<T>(&mut self, loop_handle: &LoopHandle<'_, T>) {
+        if let Self::WaitingForEstimatedVBlank { token, .. } = std::mem::take(self) {
+            loop_handle.remove(token);
+        }
+        *self = Self::Idle;
     }
 
     /// Marks that a frame was submitted and is awaiting VBlank completion.
@@ -137,6 +146,14 @@ mod tests {
         )?;
         state.mark_waiting_for_estimated_vblank(token);
         assert!(state.queue_redraw(&handle));
+
+        let token2 = handle.insert_source(
+            Timer::from_duration(Duration::from_millis(4)),
+            |_, (), ()| TimeoutAction::Drop,
+        )?;
+        state.mark_waiting_for_estimated_vblank(token2);
+        state.reset_to_idle(&handle);
+        assert!(matches!(state, RedrawState::Idle));
 
         state.mark_waiting_for_vblank();
         assert!(!state.on_vblank());

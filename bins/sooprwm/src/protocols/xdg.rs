@@ -248,12 +248,7 @@ impl XdgShellHandler for State {
         }
     }
 
-    fn move_request(
-        &mut self,
-        surface: ToplevelSurface,
-        seat: wl_seat::WlSeat,
-        serial: Serial,
-    ) {
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
         let Some(seat): Option<Seat<Self>> = Seat::from_resource(&seat) else {
             return;
         };
@@ -318,11 +313,7 @@ impl XdgShellHandler for State {
         let Some(&win_id) = self.core.surface_to_window.get(&surface.wl_surface().id()) else {
             return;
         };
-        let is_mapped = self
-            .core
-            .windows
-            .get(win_id)
-            .is_some_and(|w| w.is_mapped);
+        let is_mapped = self.core.windows.get(win_id).is_some_and(|w| w.is_mapped);
 
         if is_mapped {
             // Optional output targeting requested by client:
@@ -365,11 +356,7 @@ impl XdgShellHandler for State {
         let Some(&win_id) = self.core.surface_to_window.get(&surface.wl_surface().id()) else {
             return;
         };
-        let is_mapped = self
-            .core
-            .windows
-            .get(win_id)
-            .is_some_and(|w| w.is_mapped);
+        let is_mapped = self.core.windows.get(win_id).is_some_and(|w| w.is_mapped);
 
         if is_mapped {
             if matches!(
@@ -491,11 +478,7 @@ impl XdgActivationHandler for State {
         let Some(&win_id) = self.core.surface_to_window.get(&surface.id()) else {
             return;
         };
-        let is_mapped = self
-            .core
-            .windows
-            .get(win_id)
-            .is_some_and(|w| w.is_mapped);
+        let is_mapped = self.core.windows.get(win_id).is_some_and(|w| w.is_mapped);
         if !is_mapped {
             return;
         }
@@ -821,15 +804,18 @@ impl State {
                         InitialRuleMode::Tiled => {
                             self.core.layout.predict_insert_configure_size(target_ws)
                         }
-                        InitialRuleMode::Floating => self.core.layout.predict_floating_configure_size(
-                            elem_info,
-                            static_outcome.size,
-                            static_outcome.center || is_modal || has_parent || is_fixed_size,
-                            target_ws,
-                        ),
-                        InitialRuleMode::Fullscreen => {
-                            self.core.layout.predict_fullscreen_configure_size(target_ws)
+                        InitialRuleMode::Floating => {
+                            self.core.layout.predict_floating_configure_size(
+                                elem_info,
+                                static_outcome.size,
+                                static_outcome.center || is_modal || has_parent || is_fixed_size,
+                                target_ws,
+                            )
                         }
+                        InitialRuleMode::Fullscreen => self
+                            .core
+                            .layout
+                            .predict_fullscreen_configure_size(target_ws),
                     };
 
                     toplevel.with_pending_state(|pending| {
@@ -1005,20 +991,29 @@ impl State {
                             .next()
                             .map(|m| m.logical_rect)
                     });
-                out_rect.map(|r| (r, (win.render_rect.x.round() as i32, win.render_rect.y.round() as i32)))
+                out_rect.map(|r| {
+                    (
+                        r,
+                        (
+                            win.render_rect.x.round() as i32,
+                            win.render_rect.y.round() as i32,
+                        ),
+                    )
+                })
             } else if let Some(tracked) = self.core.tracked_layers.get(&root.id()) {
-                let out_rect = self
-                    .core
-                    .outputs
-                    .iter()
-                    .find_map(|(oid, rt)| {
-                        (rt.output == tracked.output)
-                            .then(|| self.core.layout.monitors.get(&oid).map(|m| m.logical_rect))
-                            .flatten()
-                    });
+                let out_rect = self.core.outputs.iter().find_map(|(oid, rt)| {
+                    (rt.output == tracked.output)
+                        .then(|| self.core.layout.monitors.get(&oid).map(|m| m.logical_rect))
+                        .flatten()
+                });
                 let layer_rect =
                     main_layer_surface_logical_rect(&tracked.output, &tracked.desktop_layer);
-                out_rect.map(|r| (r, (layer_rect.x.round() as i32, layer_rect.y.round() as i32)))
+                out_rect.map(|r| {
+                    (
+                        r,
+                        (layer_rect.x.round() as i32, layer_rect.y.round() as i32),
+                    )
+                })
             } else {
                 None
             };

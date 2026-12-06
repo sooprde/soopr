@@ -19,10 +19,12 @@ ahash.workspace = true
 calloop.workspace = true
 clap.workspace = true
 indexmap.workspace = true
+libc.workspace = true
 mimalloc = { workspace = true, optional = true }
 rustix.workspace = true
 serde_json.workspace = true
 slotmap.workspace = true
+smallvec.workspace = true
 smithay.workspace = true
 smithay-drm-extras.workspace = true
 soopr-config.workspace = true
@@ -30,3 +32,4 @@ soopr-core.workspace = true
 soopr-ipc.workspace = true
 tracing = { workspace = true, features = ["max_level_trace", "release_max_level_debug"] }
 tracing-subscriber.workspace = true
+zbus.workspace = true

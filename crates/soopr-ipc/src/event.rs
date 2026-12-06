@@ -10,10 +10,18 @@ use crate::{
 #[serde(tag = "event", content = "payload", rename_all = "snake_case")]
 pub enum Event {
     // --- 4 Initial Snapshot Events (emitted in exact order immediately after `Reply::Ok(Handled)`) ---
-    OutputsChanged { outputs: Vec<OutputInfo> },
-    WorkspacesChanged { workspaces: Vec<WorkspaceInfo> },
-    WindowsChanged { windows: Vec<WindowInfo> },
-    ThemeChanged { theme: ThemeGpuUniforms },
+    OutputsChanged {
+        outputs: Vec<OutputInfo>,
+    },
+    WorkspacesChanged {
+        workspaces: Vec<WorkspaceInfo>,
+    },
+    WindowsChanged {
+        windows: Vec<WindowInfo>,
+    },
+    ThemeChanged {
+        theme: ThemeGpuUniforms,
+    },
 
     // --- Incremental Delta Events ---
     WorkspaceActivated {

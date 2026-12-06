@@ -1,19 +1,29 @@
 use smithay::{
     backend::{
         allocator::dmabuf::Dmabuf,
-        renderer::{ImportDma, utils::on_commit_buffer_handler},
+        drm::DrmNode,
+        renderer::{ImportDma, sync::Fence, utils::on_commit_buffer_handler},
     },
     desktop::PopupKind,
-    reexports::wayland_server::{
-        Client, Resource,
-        protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+    reexports::{
+        calloop::Interest,
+        wayland_server::{
+            Client, Resource,
+            protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+        },
     },
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes, add_blocker, add_pre_commit_hook, is_sync_subsurface, with_states,
         },
-        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
+        drm_lease::{
+            DrmLease, DrmLeaseBuilder, DrmLeaseHandler, DrmLeaseRequest, DrmLeaseState,
+            LeaseRejected,
+        },
+        drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
         shm::{ShmHandler, ShmState},
     },
 };
@@ -22,6 +32,18 @@ use crate::{
     backend::Backend,
     state::{ClientState, State},
 };
+
+/// RAII drop guard ensuring every reserved `linux-drm-syncobj-v1` blocker slot on [`ClientState`]
+/// is released whether the `eventfd` fires, `insert_source` fails, or the event loop drops it.
+struct SyncobjBlockerSlotGuard(Client);
+
+impl Drop for SyncobjBlockerSlotGuard {
+    fn drop(&mut self) {
+        if let Some(client_state) = self.0.get_data::<ClientState>() {
+            client_state.release_syncobj_blocker_slot();
+        }
+    }
+}
 
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
@@ -43,6 +65,91 @@ impl CompositorHandler for State {
                 &FALLBACK_STATE
             }
         }
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        add_pre_commit_hook::<Self, _>(surface, move |state, _dh, surface| {
+            let mut acquire_point = None;
+            let maybe_dmabuf = with_states(surface, |surface_data| {
+                acquire_point.clone_from(
+                    &surface_data
+                        .cached_state
+                        .get::<DrmSyncobjCachedState>()
+                        .pending()
+                        .acquire_point,
+                );
+                surface_data
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .pending()
+                    .buffer
+                    .as_ref()
+                    .and_then(|assignment| match assignment {
+                        BufferAssignment::NewBuffer(buffer) => get_dmabuf(buffer).cloned().ok(),
+                        _ => None,
+                    })
+            });
+
+            let Some(dmabuf) = maybe_dmabuf else {
+                return;
+            };
+            let Some(client) = surface.client() else {
+                return;
+            };
+
+            // 1. Explicit GPU sync (`linux-drm-syncobj-v1`) with hard 64-blocker/client DoS cap.
+            if let Some(acquire_point) = acquire_point {
+                if acquire_point.is_signaled() {
+                    return;
+                }
+                if let Some(client_state) = client.get_data::<ClientState>()
+                    && !client_state.try_acquire_syncobj_blocker_slot()
+                {
+                    tracing::warn!(
+                        max = ClientState::MAX_SYNCOBJ_BLOCKERS_PER_CLIENT,
+                        "Client exceeded concurrent linux-drm-syncobj-v1 blocker limit; skipping eventfd allocation"
+                    );
+                    return;
+                }
+
+                let slot_guard = SyncobjBlockerSlotGuard(client.clone());
+                if let Ok((blocker, source)) = acquire_point.generate_blocker() {
+                    let insert_res = state.core.loop_handle.insert_source(
+                        source,
+                        move |(), &mut (), data| {
+                            let _slot_guard = &slot_guard;
+                            let dh = data.core.display_handle.clone();
+                            data.client_compositor_state(&client)
+                                .blocker_cleared(data, &dh);
+                            Ok(())
+                        },
+                    );
+                    if insert_res.is_ok() {
+                        add_blocker(surface, blocker);
+                    }
+                }
+                return;
+            }
+
+            // 2. Implicit DMA-BUF fence sync on bare-metal KMS when no explicit syncobj was attached.
+            if matches!(state.backend, Backend::Tty(_))
+                && let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ)
+            {
+                let insert_res =
+                    state
+                        .core
+                        .loop_handle
+                        .insert_source(source, move |(), _dmabuf, data| {
+                            let dh = data.core.display_handle.clone();
+                            data.client_compositor_state(&client)
+                                .blocker_cleared(data, &dh);
+                            Ok(())
+                        });
+                if insert_res.is_ok() {
+                    add_blocker(surface, blocker);
+                }
+            }
+        });
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -111,6 +218,19 @@ impl DmabufHandler for State {
                 .renderer()
                 .import_dmabuf(&dmabuf, None)
                 .is_ok(),
+            Backend::Tty(tty) => {
+                let ok = tty
+                    .gpus
+                    .single_renderer(&tty.render_gpu)
+                    .ok()
+                    .is_some_and(|mut renderer| renderer.import_dmabuf(&dmabuf, None).is_ok());
+                if ok && dmabuf.node().is_none() {
+                    // Stamp `render_gpu` on imported client DMA-BUFs so `GbmFramebufferExporter`
+                    // with `NodeFilter` accepts them for zero-copy fullscreen direct scanout.
+                    dmabuf.set_node(tty.render_gpu);
+                }
+                ok
+            }
         };
 
         // Architectural Invariant #5: Always signal `successful` or `failed` on `ImportNotifier`.
@@ -120,6 +240,100 @@ impl DmabufHandler for State {
             }
         } else {
             notifier.failed();
+        }
+    }
+}
+
+impl DrmSyncobjHandler for State {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.core.protocols.drm_syncobj_state.as_mut()
+    }
+}
+
+impl DrmLeaseHandler for State {
+    fn drm_lease_state(&mut self, node: DrmNode) -> &mut DrmLeaseState {
+        let Some(lease_state) = self.core.protocols.drm_lease_states.get_mut(&node) else {
+            unreachable!(
+                "DrmLeaseHandler invoked for uninitialized DrmNode {node:?}; entries in drm_lease_states are never removed"
+            );
+        };
+        lease_state
+    }
+
+    fn lease_request(
+        &mut self,
+        node: DrmNode,
+        request: DrmLeaseRequest,
+    ) -> Result<DrmLeaseBuilder, LeaseRejected> {
+        let Backend::Tty(ref tty) = self.backend else {
+            return Err(LeaseRejected::default());
+        };
+        let dev = tty
+            .devices
+            .get(&node)
+            .ok_or_else(LeaseRejected::default)?;
+        if request.connectors.is_empty() {
+            return Err(LeaseRejected::default());
+        }
+
+        let drm_device = dev.drm_output_manager.device();
+        let mut builder = DrmLeaseBuilder::new(drm_device);
+        for conn in request.connectors {
+            let Some((_, crtc)) = dev
+                .non_desktop_connectors
+                .iter()
+                .find(|(handle, _)| *handle == conn)
+            else {
+                tracing::warn!(
+                    ?node,
+                    ?conn,
+                    "Denied wp_drm_lease_v1 request targeting desktop connector"
+                );
+                return Err(LeaseRejected::default());
+            };
+
+            builder.add_connector(conn);
+            builder.add_crtc(*crtc);
+
+            let planes = drm_device.planes(crtc).map_err(LeaseRejected::with_cause)?;
+            let (primary_plane, primary_claim) = planes
+                .primary
+                .iter()
+                .find_map(|plane| {
+                    drm_device
+                        .claim_plane(plane.handle, *crtc)
+                        .map(|claim| (plane, claim))
+                })
+                .ok_or_else(LeaseRejected::default)?;
+            builder.add_plane(primary_plane.handle, primary_claim);
+
+            if let Some((cursor_plane, cursor_claim)) = planes.cursor.iter().find_map(|plane| {
+                drm_device
+                    .claim_plane(plane.handle, *crtc)
+                    .map(|claim| (plane, claim))
+            }) {
+                builder.add_plane(cursor_plane.handle, cursor_claim);
+            }
+        }
+
+        Ok(builder)
+    }
+
+    fn new_active_lease(&mut self, node: DrmNode, lease: DrmLease) {
+        if let Backend::Tty(ref mut tty) = self.backend
+            && let Some(dev) = tty.devices.get_mut(&node)
+        {
+            tracing::info!(?node, lease_id = lease.id(), "Activated VR/HMD DRM lease");
+            dev.active_leases.push(lease);
+        }
+    }
+
+    fn lease_destroyed(&mut self, node: DrmNode, lease_id: u32) {
+        if let Backend::Tty(ref mut tty) = self.backend
+            && let Some(dev) = tty.devices.get_mut(&node)
+        {
+            dev.active_leases.retain(|lease| lease.id() != lease_id);
+            tracing::info!(?node, lease_id, "Revoked/destroyed VR/HMD DRM lease");
         }
     }
 }

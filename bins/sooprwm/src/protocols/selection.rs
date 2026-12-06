@@ -15,25 +15,82 @@ use smithay::{
 
 use crate::state::State;
 
+// `ext_data_control` and `wlr_data_control` both export a trait named `DataControlHandler`;
+// the impls below therefore use fully qualified paths.
+impl smithay::wayland::selection::ext_data_control::DataControlHandler for State {
+    fn data_control_state(
+        &mut self,
+    ) -> &mut smithay::wayland::selection::ext_data_control::DataControlState {
+        &mut self.core.protocols.ext_data_control_state
+    }
+}
+
+impl smithay::wayland::selection::wlr_data_control::DataControlHandler for State {
+    fn data_control_state(
+        &mut self,
+    ) -> &mut smithay::wayland::selection::wlr_data_control::DataControlState {
+        &mut self.core.protocols.wlr_data_control_state
+    }
+}
+
+/// Mime type advertised by Firefox/GTK when handing the clipboard over to a manager on exit.
+pub const SAVE_TARGETS_MIME: &str = "SAVE_TARGETS";
+/// Firefox emits two back-to-back `set_selection` calls around a `SAVE_TARGETS` handoff.
+pub const SAVE_TARGETS_ECHO_BURST: u32 = 2;
+
+/// Classification of one incoming selection change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionVerdict {
+    /// A genuine user-visible clipboard/primary change.
+    Fresh,
+    /// Part of a `SAVE_TARGETS` echo burst; must not trigger any reaction (no loops).
+    Echo,
+}
+
+/// Counter-based (not boolean) echo guard.
+///
+/// A selection announcing [`SAVE_TARGETS_MIME`] arms the counter with
+/// [`SAVE_TARGETS_ECHO_BURST`]; every selection event consumes one unit and is reported as
+/// [`SelectionVerdict::Echo`] until the counter drains. A boolean would swallow the second
+/// echo as a fresh copy (or, if left set, swallow the next real copy).
+pub fn classify_selection(counter: &mut u32, mime_types: &[String]) -> SelectionVerdict {
+    if mime_types.iter().any(|m| m == SAVE_TARGETS_MIME) {
+        *counter = counter.saturating_add(SAVE_TARGETS_ECHO_BURST);
+    }
+    if *counter > 0 {
+        *counter = counter.saturating_sub(1);
+        SelectionVerdict::Echo
+    } else {
+        SelectionVerdict::Fresh
+    }
+}
+
 impl SelectionHandler for State {
     type SelectionUserData = ();
 
     fn new_selection(
         &mut self,
         ty: SelectionTarget,
-        _source: Option<SelectionSource>,
+        source: Option<SelectionSource>,
         _seat: Seat<Self>,
     ) {
-        // Counter-based suppression (rather than a boolean flag) to absorb paired `SAVE_TARGETS`
-        // echo selections from clients like Firefox when external clipboard bridges are active.
-        if self.core.clipboard_suppression_counter > 0 {
-            self.core.clipboard_suppression_counter =
-                self.core.clipboard_suppression_counter.saturating_sub(1);
-            tracing::trace!(
-                ?ty,
-                remaining = self.core.clipboard_suppression_counter,
-                "Suppressed internal clipboard echo event"
-            );
+        let mime_types = source
+            .as_ref()
+            .map(SelectionSource::mime_types)
+            .unwrap_or_default();
+        match classify_selection(&mut self.core.clipboard_suppression_counter, &mime_types) {
+            SelectionVerdict::Echo => {
+                tracing::trace!(
+                    ?ty,
+                    remaining = self.core.clipboard_suppression_counter,
+                    "Suppressed SAVE_TARGETS clipboard echo event"
+                );
+            }
+            SelectionVerdict::Fresh => {
+                self.core.clipboard_effective_changes =
+                    self.core.clipboard_effective_changes.saturating_add(1);
+                tracing::trace!(?ty, mimes = mime_types.len(), "Clipboard selection changed");
+            }
         }
     }
 }
@@ -105,5 +162,65 @@ impl DndGrabHandler for State {
     ) {
         self.core.dnd_icon = None;
         self.schedule_all_outputs_redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SAVE_TARGETS_ECHO_BURST, SAVE_TARGETS_MIME, SelectionVerdict, classify_selection};
+
+    fn mimes(list: &[&str]) -> Vec<String> {
+        list.iter().map(|m| (*m).to_owned()).collect()
+    }
+
+    #[test]
+    fn plain_copy_is_fresh_and_leaves_counter_untouched() {
+        let mut counter = 0;
+        assert_eq!(
+            classify_selection(&mut counter, &mimes(&["text/plain"])),
+            SelectionVerdict::Fresh
+        );
+        assert_eq!(counter, 0);
+    }
+
+    #[test]
+    fn save_targets_burst_suppresses_exactly_two_consecutive_events() {
+        let mut counter = 0;
+        let marker = mimes(&["text/plain", SAVE_TARGETS_MIME]);
+        assert_eq!(
+            classify_selection(&mut counter, &marker),
+            SelectionVerdict::Echo
+        );
+        assert_eq!(counter, SAVE_TARGETS_ECHO_BURST - 1);
+        assert_eq!(
+            classify_selection(&mut counter, &mimes(&["text/plain"])),
+            SelectionVerdict::Echo
+        );
+        assert_eq!(counter, 0);
+        // The third event is a real copy again: the guard must not stick.
+        assert_eq!(
+            classify_selection(&mut counter, &mimes(&["text/plain"])),
+            SelectionVerdict::Fresh
+        );
+    }
+
+    #[test]
+    fn clear_selection_without_source_is_fresh_when_unarmed() {
+        let mut counter = 0;
+        assert_eq!(
+            classify_selection(&mut counter, &[]),
+            SelectionVerdict::Fresh
+        );
+    }
+
+    #[test]
+    fn counter_saturates_instead_of_overflowing() {
+        let mut counter = u32::MAX;
+        let marker = mimes(&[SAVE_TARGETS_MIME]);
+        assert_eq!(
+            classify_selection(&mut counter, &marker),
+            SelectionVerdict::Echo
+        );
+        assert_eq!(counter, u32::MAX - 1);
     }
 }

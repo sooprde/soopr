@@ -6,7 +6,9 @@ use std::{
 
 use toml_edit::{DocumentMut, Item, Table, Value};
 
-use crate::schema::{ConfigError, ValidatedConfig, load_and_validate_config, parse_and_validate_str};
+use crate::schema::{
+    ConfigError, ValidatedConfig, load_and_validate_config, parse_and_validate_str,
+};
 
 /// Mutates a single dotted key (e.g., `"general.gaps_in"`) inside `source_toml` while strictly
 /// preserving user comments, whitespace, and unrelated formatting (`02_WM_SPEC.md` §4.1).

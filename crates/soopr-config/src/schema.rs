@@ -88,7 +88,11 @@ impl fmt::Display for ConfigError {
                 )
             }
             Self::TomlSchema { path, message } => {
-                write!(f, "invalid configuration in `{}`: {message}", path.display())
+                write!(
+                    f,
+                    "invalid configuration in `{}`: {message}",
+                    path.display()
+                )
             }
             Self::IncludeDepthExceeded { path, max_depth } => {
                 write!(
@@ -356,6 +360,123 @@ pub struct AutostartConfig {
     pub commands: Vec<Vec<String>>,
 }
 
+/// Declarative output rotation/reflection transform (`[[output]].transform`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OutputTransformSpec {
+    #[default]
+    #[serde(rename = "normal", alias = "0")]
+    Normal,
+    #[serde(rename = "90")]
+    Rotate90,
+    #[serde(rename = "180")]
+    Rotate180,
+    #[serde(rename = "270")]
+    Rotate270,
+    #[serde(rename = "flipped")]
+    Flipped,
+    #[serde(rename = "flipped-90", alias = "flipped_90")]
+    Flipped90,
+    #[serde(rename = "flipped-180", alias = "flipped_180")]
+    Flipped180,
+    #[serde(rename = "flipped-270", alias = "flipped_270")]
+    Flipped270,
+}
+
+impl OutputTransformSpec {
+    /// Parses a transform string (`"normal"`, `"90"`, `"180"`, `"270"`, `"flipped"`, `"flipped-90"`, ...).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "normal" | "0" => Ok(Self::Normal),
+            "90" | "rotate-90" => Ok(Self::Rotate90),
+            "180" | "rotate-180" => Ok(Self::Rotate180),
+            "270" | "rotate-270" => Ok(Self::Rotate270),
+            "flipped" => Ok(Self::Flipped),
+            "flipped-90" | "flipped_90" => Ok(Self::Flipped90),
+            "flipped-180" | "flipped_180" => Ok(Self::Flipped180),
+            "flipped-270" | "flipped_270" => Ok(Self::Flipped270),
+            other => Err(format!(
+                "invalid output transform `{other}` (expected normal, 90, 180, 270, flipped, flipped-90, flipped-180, or flipped-270)"
+            )),
+        }
+    }
+}
+
+/// Parsed `[[output]].mode` selector (`"preferred"`, `"1920x1080"`, or `"2560x1440@240"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputModeSelector {
+    Preferred,
+    Resolution {
+        width: u16,
+        height: u16,
+    },
+    ResolutionRefresh {
+        width: u16,
+        height: u16,
+        refresh_mhz: u32,
+    },
+}
+
+impl OutputModeSelector {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("preferred")
+            || trimmed.eq_ignore_ascii_case("auto")
+        {
+            return Ok(Self::Preferred);
+        }
+
+        let (res_part, refresh_part) = match trimmed.split_once('@') {
+            Some((res, hz)) => (res.trim(), Some(hz.trim())),
+            None => (trimmed, None),
+        };
+
+        let Some((w_str, h_str)) = res_part
+            .split_once('x')
+            .or_else(|| res_part.split_once('X'))
+        else {
+            return Err(format!(
+                "invalid output mode `{trimmed}` (expected `preferred`, `WxH`, or `WxH@Hz`)"
+            ));
+        };
+
+        let width = w_str
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&w| w > 0)
+            .ok_or_else(|| format!("invalid output mode width in `{trimmed}`"))?;
+        let height = h_str
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&h| h > 0)
+            .ok_or_else(|| format!("invalid output mode height in `{trimmed}`"))?;
+
+        if let Some(hz_raw) = refresh_part {
+            let numeric = hz_raw
+                .strip_suffix("Hz")
+                .or_else(|| hz_raw.strip_suffix("hz"))
+                .or_else(|| hz_raw.strip_suffix("HZ"))
+                .unwrap_or(hz_raw)
+                .trim();
+            let hz = numeric
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 1.0 && *v <= 1_000.0)
+                .ok_or_else(|| format!("invalid output refresh rate in `{trimmed}`"))?;
+            let refresh_mhz = (hz * 1_000.0).round() as u32;
+            Ok(Self::ResolutionRefresh {
+                width,
+                height,
+                refresh_mhz,
+            })
+        } else {
+            Ok(Self::Resolution { width, height })
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputConfigEntry {
     pub match_name: String,
@@ -364,7 +485,19 @@ pub struct OutputConfigEntry {
     #[serde(default = "default_output_scale")]
     pub scale: f64,
     #[serde(default)]
-    pub position: [i32; 2],
+    pub position: Option<[i32; 2]>,
+    #[serde(default = "default_output_transform")]
+    pub transform: String,
+}
+
+impl OutputConfigEntry {
+    pub fn parsed_mode(&self) -> Result<OutputModeSelector, String> {
+        OutputModeSelector::parse(&self.mode)
+    }
+
+    pub fn parsed_transform(&self) -> Result<OutputTransformSpec, String> {
+        OutputTransformSpec::parse(&self.transform)
+    }
 }
 
 fn default_output_mode() -> String {
@@ -373,6 +506,10 @@ fn default_output_mode() -> String {
 
 const fn default_output_scale() -> f64 {
     1.0
+}
+
+fn default_output_transform() -> String {
+    String::from("normal")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -403,7 +540,9 @@ where
         Some(RawWorkspaceTarget::Named(s)) => {
             let trimmed = s.trim();
             if let Some(spec) = trimmed.strip_prefix("special:") {
-                Ok(Some(WorkspaceTargetSpec::Special(String::from(spec.trim()))))
+                Ok(Some(WorkspaceTargetSpec::Special(String::from(
+                    spec.trim(),
+                ))))
             } else if let Ok(n) = trimmed.parse::<u8>()
                 && (1..=10).contains(&n)
             {
@@ -607,8 +746,9 @@ impl Default for ValidatedConfig {
     fn default() -> Self {
         let cfg = SooprConfig::default();
         let rules = RuleEngine::default();
-        let keymap = CompiledKeymap::compile(&cfg.bind, &cfg.binde, &cfg.bindl, &cfg.bindr, &cfg.bindm)
-            .unwrap_or_default();
+        let keymap =
+            CompiledKeymap::compile(&cfg.bind, &cfg.binde, &cfg.bindl, &cfg.bindr, &cfg.bindm)
+                .unwrap_or_default();
         Self {
             config: Arc::new(cfg),
             rules,
@@ -671,12 +811,13 @@ pub fn load_and_validate_config(root_path: &Path) -> Result<ValidatedConfig, Con
     let user_defined_bindm = merged_table.contains_key("bindm");
 
     let merged_value = toml::Value::Table(merged_table);
-    let mut cfg: SooprConfig = merged_value
-        .try_into()
-        .map_err(|err: toml::de::Error| ConfigError::TomlSchema {
-            path: root_path.to_path_buf(),
-            message: err.message().to_owned(),
-        })?;
+    let mut cfg: SooprConfig =
+        merged_value
+            .try_into()
+            .map_err(|err: toml::de::Error| ConfigError::TomlSchema {
+                path: root_path.to_path_buf(),
+                message: err.message().to_owned(),
+            })?;
 
     if !user_defined_bind {
         cfg.bind = default_keybinds();
@@ -701,12 +842,13 @@ pub fn parse_and_validate_str(
     let user_defined_binde = table.contains_key("binde");
     let user_defined_bindm = table.contains_key("bindm");
 
-    let mut cfg: SooprConfig = toml::Value::Table(table)
-        .try_into()
-        .map_err(|err: toml::de::Error| ConfigError::TomlSchema {
-            path: virtual_path.to_path_buf(),
-            message: err.message().to_owned(),
-        })?;
+    let mut cfg: SooprConfig =
+        toml::Value::Table(table)
+            .try_into()
+            .map_err(|err: toml::de::Error| ConfigError::TomlSchema {
+                path: virtual_path.to_path_buf(),
+                message: err.message().to_owned(),
+            })?;
 
     if !user_defined_bind {
         cfg.bind = default_keybinds();
@@ -732,6 +874,25 @@ fn validate_soopr_config(
     source_files: Vec<PathBuf>,
 ) -> Result<ValidatedConfig, ConfigError> {
     cfg.sanitize();
+
+    let diag_path = source_files
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("soopr.toml"));
+    for out_entry in &cfg.output {
+        if let Err(msg) = out_entry.parsed_mode() {
+            return Err(ConfigError::TomlSchema {
+                path: diag_path,
+                message: msg,
+            });
+        }
+        if let Err(msg) = out_entry.parsed_transform() {
+            return Err(ConfigError::TomlSchema {
+                path: diag_path,
+                message: msg,
+            });
+        }
+    }
 
     let win_specs: Vec<WindowRuleSpec> = cfg
         .window_rule
@@ -810,13 +971,8 @@ fn load_toml_tree_recursive(
             }
         };
 
-        let child_table = load_toml_tree_recursive(
-            &inc_path,
-            depth + 1,
-            ancestry,
-            source_files,
-            watched_dirs,
-        )?;
+        let child_table =
+            load_toml_tree_recursive(&inc_path, depth + 1, ancestry, source_files, watched_dirs)?;
         merge_toml_tables(&mut accumulated, child_table);
     }
 
