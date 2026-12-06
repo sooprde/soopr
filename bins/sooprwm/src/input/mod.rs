@@ -12,7 +12,10 @@ use smithay::{
         InputTime, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
         TabletToolDescriptor,
     },
-    desktop::{PopupKind, PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
+    desktop::{
+        LayerSurface as DesktopLayerSurface, PopupKind, PopupManager, WindowSurfaceType,
+        layer_map_for_output, utils::under_from_surface_tree,
+    },
     input::{
         Seat, SeatHandler, SeatState,
         dnd::{DndFocus, Source},
@@ -41,7 +44,10 @@ use smithay::{
             data_device::{WlOfferData, set_data_device_focus},
             primary_selection::set_primary_focus,
         },
-        shell::xdg::ToplevelSurface,
+        shell::{
+            wlr_layer::{KeyboardInteractivity, Layer as WlrLayer},
+            xdg::ToplevelSurface,
+        },
     },
 };
 use soopr_config::{
@@ -49,10 +55,15 @@ use soopr_config::{
 };
 use soopr_core::{
     id::{OutputId, WindowId},
-    layout::{LayoutOp, TargetMode, WorkspaceTarget},
+    layout::{LayoutOp, TargetMode, WindowPlacement, WorkspaceTarget},
 };
+use soopr_ipc::SOOPR_SOCKET_ENV;
 
-use crate::{render::window_geometry_offset, state::State};
+use crate::{
+    protocols::layer::{hit_test_desktop_layer, surface_has_standard_or_fast_buffer},
+    render::window_geometry_offset,
+    state::State,
+};
 
 /// Ordered terminal candidates spawned by `Super+Return` (`02_WM_SPEC.md` §4.2 + M1/M2 contract).
 const TERMINAL_CANDIDATES: &[&str] = &["kitty", "foot", "weston-terminal"];
@@ -61,6 +72,7 @@ const TERMINAL_CANDIDATES: &[&str] = &["kitty", "foot", "weston-terminal"];
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyboardFocusTarget {
     Toplevel(ToplevelSurface),
+    Layer(DesktopLayerSurface),
     Popup(PopupKind),
 }
 
@@ -70,6 +82,7 @@ impl KeyboardFocusTarget {
     pub fn wl_surface_ref(&self) -> &WlSurface {
         match self {
             Self::Toplevel(toplevel) => toplevel.wl_surface(),
+            Self::Layer(layer) => layer.wl_surface(),
             Self::Popup(popup) => popup.wl_surface(),
         }
     }
@@ -78,6 +91,12 @@ impl KeyboardFocusTarget {
 impl From<ToplevelSurface> for KeyboardFocusTarget {
     fn from(toplevel: ToplevelSurface) -> Self {
         Self::Toplevel(toplevel)
+    }
+}
+
+impl From<DesktopLayerSurface> for KeyboardFocusTarget {
+    fn from(layer: DesktopLayerSurface) -> Self {
+        Self::Layer(layer)
     }
 }
 
@@ -92,6 +111,7 @@ impl IsAlive for KeyboardFocusTarget {
     fn alive(&self) -> bool {
         match self {
             Self::Toplevel(toplevel) => toplevel.alive(),
+            Self::Layer(layer) => layer.alive(),
             Self::Popup(popup) => popup.alive(),
         }
     }
@@ -647,6 +667,7 @@ impl State {
                 }
             }
             BindAction::Focus(dir) => {
+                self.core.focused_on_demand_layer = None;
                 self.core.layout.apply(LayoutOp::FocusDirection(dir));
                 self.sync_layout_and_focus();
             }
@@ -659,6 +680,7 @@ impl State {
                 self.sync_layout_and_focus();
             }
             BindAction::Workspace(index) => {
+                self.core.focused_on_demand_layer = None;
                 self.core
                     .layout
                     .apply(LayoutOp::SwitchWorkspace { output: None, index });
@@ -675,6 +697,7 @@ impl State {
                 }
             }
             BindAction::ToggleSpecial(name) => {
+                self.core.focused_on_demand_layer = None;
                 self.core
                     .layout
                     .apply(LayoutOp::ToggleSpecialWorkspace { name });
@@ -697,17 +720,21 @@ impl State {
                     String::from(new_submap.trim())
                 };
                 tracing::info!(submap = %norm, "Switched active keybind submap");
-                self.core.active_submap = norm;
+                self.core.active_submap.clone_from(&norm);
+                self.core.ipc.mark_submap_changed(norm);
             }
             BindAction::ReloadConfig => match load_and_validate_config(&self.core.config_path) {
                 Ok(validated) => {
+                    self.core.ephemeral_config_toml = None;
                     self.apply_validated_config(validated);
+                    self.core.ipc.mark_config_reloaded();
                     tracing::info!(
                         path = %self.core.config_path.display(),
                         "Reloaded configuration via keybind"
                     );
                 }
                 Err(err) => {
+                    self.core.ipc.mark_config_reload_failed(err.to_string());
                     tracing::warn!(
                         line = ?err.line(),
                         column = ?err.column(),
@@ -735,6 +762,7 @@ impl State {
         match Command::new(program)
             .args(args)
             .env("WAYLAND_DISPLAY", &self.core.wayland_socket_name)
+            .env(SOOPR_SOCKET_ENV, &self.core.ipc.socket_path)
             .stdin(Stdio::null())
             .spawn()
         {
@@ -743,6 +771,7 @@ impl State {
                     command = %program,
                     pid = child.id(),
                     WAYLAND_DISPLAY = %self.core.wayland_socket_name,
+                    SOOPR_SOCKET = %self.core.ipc.socket_path.display(),
                     "Spawned client process"
                 );
                 self.core.spawned_children.push(child);
@@ -763,6 +792,7 @@ impl State {
         for &candidate in TERMINAL_CANDIDATES {
             match Command::new(candidate)
                 .env("WAYLAND_DISPLAY", &self.core.wayland_socket_name)
+                .env(SOOPR_SOCKET_ENV, &self.core.ipc.socket_path)
                 .stdin(Stdio::null())
                 .spawn()
             {
@@ -822,13 +852,15 @@ impl State {
 
         let pos = evt.position_transformed(output_logical_size) + output_loc;
         let serial = SERIAL_COUNTER.next_serial();
-        let hit = self.surface_under_on_output(output_id, pos);
+        let scene_hit = self.hit_test_scene_on_output(output_id, pos);
 
         // `input.follow_mouse` policy (`02_WM_SPEC.md` §3.2):
-        // - `Hover`: keyboard & layout focus follow genuine physical pointer motion (without raising floating Z-order on mere hover).
+        // - `Hover`: keyboard & layout focus follow genuine physical pointer motion across windows
+        //   when no `OnDemand`/`Exclusive` layer surface is holding focus.
         // - `Click` / `Sloppy`: keyboard focus stays until an explicit click or keybind.
         if self.core.config.input.follow_mouse == FollowMouseMode::Hover
-            && let Some((win_id, _, _)) = &hit
+            && let Some((SceneHitOwner::Window(win_id), _, _)) = &scene_hit
+            && self.core.focused_on_demand_layer.is_none()
             && !self.core.pointer.is_grabbed()
             && !self.core.keyboard.is_grabbed()
             && self.core.focused_window != Some(*win_id)
@@ -843,7 +875,7 @@ impl State {
             self.sync_layout_and_focus();
         }
 
-        let under = hit.map(|(_, target, surf_loc)| (target, surf_loc));
+        let under = scene_hit.map(|(_, target, surf_loc)| (target, surf_loc));
         let pointer = self.core.pointer.clone();
         pointer.motion(
             self,
@@ -878,56 +910,69 @@ impl State {
             && !self.core.keyboard.is_grabbed()
         {
             let pos = pointer.current_location();
-            let hit = self.surface_under_on_output(output_id, pos);
+            let scene_hit = self.hit_test_scene_on_output(output_id, pos);
 
-            // Check `[[bindm]]` (`Super + LeftClick` move, `Super + RightClick` resize) first so
-            // compositor grabs intercept the press cleanly without leaking clicks to the client!
-            let mods_mask = modifiers_to_mask(self.core.keyboard.modifier_state());
-            if let Some(mouse_action) =
-                self.core
-                    .keymap
-                    .match_mouse(&self.core.active_submap, mods_mask, button, false)
-                && let Some((win_id, target, surf_loc)) = hit
-            {
-                let start_data = GrabStartData {
-                    focus: Some((target, surf_loc)),
-                    button,
-                    location: pos,
-                };
-                // Record the depressed button inside pointer inner state before installing our grab.
-                pointer.button(
-                    self,
-                    &ButtonEvent {
+            match scene_hit {
+                Some((SceneHitOwner::Window(win_id), target, surf_loc)) => {
+                    // Check `[[bindm]]` (`Super + LeftClick` move, `Super + RightClick` resize) first so
+                    // compositor grabs intercept the press cleanly without leaking clicks to the client!
+                    let mods_mask = modifiers_to_mask(self.core.keyboard.modifier_state());
+                    if let Some(mouse_action) = self.core.keymap.match_mouse(
+                        &self.core.active_submap,
+                        mods_mask,
                         button,
-                        state: btn_state,
-                        serial,
-                        time: evt.time(),
-                    },
-                );
-                pointer.frame(self);
+                        false,
+                    ) {
+                        let start_data = GrabStartData {
+                            focus: Some((target, surf_loc)),
+                            button,
+                            location: pos,
+                        };
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                button,
+                                state: btn_state,
+                                serial,
+                                time: evt.time(),
+                            },
+                        );
+                        pointer.frame(self);
 
-                match mouse_action {
-                    BindAction::MoveWindow => {
-                        self.start_pointer_move_grab(win_id, start_data, serial);
-                        return;
+                        self.core.focused_on_demand_layer = None;
+                        match mouse_action {
+                            BindAction::MoveWindow => {
+                                self.start_pointer_move_grab(win_id, start_data, serial);
+                                return;
+                            }
+                            BindAction::ResizeWindow => {
+                                self.start_pointer_resize_grab(win_id, start_data, None, serial);
+                                return;
+                            }
+                            other => {
+                                self.execute_bind_action(other);
+                                return;
+                            }
+                        }
                     }
-                    BindAction::ResizeWindow => {
-                        self.start_pointer_resize_grab(win_id, start_data, None, serial);
-                        return;
-                    }
-                    other => {
-                        self.execute_bind_action(other);
-                        return;
-                    }
+
+                    // Clicking a regular window releases any `OnDemand` layer focus (`02_WM_SPEC.md` §3.2 item 5)
+                    // and focuses/raises the clicked window.
+                    self.core.focused_on_demand_layer = None;
+                    self.core
+                        .layout
+                        .apply(LayoutOp::FocusWindow { window: win_id });
+                    self.sync_layout_and_focus();
                 }
-            }
-
-            // Standard click-to-focus & click-to-raise on floating windows.
-            if let Some((win_id, _, _)) = hit {
-                self.core
-                    .layout
-                    .apply(LayoutOp::FocusWindow { window: win_id });
-                self.sync_layout_and_focus();
+                Some((SceneHitOwner::Layer(layer), _, _))
+                    if layer.cached_state().keyboard_interactivity
+                        == KeyboardInteractivity::OnDemand
+                        && self.is_layer_eligible_for_on_demand_focus(&layer) =>
+                {
+                    self.core.focused_on_demand_layer = Some(layer);
+                    self.sync_layout_and_focus();
+                }
+                _ => {}
             }
         }
 
@@ -984,26 +1029,63 @@ impl State {
         pointer.frame(self);
     }
 
-    /// Hit-tests visible windows in **front-to-back** Z-order (`SpecialWorkspace` -> `Fullscreen` /
-    /// `Floating` top-to-bottom -> `Tiled`), checking each layer's popups above its parent surfaces.
+    /// Hit-tests the complete scene on `output_id` in exact **front-to-back** Z-order:
+    /// `Layer::Overlay` -> `Layer::Top` -> `SpecialWorkspace` -> `RegularWorkspace` ->
+    /// `Layer::Bottom` -> `Layer::Background`.
     #[must_use]
-    pub fn surface_under_on_output(
+    fn hit_test_scene_on_output(
         &self,
         output_id: OutputId,
         pos: Point<f64, Logical>,
-    ) -> Option<(WindowId, PointerFocusTarget, Point<f64, Logical>)> {
+    ) -> Option<(SceneHitOwner, PointerFocusTarget, Point<f64, Logical>)> {
         let visible = self.core.layout.visible_windows_for_output(output_id);
+        let has_fullscreen = visible.iter().any(|w| {
+            !w.is_in_special_workspace && matches!(w.placement, WindowPlacement::Fullscreen { .. })
+        });
 
-        // 1. Check popups of `SpecialWorkspace` windows first, then `SpecialWorkspace` surfaces.
-        if let Some(hit) = self.hit_test_layer_group(&visible, true, pos) {
+        let output_opt = self.core.outputs.get(output_id).map(|rt| rt.output.clone());
+
+        // 1. `Layer::Overlay` (always frontmost).
+        if let Some(ref output) = output_opt
+            && let Some(hit) = hit_test_wlr_layer_level(output, WlrLayer::Overlay, false, pos)
+        {
             return Some(hit);
         }
 
-        // 2. Check popups of `RegularWorkspace` windows, then `RegularWorkspace` surfaces (front-to-back).
-        self.hit_test_layer_group(&visible, false, pos)
+        // 2. `Layer::Top` (Waybar is hidden behind fullscreen windows unless a `Top` surface holds `Exclusive`).
+        if let Some(ref output) = output_opt
+            && let Some(hit) =
+                hit_test_wlr_layer_level(output, WlrLayer::Top, has_fullscreen, pos)
+        {
+            return Some(hit);
+        }
+
+        // 3. `SpecialWorkspace` popups & windows.
+        if let Some((win_id, target, loc)) = self.hit_test_window_group(&visible, true, pos) {
+            return Some((SceneHitOwner::Window(win_id), target, loc));
+        }
+
+        // 4. `RegularWorkspace` popups & windows.
+        if let Some((win_id, target, loc)) = self.hit_test_window_group(&visible, false, pos) {
+            return Some((SceneHitOwner::Window(win_id), target, loc));
+        }
+
+        // 5. `Layer::Bottom` & `Layer::Background` (occluded when a regular window is fullscreen).
+        if !has_fullscreen
+            && let Some(ref output) = output_opt
+        {
+            if let Some(hit) = hit_test_wlr_layer_level(output, WlrLayer::Bottom, false, pos) {
+                return Some(hit);
+            }
+            if let Some(hit) = hit_test_wlr_layer_level(output, WlrLayer::Background, false, pos) {
+                return Some(hit);
+            }
+        }
+
+        None
     }
 
-    fn hit_test_layer_group(
+    fn hit_test_window_group(
         &self,
         visible: &[soopr_core::layout::PositionedWindow<WindowId>],
         special_pass: bool,
@@ -1068,4 +1150,56 @@ impl State {
 
         None
     }
+}
+
+enum SceneHitOwner {
+    Window(WindowId),
+    Layer(DesktopLayerSurface),
+}
+
+fn hit_test_wlr_layer_level(
+    output: &smithay::output::Output,
+    level: WlrLayer,
+    only_exclusive: bool,
+    pos: Point<f64, Logical>,
+) -> Option<(SceneHitOwner, PointerFocusTarget, Point<f64, Logical>)> {
+    let candidates: Vec<(DesktopLayerSurface, Point<i32, Logical>)> = {
+        let map = layer_map_for_output(output);
+        let list: Vec<_> = map
+            .layers_on(level)
+            .rev()
+            .map(|l| {
+                let loc = map
+                    .layer_geometry(l)
+                    .map(|g| g.loc - l.geometry().loc)
+                    .unwrap_or_default();
+                (l.clone(), loc)
+            })
+            .collect();
+        // Architectural Invariant #3: Drop `LayerMap` guard before traversing surface trees!
+        drop(map);
+        list
+    };
+
+    for (layer, local_loc) in candidates {
+        if !layer.alive() || !surface_has_standard_or_fast_buffer(layer.wl_surface()) {
+            continue;
+        }
+        if only_exclusive
+            && layer.cached_state().keyboard_interactivity != KeyboardInteractivity::Exclusive
+        {
+            continue;
+        }
+        if let Some((surf, global_surf_origin)) =
+            hit_test_desktop_layer(output, &layer, local_loc, pos)
+        {
+            return Some((
+                SceneHitOwner::Layer(layer),
+                PointerFocusTarget(surf),
+                global_surf_origin,
+            ));
+        }
+    }
+
+    None
 }

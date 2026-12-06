@@ -9,7 +9,7 @@ use smithay::{
             damage::OutputDamageTracker, element::solid::SolidColorBuffer, gles::GlesRenderer,
         },
     },
-    desktop::PopupManager,
+    desktop::{LayerSurface as DesktopLayerSurface, PopupManager},
     input::{
         Seat,
         keyboard::{KeyboardHandle, XkbConfig},
@@ -26,7 +26,9 @@ use smithay::{
     },
     utils::{Logical, Size},
     wayland::{
-        compositor::CompositorClientState, security_context::SecurityContext,
+        compositor::CompositorClientState,
+        foreign_toplevel_list::ForeignToplevelHandle,
+        security_context::SecurityContext,
         shell::xdg::ToplevelSurface,
     },
 };
@@ -42,7 +44,8 @@ use soopr_ipc::ThemeGpuUniforms;
 use crate::{
     backend::{Backend, RedrawState, winit::schedule_winit_redraw},
     clock::CompositorClock,
-    protocols::WaylandProtocolStates,
+    ipc_server::IpcServerState,
+    protocols::{WaylandProtocolStates, layer::TrackedLayerSurface},
     render::SooprRenderElement,
 };
 
@@ -92,6 +95,10 @@ impl State {
 
         // 2. Apply matching `[[output]]` scale/position overrides (including `"winit"` nested output).
         self.apply_configured_output_scales();
+        let output_ids: Vec<OutputId> = self.core.outputs.keys().collect();
+        for out_id in output_ids {
+            self.rearrange_layers_for_output(out_id);
+        }
 
         // 3. Update XKB layout/options and repeat rate if modified.
         if kb_changed {
@@ -105,8 +112,15 @@ impl State {
                 options: (!inp.kb_options.is_empty()).then(|| inp.kb_options.clone()),
             };
             let keyboard = self.core.keyboard.clone();
-            if let Err(err) = keyboard.set_xkb_config(self, xkb) {
-                tracing::warn!(error = %err, "Failed to apply updated XKB keyboard layout; keeping previous XKB state");
+            match keyboard.set_xkb_config(self, xkb) {
+                Ok(()) => {
+                    self.core
+                        .ipc
+                        .mark_kb_layout_changed(inp.kb_layout.clone(), 0);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to apply updated XKB keyboard layout; keeping previous XKB state");
+                }
             }
         }
         if repeat_changed {
@@ -128,6 +142,8 @@ impl State {
         let Backend::Winit(winit_backend) = &mut self.backend;
         winit_backend.full_redraw = 4;
 
+        self.core.ipc.mark_outputs_dirty();
+        self.core.ipc.mark_workspaces_dirty();
         self.sync_layout_and_focus();
     }
 
@@ -223,6 +239,7 @@ impl From<WindowPlacement> for WindowMode {
 /// Primary window arena record stored exactly once in `SlotMap<WindowId, WindowCore>`.
 pub struct WindowCore {
     pub toplevel: ToplevelSurface,
+    pub foreign_toplevel_handle: Option<ForeignToplevelHandle>,
     pub app_id: String,
     pub title: String,
     pub mode: WindowMode,
@@ -244,6 +261,7 @@ pub struct OutputRuntime {
     pub global: GlobalId,
     pub damage_tracker: OutputDamageTracker,
     pub redraw_state: RedrawState,
+    pub dpms_on: bool,
     /// Reusable single-quad buffer for `dim_special` backdrop behind scratchpad overlays (0 FBO).
     pub special_dim_buffer: SolidColorBuffer,
     /// Pre-allocated render element scratch list reused across frames (zero hot-path heap alloc).
@@ -262,6 +280,7 @@ pub struct CoreState {
 
     // --- Active Configuration, Rules, Keymap, & Watcher ---
     pub config_path: PathBuf,
+    pub ephemeral_config_toml: Option<String>,
     pub config: Arc<SooprConfig>,
     pub rules: RuleEngine,
     pub keymap: CompiledKeymap,
@@ -278,6 +297,8 @@ pub struct CoreState {
     pub rule_overrides: SparseSecondaryMap<WindowId, DynamicRuleOverrides>,
     pub layout: Layout<WindowId>,
     pub surface_to_window: AHashMap<ObjectId, WindowId>,
+    pub tracked_layers: AHashMap<ObjectId, TrackedLayerSurface>,
+    pub focused_on_demand_layer: Option<DesktopLayerSurface>,
     pub popups: PopupManager,
     pub focused_window: Option<WindowId>,
 
@@ -297,6 +318,9 @@ pub struct CoreState {
 
     // --- Output Arena ---
     pub outputs: SlotMap<OutputId, OutputRuntime>,
+
+    // --- Non-Blocking NDJSON IPC Server (`$SOOPR_SOCKET`) ---
+    pub ipc: IpcServerState,
 
     // --- Smithay Wayland Protocol Globals ---
     pub protocols: WaylandProtocolStates,

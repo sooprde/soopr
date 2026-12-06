@@ -13,6 +13,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod backend;
 mod clock;
 mod input;
+mod ipc_server;
 mod protocols;
 mod render;
 mod state;
@@ -57,6 +58,7 @@ use crate::{
         winit::{init_winit, render_winit},
     },
     clock::CompositorClock,
+    ipc_server::{IpcServerState, compute_ipc_socket_path},
     protocols::WaylandProtocolStates,
     state::{ClientState, CoreState, State},
 };
@@ -206,7 +208,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
                     let gaps_in = validated.config.general.gaps_in;
                     let gaps_out = validated.config.general.gaps_out;
                     let border_width = validated.config.general.border_width;
+                    state.core.ephemeral_config_toml = None;
                     state.apply_validated_config(*validated);
+                    state.core.ipc.mark_config_reloaded();
                     tracing::info!(
                         path = %state.core.config_path.display(),
                         gaps_in,
@@ -216,6 +220,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
                     );
                 }
                 ConfigWatchEvent::ReloadFailed(err) => {
+                    state.core.ipc.mark_config_reload_failed(err.to_string());
                     tracing::warn!(
                         path = %state.core.config_path.display(),
                         line = ?err.line(),
@@ -286,6 +291,8 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
 
     let (mut protocols, initialized_seat) =
         WaylandProtocolStates::new(&display_handle, &initial_validated.config.input)?;
+    let ipc_socket_path = compute_ipc_socket_path(&wayland_socket_name);
+    let ipc = IpcServerState::bind_and_register(ipc_socket_path, &loop_handle)?;
     let mut outputs = SlotMap::with_key();
     let mut layout = Layout::new(initial_validated.config.to_layout_params());
     let winit_backend = init_winit(
@@ -309,6 +316,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             clock: CompositorClock::new_live(),
             wayland_socket_name,
             config_path,
+            ephemeral_config_toml: None,
             config: initial_validated.config,
             rules: initial_validated.rules,
             keymap: initial_validated.keymap,
@@ -319,6 +327,8 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             rule_overrides: SparseSecondaryMap::new(),
             layout,
             surface_to_window: AHashMap::new(),
+            tracked_layers: AHashMap::new(),
+            focused_on_demand_layer: None,
             popups: PopupManager::default(),
             focused_window: None,
             seat: initialized_seat.seat,
@@ -330,6 +340,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             clipboard_suppression_counter: 0,
             spawned_children: Vec::new(),
             outputs,
+            ipc,
             protocols,
         },
     };
@@ -342,10 +353,11 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     state.core.clock.sync_live();
     tracing::info!(
         WAYLAND_DISPLAY = %state.core.wayland_socket_name,
+        SOOPR_SOCKET = %state.core.ipc.socket_path.display(),
         config = %state.core.config_path.display(),
         theme = %state.core.active_theme.theme_name,
         startup_elapsed_ms = state.core.clock.now().as_millis(),
-        "Wayland socket ready; Super+Return=terminal, Super+Shift+Space=float, Super+F=fullscreen, Super+S=scratchpad"
+        "Wayland & NDJSON IPC sockets ready; Super+Return=terminal, Super+Shift+Space=float, Super+F=fullscreen, Super+S=scratchpad"
     );
 
     render_winit(&mut state, initial_output_id);
@@ -353,6 +365,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     event_loop
         .run(None, &mut state, |state| {
             state.core.clock.sync_live();
+            state.flush_coalesced_ipc_events();
             if let Err(err) = state.core.display_handle.flush_clients() {
                 tracing::error!(error = %err, "Failed to flush Wayland clients");
             }
@@ -360,6 +373,16 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         .map_err(|err| format!("calloop event loop exited with error: {err}"))?;
 
     state.core.reap_children();
+
+    let output_handles: Vec<smithay::output::Output> = state
+        .core
+        .outputs
+        .values()
+        .map(|rt| rt.output.clone())
+        .collect();
+    for output in &output_handles {
+        state.cleanup_layers_for_output(output);
+    }
 
     for (_, out_rt) in &state.core.outputs {
         state

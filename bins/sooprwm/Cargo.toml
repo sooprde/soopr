@@ -18,7 +18,10 @@ mlockall = []
 ahash.workspace = true
 calloop.workspace = true
 clap.workspace = true
+indexmap.workspace = true
 mimalloc = { workspace = true, optional = true }
+rustix.workspace = true
+serde_json.workspace = true
 slotmap.workspace = true
 smithay.workspace = true
 smithay-drm-extras.workspace = true

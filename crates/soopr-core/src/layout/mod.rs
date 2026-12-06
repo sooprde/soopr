@@ -127,6 +127,10 @@ pub enum LayoutOp<W: LayoutElement> {
         logical_rect: LogicalRect,
         scale: OutputScale,
     },
+    UpdateOutputExclusiveZone {
+        id: OutputId,
+        non_exclusive_rect: Option<LogicalRect>,
+    },
     UpdateParams {
         params: LayoutParams,
     },
@@ -223,6 +227,8 @@ pub struct PositionedWindow<W> {
 pub struct MonitorLayout {
     pub id: OutputId,
     pub logical_rect: LogicalRect,
+    /// Optional non-exclusive zone (`wlr-layer-shell-v1` remaining rectangle in global logical coords).
+    pub non_exclusive_rect: Option<LogicalRect>,
     pub scale: OutputScale,
     pub active_workspace: WorkspaceId,
     pub previous_workspace: Option<WorkspaceId>,
@@ -293,6 +299,10 @@ impl<W: LayoutElement> Layout<W> {
                     self.add_or_update_output(id, logical_rect, scale);
                 }
             }
+            LayoutOp::UpdateOutputExclusiveZone {
+                id,
+                non_exclusive_rect,
+            } => self.update_output_exclusive_zone(id, non_exclusive_rect),
             LayoutOp::RemoveOutput { id } => self.remove_output(id),
             LayoutOp::UpdateParams { params } => {
                 self.params = params;
@@ -475,8 +485,12 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         if let Some(reg_ws) = self.workspaces.get(mon.active_workspace) {
-            let reg_metrics =
-                compute_output_working_metrics(mon.logical_rect, mon.scale, &self.params);
+            let reg_metrics = compute_output_working_metrics_with_zone(
+                mon.logical_rect,
+                mon.non_exclusive_rect,
+                mon.scale,
+                &self.params,
+            );
             let reg_focus = if is_output_focused && !special_holds_focus {
                 reg_ws.focused_window
             } else {
@@ -546,8 +560,12 @@ impl<W: LayoutElement> Layout<W> {
 
             if let Some(reg_ws) = self.workspaces.get(mon.active_workspace) {
                 scratch.clear();
-                let reg_metrics =
-                    compute_output_working_metrics(mon.logical_rect, mon.scale, &self.params);
+                let reg_metrics = compute_output_working_metrics_with_zone(
+                    mon.logical_rect,
+                    mon.non_exclusive_rect,
+                    mon.scale,
+                    &self.params,
+                );
                 let reg_focus = global_focus.filter(|w| reg_ws.elements.contains_key(w));
                 let allow_scanout =
                     self.active_special_workspace.is_none() || self.focused_output != Some(out_id);
@@ -638,6 +656,22 @@ impl<W: LayoutElement> Layout<W> {
         )
     }
 
+    /// Returns the physical-grid-snapped working area for `output` (after subtracting both
+    /// `wlr-layer-shell` `exclusive_zone` and `gaps_out + border_width`).
+    #[must_use]
+    pub fn output_working_area(&self, output: OutputId) -> Option<LogicalRect> {
+        let mon = self.monitors.get(&output)?;
+        Some(
+            compute_output_working_metrics_with_zone(
+                mon.logical_rect,
+                mon.non_exclusive_rect,
+                mon.scale,
+                &self.params,
+            )
+            .working_area,
+        )
+    }
+
     fn add_or_update_output(
         &mut self,
         id: OutputId,
@@ -645,6 +679,9 @@ impl<W: LayoutElement> Layout<W> {
         scale: OutputScale,
     ) {
         let ws_id = if let Some(existing) = self.monitors.get_mut(&id) {
+            if existing.logical_rect != logical_rect {
+                existing.non_exclusive_rect = None;
+            }
             existing.logical_rect = logical_rect;
             existing.scale = scale;
             existing.active_workspace
@@ -662,6 +699,7 @@ impl<W: LayoutElement> Layout<W> {
                 MonitorLayout {
                     id,
                     logical_rect,
+                    non_exclusive_rect: None,
                     scale,
                     active_workspace: ws_id,
                     previous_workspace: None,
@@ -671,6 +709,30 @@ impl<W: LayoutElement> Layout<W> {
                 self.focused_output = Some(id);
             }
             ws_id
+        };
+
+        self.recompute_workspace(ws_id);
+        if self.focused_output == Some(id)
+            && let Some(spec_id) = self.active_special_workspace
+        {
+            self.recompute_workspace(spec_id);
+        }
+    }
+
+    fn update_output_exclusive_zone(
+        &mut self,
+        id: OutputId,
+        non_exclusive_rect: Option<LogicalRect>,
+    ) {
+        let Some(ws_id) = self.monitors.get_mut(&id).and_then(|mon| {
+            if mon.non_exclusive_rect == non_exclusive_rect {
+                None
+            } else {
+                mon.non_exclusive_rect = non_exclusive_rect;
+                Some(mon.active_workspace)
+            }
+        }) else {
+            return;
         };
 
         self.recompute_workspace(ws_id);
@@ -1217,7 +1279,12 @@ impl<W: LayoutElement> Layout<W> {
                 &self.params,
             );
         };
-        let base = compute_output_working_metrics(mon.logical_rect, mon.scale, &self.params);
+        let base = compute_output_working_metrics_with_zone(
+            mon.logical_rect,
+            mon.non_exclusive_rect,
+            mon.scale,
+            &self.params,
+        );
         // Inset special scratchpad working area by 5% on each side so the dimmed regular
         // workspace backdrop (`dim_special = 0.25`) frames the overlay cleanly.
         let inset_x = snap_to_physical_grid(base.working_area.width * 0.05, mon.scale);
@@ -1260,7 +1327,12 @@ impl<W: LayoutElement> Layout<W> {
             if let Some(out_id) = self.output_for_workspace(ws_id)
                 && let Some(mon) = self.monitors.get(&out_id)
             {
-                return compute_output_working_metrics(mon.logical_rect, mon.scale, &self.params);
+                return compute_output_working_metrics_with_zone(
+                    mon.logical_rect,
+                    mon.non_exclusive_rect,
+                    mon.scale,
+                    &self.params,
+                );
             }
         }
         compute_output_working_metrics(DETACHED_FALLBACK_RECT, OutputScale::default(), &self.params)
@@ -1319,6 +1391,19 @@ pub fn compute_output_working_metrics(
     scale: OutputScale,
     params: &LayoutParams,
 ) -> WorkspaceMetrics {
+    compute_output_working_metrics_with_zone(output_rect, None, scale, params)
+}
+
+/// Computes physical-grid-snapped output metrics while honoring an optional `wlr-layer-shell`
+/// `non_exclusive_rect` (`02_WM_SPEC.md` §1.3 item 1). Fullscreen windows continue to span
+/// `output_rect`, while tiled and floating windows respect `non_exclusive_rect`.
+#[must_use]
+pub fn compute_output_working_metrics_with_zone(
+    output_rect: LogicalRect,
+    non_exclusive_rect: Option<LogicalRect>,
+    scale: OutputScale,
+    params: &LayoutParams,
+) -> WorkspaceMetrics {
     let min_unit = scale.min_logical_unit();
     let safe_x = if output_rect.x.is_finite() {
         output_rect.x
@@ -1343,6 +1428,32 @@ pub fn compute_output_working_metrics(
     let safe_out =
         LogicalRect::new(safe_x, safe_y, safe_w, safe_h).snap_edges(scale, (min_unit, min_unit));
 
+    let zone_base = match non_exclusive_rect {
+        Some(zr)
+            if zr.x.is_finite()
+                && zr.y.is_finite()
+                && zr.width.is_finite()
+                && zr.height.is_finite()
+                && zr.width > 0.0
+                && zr.height > 0.0 =>
+        {
+            let x1 = zr.x.max(safe_out.x).min(safe_out.x + safe_out.width);
+            let y1 = zr.y.max(safe_out.y).min(safe_out.y + safe_out.height);
+            let x2 = (zr.x + zr.width)
+                .max(x1)
+                .min(safe_out.x + safe_out.width);
+            let y2 = (zr.y + zr.height)
+                .max(y1)
+                .min(safe_out.y + safe_out.height);
+            if x2 - x1 >= min_unit && y2 - y1 >= min_unit {
+                LogicalRect::new(x1, y1, x2 - x1, y2 - y1).snap_edges(scale, (min_unit, min_unit))
+            } else {
+                safe_out
+            }
+        }
+        _ => safe_out,
+    };
+
     let border_s = snap_border_width(params.border_width, scale);
     let gap_out_s = snap_gap(params.gaps_out, scale);
     let gap_in_raw = if params.gaps_in.is_finite() && params.gaps_in > 0.0 {
@@ -1352,18 +1463,21 @@ pub fn compute_output_working_metrics(
     };
 
     let outer_inset = gap_out_s + border_s;
-    let (work_x, work_w) = if safe_out.width > 2.0 * outer_inset + min_unit {
-        (safe_out.x + outer_inset, safe_out.width - 2.0 * outer_inset)
-    } else {
-        (safe_out.x, safe_out.width)
-    };
-    let (work_y, work_h) = if safe_out.height > 2.0 * outer_inset + min_unit {
+    let (work_x, work_w) = if zone_base.width > 2.0 * outer_inset + min_unit {
         (
-            safe_out.y + outer_inset,
-            safe_out.height - 2.0 * outer_inset,
+            zone_base.x + outer_inset,
+            zone_base.width - 2.0 * outer_inset,
         )
     } else {
-        (safe_out.y, safe_out.height)
+        (zone_base.x, zone_base.width)
+    };
+    let (work_y, work_h) = if zone_base.height > 2.0 * outer_inset + min_unit {
+        (
+            zone_base.y + outer_inset,
+            zone_base.height - 2.0 * outer_inset,
+        )
+    } else {
+        (zone_base.y, zone_base.height)
     };
 
     let snapped_area =

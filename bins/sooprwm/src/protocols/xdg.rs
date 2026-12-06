@@ -21,6 +21,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size},
     wayland::{
         compositor,
+        foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState},
         fractional_scale::{self, FractionalScaleHandler},
         shell::xdg::{
             Configure, PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface,
@@ -31,6 +32,9 @@ use smithay::{
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
         },
+        xdg_system_bell::XdgSystemBellHandler,
+        xdg_toplevel_icon::XdgToplevelIconHandler,
+        xdg_toplevel_tag::XdgToplevelTagHandler,
     },
 };
 use soopr_core::{
@@ -42,6 +46,7 @@ use soopr_core::{
 
 use crate::{
     input::KeyboardFocusTarget,
+    protocols::layer::main_layer_surface_logical_rect,
     state::{State, WindowCore, WindowMode},
 };
 
@@ -67,6 +72,7 @@ impl XdgShellHandler for State {
 
         let win_id = self.core.windows.insert(WindowCore {
             toplevel: surface,
+            foreign_toplevel_handle: None,
             app_id,
             title,
             mode: WindowMode::Tiled,
@@ -91,16 +97,22 @@ impl XdgShellHandler for State {
             return;
         };
         self.core.rule_overrides.remove(win_id);
-        let was_mapped = self
-            .core
-            .windows
-            .remove(win_id)
-            .is_some_and(|w| w.is_mapped);
+        let removed_win = self.core.windows.remove(win_id);
+        if let Some(ref w) = removed_win
+            && let Some(ref ft_handle) = w.foreign_toplevel_handle
+        {
+            self.core
+                .protocols
+                .foreign_toplevel_list_state
+                .remove_toplevel(ft_handle);
+        }
+        let was_mapped = removed_win.is_some_and(|w| w.is_mapped);
 
         self.core.popups.cleanup();
         self.core.reap_children();
 
         if was_mapped {
+            self.core.ipc.mark_window_closed(win_id);
             self.core
                 .layout
                 .apply(LayoutOp::RemoveWindow { window: win_id });
@@ -114,13 +126,20 @@ impl XdgShellHandler for State {
             && let Some(win) = self.core.windows.get_mut(win_id)
         {
             let (app_id, _) = read_toplevel_metadata(&surface);
-            win.app_id = app_id;
+            if win.app_id != app_id {
+                win.app_id = app_id;
+                if let Some(ref ft) = win.foreign_toplevel_handle {
+                    ft.send_app_id(&win.app_id);
+                    ft.send_done();
+                }
+            }
             let dyn_rules = self.core.rules.evaluate_dynamic(&win.app_id, &win.title);
             if dyn_rules == DynamicRuleOverrides::default() {
                 self.core.rule_overrides.remove(win_id);
             } else {
                 self.core.rule_overrides.insert(win_id, dyn_rules);
             }
+            self.core.ipc.mark_window_changed(win_id);
             self.schedule_all_outputs_redraw();
         }
     }
@@ -130,13 +149,20 @@ impl XdgShellHandler for State {
             && let Some(win) = self.core.windows.get_mut(win_id)
         {
             let (_, title) = read_toplevel_metadata(&surface);
-            win.title = title;
+            if win.title != title {
+                win.title = title;
+                if let Some(ref ft) = win.foreign_toplevel_handle {
+                    ft.send_title(&win.title);
+                    ft.send_done();
+                }
+            }
             let dyn_rules = self.core.rules.evaluate_dynamic(&win.app_id, &win.title);
             if dyn_rules == DynamicRuleOverrides::default() {
                 self.core.rule_overrides.remove(win_id);
             } else {
                 self.core.rule_overrides.insert(win_id, dyn_rules);
             }
+            self.core.ipc.mark_window_changed(win_id);
             self.schedule_all_outputs_redraw();
         }
     }
@@ -176,15 +202,19 @@ impl XdgShellHandler for State {
         let Ok(root_surface) = find_popup_root_surface(&kind) else {
             return;
         };
-        let Some(&win_id) = self.core.surface_to_window.get(&root_surface.id()) else {
-            return;
+        let root_target = if let Some(&win_id) = self.core.surface_to_window.get(&root_surface.id())
+        {
+            self.core
+                .windows
+                .get(win_id)
+                .map(|w| KeyboardFocusTarget::Toplevel(w.toplevel.clone()))
+        } else {
+            self.core
+                .tracked_layers
+                .get(&root_surface.id())
+                .map(|t| KeyboardFocusTarget::Layer(t.desktop_layer.clone()))
         };
-        let Some(root_target) = self
-            .core
-            .windows
-            .get(win_id)
-            .map(|w| KeyboardFocusTarget::Toplevel(w.toplevel.clone()))
-        else {
+        let Some(root_target) = root_target else {
             return;
         };
 
@@ -471,21 +501,101 @@ impl XdgActivationHandler for State {
         }
 
         if self.core.layout.is_window_on_visible_workspace(&win_id) {
-            if let Some(win) = self.core.windows.get_mut(win_id) {
+            if let Some(win) = self.core.windows.get_mut(win_id)
+                && win.is_urgent
+            {
                 win.is_urgent = false;
+                self.core.ipc.mark_window_urgency(win_id, false);
             }
+            self.core.focused_on_demand_layer = None;
             self.core
                 .layout
                 .apply(LayoutOp::FocusWindow { window: win_id });
             self.sync_layout_and_focus();
         } else if let Some(win) = self.core.windows.get_mut(win_id) {
             // Different hidden workspace: flag `is_urgent` instead of stealing user's workspace!
-            win.is_urgent = true;
+            if !win.is_urgent {
+                win.is_urgent = true;
+                self.core.ipc.mark_window_urgency(win_id, true);
+            }
             tracing::info!(
                 ?win_id,
                 app_id = %win.app_id,
                 "Marked off-workspace window urgent via xdg_activation_v1"
             );
+            self.sync_ext_workspaces();
+            self.schedule_all_outputs_redraw();
+        }
+    }
+}
+
+impl ForeignToplevelListHandler for State {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.core.protocols.foreign_toplevel_list_state
+    }
+}
+
+impl XdgToplevelIconHandler for State {
+    fn set_icon(&mut self, _toplevel: xdg_toplevel::XdgToplevel, wl_surface: WlSurface) {
+        if let Some(&win_id) = self.core.surface_to_window.get(&wl_surface.id()) {
+            self.core.ipc.mark_window_changed(win_id);
+        }
+    }
+}
+
+impl XdgToplevelTagHandler for State {
+    fn set_tag(&mut self, toplevel: xdg_toplevel::XdgToplevel, _tag: String) {
+        if let Some(win_id) = self
+            .core
+            .windows
+            .iter()
+            .find_map(|(id, w)| (*w.toplevel.xdg_toplevel() == toplevel).then_some(id))
+        {
+            self.core.ipc.mark_window_changed(win_id);
+        }
+    }
+
+    fn set_description(&mut self, toplevel: xdg_toplevel::XdgToplevel, _description: String) {
+        if let Some(win_id) = self
+            .core
+            .windows
+            .iter()
+            .find_map(|(id, w)| (*w.toplevel.xdg_toplevel() == toplevel).then_some(id))
+        {
+            self.core.ipc.mark_window_changed(win_id);
+        }
+    }
+}
+
+impl XdgSystemBellHandler for State {
+    fn ring(&mut self, surface: Option<WlSurface>) {
+        let Some(surf) = surface else {
+            return;
+        };
+        let resolved_win_id = self
+            .core
+            .surface_to_window
+            .get(&surf.id())
+            .copied()
+            .or_else(|| {
+                let popup = self.core.popups.find_popup(&surf)?;
+                let root = find_popup_root_surface(&popup).ok()?;
+                self.core.surface_to_window.get(&root.id()).copied()
+            });
+
+        let Some(win_id) = resolved_win_id else {
+            return;
+        };
+        if self.core.focused_window == Some(win_id) {
+            return;
+        }
+        if let Some(win) = self.core.windows.get_mut(win_id)
+            && win.is_mapped
+            && !win.is_urgent
+        {
+            win.is_urgent = true;
+            self.core.ipc.mark_window_urgency(win_id, true);
+            self.sync_ext_workspaces();
             self.schedule_all_outputs_redraw();
         }
     }
@@ -556,12 +666,30 @@ impl State {
                 }
 
                 if let Some(win) = self.core.windows.get_mut(win_id) {
-                    win.app_id = app_id.clone();
-                    win.title = title.clone();
+                    if win.app_id != app_id {
+                        win.app_id.clone_from(&app_id);
+                        if let Some(ref ft) = win.foreign_toplevel_handle {
+                            ft.send_app_id(&win.app_id);
+                            ft.send_done();
+                        }
+                    }
+                    if win.title != title {
+                        win.title.clone_from(&title);
+                        if let Some(ref ft) = win.foreign_toplevel_handle {
+                            ft.send_title(&win.title);
+                            ft.send_done();
+                        }
+                    }
                     win.last_acked_size = acked_size;
                 }
 
                 if !was_mapped {
+                    let ft_handle = self
+                        .core
+                        .protocols
+                        .foreign_toplevel_list_state
+                        .new_toplevel::<Self>(title.clone(), app_id.clone());
+
                     let static_outcome = self.core.rules.evaluate_static(&app_id, &title);
                     let target_ws = self.resolve_rule_target_workspace(
                         static_outcome.workspace.as_ref(),
@@ -585,7 +713,9 @@ impl State {
                     if let Some(win) = self.core.windows.get_mut(win_id) {
                         win.is_mapped = true;
                         win.pending_fullscreen_request = false;
+                        win.foreign_toplevel_handle = Some(ft_handle);
                     }
+                    self.core.focused_on_demand_layer = None;
 
                     match resolved_initial_mode {
                         InitialRuleMode::Tiled => {
@@ -639,6 +769,8 @@ impl State {
                             "Mapped xdg_toplevel into layout"
                         );
                     }
+                    self.core.ipc.mark_window_changed(win_id);
+                    self.core.ipc.mark_workspaces_dirty();
                     self.sync_layout_and_focus();
                 } else {
                     self.schedule_all_outputs_redraw();
@@ -646,10 +778,18 @@ impl State {
             }
             None => {
                 if was_mapped {
-                    if let Some(win) = self.core.windows.get_mut(win_id) {
+                    let removed_ft = self.core.windows.get_mut(win_id).and_then(|win| {
                         win.is_mapped = false;
                         win.last_acked_size = None;
+                        win.foreign_toplevel_handle.take()
+                    });
+                    if let Some(ft) = removed_ft {
+                        self.core
+                            .protocols
+                            .foreign_toplevel_list_state
+                            .remove_toplevel(&ft);
                     }
+                    self.core.ipc.mark_window_closed(win_id);
                     self.core
                         .layout
                         .apply(LayoutOp::RemoveWindow { window: win_id });
@@ -747,42 +887,71 @@ impl State {
         for id in tracked_ids {
             let ws_opt = self.core.layout.window_workspace(&id);
             let mode_opt = self.core.layout.window_placement(&id).map(WindowMode::from);
+            let mut cleared_urgent = false;
+            let mut metadata_changed = false;
+
             if let Some(win) = self.core.windows.get_mut(id)
                 && win.is_mapped
             {
-                win.workspace = ws_opt;
-                if let Some(m) = mode_opt {
+                if win.workspace != ws_opt {
+                    win.workspace = ws_opt;
+                    metadata_changed = true;
+                }
+                if let Some(m) = mode_opt
+                    && win.mode != m
+                {
                     win.mode = m;
+                    metadata_changed = true;
                 }
-                if new_focus == Some(id) {
+                if new_focus == Some(id) && win.is_urgent {
                     win.is_urgent = false;
+                    cleared_urgent = true;
                 }
+            }
+            if cleared_urgent {
+                self.core.ipc.mark_window_urgency(id, false);
+            }
+            if metadata_changed {
+                self.core.ipc.mark_window_changed(id);
             }
         }
 
         for (_out_id, item) in all_active {
-            let Some(win) = self.core.windows.get_mut(item.window) else {
-                continue;
-            };
-            win.render_rect = item.render_rect;
-            win.mode = WindowMode::from(item.placement);
-            let is_resizing = win.is_resizing;
+            let mut geo_changed = false;
+            {
+                let Some(win) = self.core.windows.get_mut(item.window) else {
+                    continue;
+                };
+                let next_mode = WindowMode::from(item.placement);
+                if win.render_rect != item.render_rect || win.mode != next_mode {
+                    geo_changed = true;
+                }
+                win.render_rect = item.render_rect;
+                win.mode = next_mode;
+                let is_resizing = win.is_resizing;
 
-            let desired_size = Size::from(item.configure_size);
-            win.toplevel.with_pending_state(|pending| {
-                pending.size = Some(desired_size);
-                pending.decoration_mode = Some(DecorationMode::ServerSide);
-                apply_xdg_placement_states(pending, item.placement, item.is_focused, is_resizing);
-            });
+                let desired_size = Size::from(item.configure_size);
+                win.toplevel.with_pending_state(|pending| {
+                    pending.size = Some(desired_size);
+                    pending.decoration_mode = Some(DecorationMode::ServerSide);
+                    apply_xdg_placement_states(
+                        pending,
+                        item.placement,
+                        item.is_focused && self.core.focused_on_demand_layer.is_none(),
+                        is_resizing,
+                    );
+                });
 
-            if win.toplevel.is_initial_configure_sent() {
-                let _ = win.toplevel.send_pending_configure();
+                if win.toplevel.is_initial_configure_sent() {
+                    let _ = win.toplevel.send_pending_configure();
+                }
+            }
+            if geo_changed {
+                self.core.ipc.mark_window_changed(item.window);
             }
         }
 
-        let desired_kb_target = new_focus
-            .and_then(|id| self.core.windows.get(id))
-            .map(|w| KeyboardFocusTarget::Toplevel(w.toplevel.clone()));
+        let desired_kb_target = self.resolve_desired_keyboard_focus(new_focus);
 
         let keyboard = self.core.keyboard.clone();
         if !keyboard.is_grabbed() && keyboard.current_focus() != desired_kb_target {
@@ -790,53 +959,71 @@ impl State {
             keyboard.set_focus(self, desired_kb_target, serial);
         }
         self.core.focused_window = new_focus;
+        self.sync_ext_workspaces();
 
         self.schedule_all_outputs_redraw();
     }
 
-    /// Constrains an `xdg_popup` within the logical bounds of its parent window's output.
+    /// Constrains an `xdg_popup` within the logical bounds of its parent window's or layer-shell
+    /// surface's output.
     pub fn unconstrain_popup(&self, popup: &PopupSurface) {
         let popup_kind = PopupKind::Xdg(popup.clone());
         let Ok(root) = find_popup_root_surface(&popup_kind) else {
             return;
         };
-        let Some(&win_id) = self.core.surface_to_window.get(&root.id()) else {
-            return;
-        };
-        let Some(win) = self.core.windows.get(win_id) else {
-            return;
-        };
 
-        let out_rect = self
-            .core
-            .layout
-            .window_workspace(&win_id)
-            .and_then(|ws_id| {
-                if self.core.layout.active_special_workspace == Some(ws_id) {
-                    self.core
-                        .layout
-                        .focused_output
-                        .and_then(|oid| self.core.layout.monitors.get(&oid))
-                        .map(|m| m.logical_rect)
-                } else {
-                    self.core
-                        .layout
-                        .monitors
-                        .values()
-                        .find(|m| m.active_workspace == ws_id)
-                        .map(|m| m.logical_rect)
-                }
-            })
-            .or_else(|| {
-                self.core
+        let resolved_bounds: Option<(LogicalRect, (i32, i32))> =
+            if let Some(&win_id) = self.core.surface_to_window.get(&root.id()) {
+                let Some(win) = self.core.windows.get(win_id) else {
+                    return;
+                };
+                let out_rect = self
+                    .core
                     .layout
-                    .monitors
-                    .values()
-                    .next()
-                    .map(|m| m.logical_rect)
-            });
+                    .window_workspace(&win_id)
+                    .and_then(|ws_id| {
+                        if self.core.layout.active_special_workspace == Some(ws_id) {
+                            self.core
+                                .layout
+                                .focused_output
+                                .and_then(|oid| self.core.layout.monitors.get(&oid))
+                                .map(|m| m.logical_rect)
+                        } else {
+                            self.core
+                                .layout
+                                .monitors
+                                .values()
+                                .find(|m| m.active_workspace == ws_id)
+                                .map(|m| m.logical_rect)
+                        }
+                    })
+                    .or_else(|| {
+                        self.core
+                            .layout
+                            .monitors
+                            .values()
+                            .next()
+                            .map(|m| m.logical_rect)
+                    });
+                out_rect.map(|r| (r, (win.render_rect.x.round() as i32, win.render_rect.y.round() as i32)))
+            } else if let Some(tracked) = self.core.tracked_layers.get(&root.id()) {
+                let out_rect = self
+                    .core
+                    .outputs
+                    .iter()
+                    .find_map(|(oid, rt)| {
+                        (rt.output == tracked.output)
+                            .then(|| self.core.layout.monitors.get(&oid).map(|m| m.logical_rect))
+                            .flatten()
+                    });
+                let layer_rect =
+                    main_layer_surface_logical_rect(&tracked.output, &tracked.desktop_layer);
+                out_rect.map(|r| (r, (layer_rect.x.round() as i32, layer_rect.y.round() as i32)))
+            } else {
+                None
+            };
 
-        let Some(out_rect) = out_rect else {
+        let Some((out_rect, root_origin)) = resolved_bounds else {
             return;
         };
 
@@ -848,10 +1035,7 @@ impl State {
             )),
         );
         target.loc -= get_popup_toplevel_coords(&popup_kind);
-        target.loc -= Point::from((
-            win.render_rect.x.round() as i32,
-            win.render_rect.y.round() as i32,
-        ));
+        target.loc -= Point::from(root_origin);
 
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);

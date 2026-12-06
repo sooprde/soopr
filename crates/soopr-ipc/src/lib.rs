@@ -1,7 +1,21 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+pub mod event;
+pub mod request;
+pub mod response;
+
 use serde::{Deserialize, Serialize};
+
+pub use event::Event;
+pub use request::{Action, DpmsAction, IpcDirection, MAX_REQUEST_LINE_BYTES, Request};
+pub use response::{
+    LayerInfo, LayerInteractivityInfo, LayerLevelInfo, OutputInfo, RectInfo, Reply, Response,
+    WindowInfo, WindowModeInfo, WorkspaceInfo,
+};
+
+/// Environment variable pointing to `sooprwm`'s active Unix domain control socket.
+pub const SOOPR_SOCKET_ENV: &str = "SOOPR_SOCKET";
 
 /// Pre-validated sRGB uniform colors pushed from `sooprtheme` to `sooprwm` GPU shaders.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,9 +45,20 @@ impl Default for ThemeGpuUniforms {
     }
 }
 
+/// Serializes any IPC message (`Request`, `Reply`, or `Event`) as a compact single-line NDJSON frame
+/// terminated by `\n` (`0x0A`) with zero internal newlines (`02_WM_SPEC.md` §5.1).
+pub fn encode_ndjson_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {
+    let mut bytes = serde_json::to_vec(msg)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ThemeGpuUniforms;
+    use super::{
+        Action, DpmsAction, Event, IpcDirection, Reply, Request, Response, ThemeGpuUniforms,
+        encode_ndjson_line,
+    };
 
     #[test]
     fn theme_uniforms_roundtrip_ndjson() -> Result<(), serde_json::Error> {
@@ -42,6 +67,114 @@ mod tests {
         assert!(!line.contains('\n'));
         let decoded: ThemeGpuUniforms = serde_json::from_str(&line)?;
         assert_eq!(orig, decoded);
+        Ok(())
+    }
+
+    #[test]
+    fn wire_format_matches_spec_exact_json_tags() -> Result<(), serde_json::Error> {
+        // Verify exact wire strings mandated in `02_WM_SPEC.md` §5.3 and `04_IMPLEMENTATION_PLAN.md` M3a!
+        let evt_req_json = serde_json::to_string(&Request::EventStream)?;
+        assert_eq!(evt_req_json, r#"{"cmd":"event_stream"}"#);
+
+        let handled_reply: Reply = Ok(Response::Handled);
+        let reply_json = serde_json::to_string(&handled_reply)?;
+        assert_eq!(reply_json, r#"{"Ok":{"type":"handled"}}"#);
+
+        let snap_outputs = Event::OutputsChanged {
+            outputs: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&snap_outputs)?,
+            r#"{"event":"outputs_changed","payload":{"outputs":[]}}"#
+        );
+
+        let snap_ws = Event::WorkspacesChanged {
+            workspaces: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&snap_ws)?,
+            r#"{"event":"workspaces_changed","payload":{"workspaces":[]}}"#
+        );
+
+        let snap_wins = Event::WindowsChanged {
+            windows: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&snap_wins)?,
+            r#"{"event":"windows_changed","payload":{"windows":[]}}"#
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn all_requests_and_events_roundtrip_ndjson() -> Result<(), serde_json::Error> {
+        let requests = [
+            Request::Version,
+            Request::Outputs,
+            Request::Workspaces,
+            Request::Windows,
+            Request::ActiveWindow,
+            Request::Layers,
+            Request::Dispatch(Action::Focus(IpcDirection::Left)),
+            Request::Dispatch(Action::Workspace { index: 3 }),
+            Request::Dispatch(Action::ToggleSpecial {
+                name: String::from("scratch"),
+            }),
+            Request::Dispatch(Action::Dpms {
+                state: DpmsAction::Off,
+            }),
+            Request::ReloadConfig,
+            Request::SetConfig {
+                dotted_key: String::from("general.gaps_in"),
+                toml_value: String::from("12.0"),
+                persist: true,
+            },
+            Request::ApplyTheme(ThemeGpuUniforms::default()),
+            Request::EventStream,
+        ];
+
+        for req in requests {
+            let framed = encode_ndjson_line(&req)?;
+            assert_eq!(framed.last().copied(), Some(b'\n'));
+            assert_eq!(framed.iter().filter(|&&b| b == b'\n').count(), 1);
+            let parsed: Request = serde_json::from_slice(&framed)?;
+            assert_eq!(req, parsed);
+        }
+
+        let events = [
+            Event::WorkspaceActivated {
+                id: 7,
+                name: String::from("3"),
+                output: String::from("winit"),
+                focused: true,
+            },
+            Event::WindowClosed { id: 42 },
+            Event::WindowFocusChanged { id: Some(42) },
+            Event::WindowUrgencyChanged {
+                id: 42,
+                urgent: true,
+            },
+            Event::KeyboardLayoutChanged {
+                layout_name: String::from("English (US)"),
+                index: 0,
+            },
+            Event::SubmapChanged {
+                name: String::from("resize"),
+            },
+            Event::ConfigReloaded,
+            Event::ConfigReloadFailed {
+                error: String::from("syntax error at line 3"),
+            },
+        ];
+
+        for evt in events {
+            let framed = encode_ndjson_line(&evt)?;
+            assert_eq!(framed.iter().filter(|&&b| b == b'\n').count(), 1);
+            let parsed: Event = serde_json::from_slice(&framed)?;
+            assert_eq!(evt, parsed);
+        }
+
         Ok(())
     }
 }

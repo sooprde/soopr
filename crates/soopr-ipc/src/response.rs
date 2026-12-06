@@ -1,0 +1,124 @@
+use serde::{Deserialize, Serialize};
+
+/// Logical coordinate rectangle exposed in IPC query and event DTOs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct RectInfo {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Snapshot of a connected output / monitor (`sooprctl monitors`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutputInfo {
+    pub id: u64,
+    pub name: String,
+    pub make: String,
+    pub model: String,
+    pub serial_number: String,
+    pub physical_width_px: i32,
+    pub physical_height_px: i32,
+    pub refresh_mhz: i32,
+    pub scale: f64,
+    pub logical_rect: RectInfo,
+    pub working_area: RectInfo,
+    pub active_workspace_id: Option<u64>,
+    pub active_workspace_name: Option<String>,
+    pub focused: bool,
+    pub dpms_on: bool,
+}
+
+/// Snapshot of a regular (`1..=10`) or special (`special:<name>`) workspace (`sooprctl workspaces`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    pub id: u64,
+    pub name: String,
+    pub index: Option<u8>,
+    pub is_special: bool,
+    pub output: Option<String>,
+    pub is_active: bool,
+    pub is_focused: bool,
+    pub is_urgent: bool,
+    pub window_count: usize,
+    pub focused_window_id: Option<u64>,
+}
+
+/// Exclusive window placement mode reported over IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowModeInfo {
+    Tiled,
+    Floating,
+    Fullscreen,
+}
+
+/// Snapshot of a managed client window (`sooprctl clients` / `sooprctl activewindow`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: u64,
+    pub app_id: String,
+    pub title: String,
+    pub tag: Option<String>,
+    pub description: Option<String>,
+    pub icon_name: Option<String>,
+    pub workspace_id: Option<u64>,
+    pub workspace_name: Option<String>,
+    pub output: Option<String>,
+    pub mode: WindowModeInfo,
+    pub rect: RectInfo,
+    pub is_focused: bool,
+    pub is_urgent: bool,
+    pub is_mapped: bool,
+}
+
+/// `wlr-layer-shell-v1` Z-depth layer level reported over IPC (`sooprctl layers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerLevelInfo {
+    Background,
+    Bottom,
+    Top,
+    Overlay,
+}
+
+/// `wlr-layer-shell-v1` keyboard interactivity mode reported over IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerInteractivityInfo {
+    None,
+    Exclusive,
+    OnDemand,
+}
+
+/// Snapshot of a mapped `wlr-layer-shell-v1` surface (`sooprctl layers`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerInfo {
+    pub output: String,
+    pub namespace: String,
+    pub layer: LayerLevelInfo,
+    pub keyboard_interactivity: LayerInteractivityInfo,
+    pub exclusive_zone: i32,
+    pub rect: RectInfo,
+    pub is_focused: bool,
+}
+
+/// Wire reply envelope returned for every one-shot [`crate::Request`] (`02_WM_SPEC.md` §5.2).
+pub type Reply = Result<Response, String>;
+
+/// Successful compositor response payload (`02_WM_SPEC.md` §5.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Response {
+    Handled,
+    Version {
+        version: String,
+        commit: String,
+        smithay_rev: String,
+    },
+    Outputs(Vec<OutputInfo>),
+    Workspaces(Vec<WorkspaceInfo>),
+    Windows(Vec<WindowInfo>),
+    ActiveWindow(Option<WindowInfo>),
+    Layers(Vec<LayerInfo>),
+}

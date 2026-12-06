@@ -1,5 +1,7 @@
 pub mod compositor;
+pub mod layer;
 pub mod selection;
+pub mod workspace;
 pub mod xdg;
 
 use smithay::{
@@ -8,28 +10,36 @@ use smithay::{
         keyboard::{KeyboardHandle, XkbConfig},
         pointer::PointerHandle,
     },
-    reexports::wayland_server::DisplayHandle,
+    output::Output,
+    reexports::wayland_server::{DisplayHandle, protocol::wl_output::WlOutput},
     wayland::{
         alpha_modifier::AlphaModifierState,
         compositor::CompositorState,
         cursor_shape::CursorShapeManagerState,
         dmabuf::DmabufState,
         fixes::FixesState,
+        foreign_toplevel_list::ForeignToplevelListState,
         fractional_scale::FractionalScaleManagerState,
         output::{OutputHandler, OutputManagerState},
         selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
-        shell::xdg::{XdgShellState, decoration::XdgDecorationState, dialog::XdgDialogState},
+        shell::{
+            wlr_layer::WlrLayerShellState,
+            xdg::{XdgShellState, decoration::XdgDecorationState, dialog::XdgDialogState},
+        },
         shm::ShmState,
         single_pixel_buffer::SinglePixelBufferState,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
+        xdg_system_bell::XdgSystemBellState,
+        xdg_toplevel_icon::XdgToplevelIconManager as XdgToplevelIconManagerState,
+        xdg_toplevel_tag::XdgToplevelTagManager as XdgToplevelTagManagerState,
     },
 };
 use soopr_config::InputConfig;
 
-use crate::state::State;
+use crate::{protocols::workspace::ExtWorkspaceManagerState, state::State};
 
-/// Central container for registered Wayland protocol globals (Milestones 0–2).
+/// Central container for registered Wayland protocol globals (Milestones 0–3a).
 pub struct WaylandProtocolStates {
     pub compositor_state: CompositorState,
     pub shm_state: ShmState,
@@ -46,6 +56,24 @@ pub struct WaylandProtocolStates {
     )]
     pub xdg_dialog_state: XdgDialogState,
     pub xdg_activation_state: XdgActivationState,
+    #[expect(
+        dead_code,
+        reason = "Keeps xdg_toplevel_icon_manager_v1 global alive for Display lifetime"
+    )]
+    pub xdg_toplevel_icon_state: XdgToplevelIconManagerState,
+    #[expect(
+        dead_code,
+        reason = "Keeps xdg_toplevel_tag_manager_v1 global alive for Display lifetime"
+    )]
+    pub xdg_toplevel_tag_state: XdgToplevelTagManagerState,
+    #[expect(
+        dead_code,
+        reason = "Keeps xdg_system_bell_v1 global alive for Display lifetime"
+    )]
+    pub xdg_system_bell_state: XdgSystemBellState,
+    pub layer_shell_state: WlrLayerShellState,
+    pub ext_workspace_state: ExtWorkspaceManagerState,
+    pub foreign_toplevel_list_state: ForeignToplevelListState,
     #[expect(
         dead_code,
         reason = "Keeps wp_viewporter global alive for Display lifetime"
@@ -106,6 +134,15 @@ impl WaylandProtocolStates {
         let xdg_dialog_state = XdgDialogState::new::<State>(display_handle);
         let xdg_activation_state = XdgActivationState::new::<State>(display_handle);
 
+        let mut xdg_toplevel_icon_state = XdgToplevelIconManagerState::new::<State>(display_handle);
+        xdg_toplevel_icon_state.replace_icon_sizes([16, 24, 32, 48, 64, 128]);
+        let xdg_toplevel_tag_state = XdgToplevelTagManagerState::new::<State>(display_handle);
+        let xdg_system_bell_state = XdgSystemBellState::new::<State>(display_handle);
+
+        let layer_shell_state = WlrLayerShellState::new::<State>(display_handle);
+        let ext_workspace_state = ExtWorkspaceManagerState::new(display_handle);
+        let foreign_toplevel_list_state = ForeignToplevelListState::new::<State>(display_handle);
+
         let viewporter_state = ViewporterState::new::<State>(display_handle);
         let fractional_scale_state = FractionalScaleManagerState::new::<State>(display_handle);
         let single_pixel_buffer_state = SinglePixelBufferState::new::<State>(display_handle);
@@ -154,6 +191,12 @@ impl WaylandProtocolStates {
                 xdg_decoration_state,
                 xdg_dialog_state,
                 xdg_activation_state,
+                xdg_toplevel_icon_state,
+                xdg_toplevel_tag_state,
+                xdg_system_bell_state,
+                layer_shell_state,
+                ext_workspace_state,
+                foreign_toplevel_list_state,
                 viewporter_state,
                 fractional_scale_state,
                 single_pixel_buffer_state,
@@ -174,7 +217,11 @@ impl WaylandProtocolStates {
     }
 }
 
-impl OutputHandler for State {}
+impl OutputHandler for State {
+    fn output_bound(&mut self, output: Output, wl_output: WlOutput) {
+        self.notify_ext_workspace_output_bound(&output, &wl_output);
+    }
+}
 
 smithay::delegate_dispatch2!(State);
 
@@ -187,7 +234,7 @@ mod tests {
     use crate::state::State;
 
     #[test]
-    fn all_m2_wayland_globals_register_cleanly_on_display() -> Result<(), String> {
+    fn all_m3a_wayland_globals_register_cleanly_on_display() -> Result<(), String> {
         let display = Display::<State>::new().map_err(|e| e.to_string())?;
         let dh = display.handle();
         let _initialized = WaylandProtocolStates::new(&dh, &InputConfig::default())?;

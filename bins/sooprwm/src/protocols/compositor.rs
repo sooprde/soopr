@@ -46,6 +46,11 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        if !is_sync_subsurface(surface) {
+            // Fast-upload and immediately `wl_buffer.release()` `wl_shm` background buffers (`awww` optimization).
+            self.preprocess_background_layer_shm_commit(surface);
+        }
+
         on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
 
@@ -57,6 +62,11 @@ impl CompositorHandler for State {
 
         if let Some(&win_id) = self.core.surface_to_window.get(&surface.id()) {
             self.handle_toplevel_commit(win_id);
+            return;
+        }
+
+        if self.core.tracked_layers.contains_key(&surface.id()) {
+            self.handle_layer_surface_commit(surface);
             return;
         }
 

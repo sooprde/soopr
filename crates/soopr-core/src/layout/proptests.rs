@@ -677,3 +677,50 @@ fn mode_transitions_and_mixed_dpi_workspace_migration_have_zero_drift() {
         assert!((a.height - b.height).abs() < 1e-9);
     }
 }
+
+#[test]
+fn layer_shell_exclusive_zone_shrinks_working_area_while_fullscreen_spans_output() {
+    let mut out_arena: SlotMap<OutputId, ()> = SlotMap::with_key();
+    let mut win_arena: SlotMap<WindowId, ()> = SlotMap::with_key();
+    let out_id = out_arena.insert(());
+    let win = win_arena.insert(());
+
+    let mut layout: Layout<WindowId> = Layout::default();
+    layout.apply(LayoutOp::AddOutput {
+        id: out_id,
+        logical_rect: LogicalRect::new(0.0, 0.0, 1920.0, 1080.0),
+        scale: OutputScale::new(1.5),
+    });
+    layout.apply(LayoutOp::InsertTiled {
+        window: win,
+        info: ElementInfo::default(),
+        target_ws: None,
+    });
+
+    // Simulate top bar (Waybar) reserving a 32px exclusive zone.
+    layout.apply(LayoutOp::UpdateOutputExclusiveZone {
+        id: out_id,
+        non_exclusive_rect: Some(LogicalRect::new(0.0, 32.0, 1920.0, 1048.0)),
+    });
+
+    let tiled = layout.visible_windows_for_output(out_id);
+    assert_eq!(tiled.len(), 1);
+    if let Some(first) = tiled.first() {
+        assert!(first.render_rect.y >= 32.0);
+        assert!(first.render_rect.height < 1048.0);
+    }
+
+    // Entering Fullscreen bypasses the bar's exclusive zone and spans the full 1920x1080 output!
+    layout.apply(LayoutOp::SetMode {
+        window: win,
+        mode: TargetMode::Fullscreen,
+    });
+    let fs = layout.visible_windows_for_output(out_id);
+    assert_eq!(fs.len(), 1);
+    if let Some(first) = fs.first() {
+        assert!((first.render_rect.x - 0.0).abs() < 1e-9);
+        assert!((first.render_rect.y - 0.0).abs() < 1e-9);
+        assert!((first.render_rect.width - 1920.0).abs() < 1e-9);
+        assert!((first.render_rect.height - 1080.0).abs() < 1e-9);
+    }
+}

@@ -128,6 +128,7 @@ pub fn init_winit(
         global,
         damage_tracker,
         redraw_state: RedrawState::Queued,
+        dpms_on: true,
         special_dim_buffer: SolidColorBuffer::default(),
         render_elements_scratch,
         windows_scratch,
@@ -186,6 +187,8 @@ fn handle_winit_event(state: &mut State, output_id: OutputId, event: WinitEvent)
                     logical_rect,
                     scale: OutputScale::new(effective_scale),
                 });
+                state.rearrange_layers_for_output(output_id);
+                state.core.ipc.mark_outputs_dirty();
                 state.sync_layout_and_focus();
             }
 
@@ -235,7 +238,13 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
         return;
     }
 
-    let clear_color = if core.active_theme.is_dark {
+    let clear_color = if !core
+        .outputs
+        .get(output_id)
+        .is_none_or(|rt| rt.dpms_on)
+    {
+        [0.0, 0.0, 0.0, 1.0]
+    } else if core.active_theme.theme_name == "soopr-default-dark" {
         core.config.background_color
     } else {
         core.active_theme.backdrop_srgb
@@ -338,6 +347,8 @@ fn build_render_and_submit(
             clear_color,
         )
     };
+    // Drop transient `WaylandSurfaceRenderElement` buffer handles immediately (preserving `Vec` capacity!).
+    out_rt.render_elements_scratch.clear();
 
     match render_res {
         Ok(render_output_result) => {

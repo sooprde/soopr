@@ -1,0 +1,818 @@
+use std::sync::Mutex;
+
+use smithay::{
+    backend::renderer::{
+        BufferType, ContextId, ImportMemWl, Renderer, buffer_dimensions, buffer_has_alpha,
+        element::{Id, Kind, texture::TextureRenderElement},
+        gles::{GlesRenderer, GlesTexture},
+        utils::DamageBag,
+    },
+    desktop::{
+        LayerSurface as DesktopLayerSurface, PopupKind, WindowSurfaceType, layer_map_for_output,
+    },
+    output::Output,
+    reexports::wayland_server::{
+        Resource,
+        protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+    },
+    utils::{
+        Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
+    },
+    wayland::{
+        compositor::{self, BufferAssignment, Damage, SurfaceAttributes, add_destruction_hook},
+        shell::{
+            wlr_layer::{
+                KeyboardInteractivity, Layer as WlrLayer, LayerSurface as WlrLayerSurface,
+                LayerSurfaceConfigure, WlrLayerShellHandler, WlrLayerShellState,
+            },
+            xdg::PopupSurface,
+        },
+        viewporter::{self, ViewportCachedState},
+    },
+};
+use soopr_core::{
+    geometry::LogicalRect,
+    id::OutputId,
+    layout::{LayoutOp, WindowPlacement},
+};
+
+use crate::{backend::Backend, input::KeyboardFocusTarget, state::State};
+
+/// Per-layer-surface tracking record stored in `CoreState::tracked_layers` (keyed by `wl_surface` `ObjectId`).
+#[derive(Debug, Clone)]
+pub struct TrackedLayerSurface {
+    pub desktop_layer: DesktopLayerSurface,
+    pub output: Output,
+    pub initial_configure_sent: bool,
+    pub is_mapped: bool,
+}
+
+/// Fast-path GPU-uploaded texture for `Layer::Background` `wl_shm` surfaces (`awww` optimization,
+/// `01_ARCHITECTURE.md` §4.3 item 2). Uploading immediately to `GlesTexture` and calling
+/// `wl_buffer.release()` allows `awww-daemon` to `munmap` its `~19 MB` shared memory pool down to `< 3.5 MiB` RSS.
+pub struct FastShmLayerTexture {
+    pub element_id: Id,
+    pub context_id: ContextId<GlesTexture>,
+    pub texture: GlesTexture,
+    pub buffer_dims: Size<i32, BufferCoord>,
+    pub buffer_scale: i32,
+    pub buffer_transform: Transform,
+    pub src_logical: Option<Rectangle<f64, Logical>>,
+    pub dst_logical: Size<i32, Logical>,
+    pub is_opaque: bool,
+    pub damage_bag: DamageBag<i32, BufferCoord>,
+}
+
+#[derive(Default)]
+struct FastShmHookRegistered {
+    installed: bool,
+}
+
+type FastShmUserData = Mutex<Option<FastShmLayerTexture>>;
+
+impl WlrLayerShellHandler for State {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.core.protocols.layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: WlrLayerSurface,
+        wl_output: Option<WlOutput>,
+        layer: WlrLayer,
+        namespace: String,
+    ) {
+        let resolved_output = wl_output
+            .as_ref()
+            .and_then(Output::from_resource)
+            .filter(|out| self.core.outputs.values().any(|rt| rt.output == *out))
+            .or_else(|| {
+                self.core
+                    .layout
+                    .focused_output
+                    .and_then(|oid| self.core.outputs.get(oid))
+                    .map(|rt| rt.output.clone())
+            })
+            .or_else(|| self.core.outputs.values().next().map(|rt| rt.output.clone()));
+
+        let Some(output) = resolved_output else {
+            // 0-output headless state: gracefully close layer surface rather than panicking.
+            surface.send_close();
+            return;
+        };
+
+        let surf_id = surface.wl_surface().id();
+        let out_name = output.name();
+        let desktop_layer = DesktopLayerSurface::new(surface, namespace.clone());
+
+        self.core.tracked_layers.insert(
+            surf_id,
+            TrackedLayerSurface {
+                desktop_layer,
+                output,
+                initial_configure_sent: false,
+                is_mapped: false,
+            },
+        );
+
+        tracing::debug!(
+            namespace = %namespace,
+            ?layer,
+            output = %out_name,
+            "Registered new wlr_layer_shell_v1 surface"
+        );
+    }
+
+    fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
+        self.unconstrain_popup(&popup);
+        if let Err(err) = self.core.popups.track_popup(PopupKind::from(popup)) {
+            tracing::warn!(error = %err, "Failed to track wlr_layer_shell xdg_popup");
+        }
+    }
+
+    fn ack_configure(&mut self, surface: WlSurface, configure: LayerSurfaceConfigure) {
+        tracing::trace!(
+            surface = ?surface.id(),
+            serial = ?configure.serial,
+            size = ?configure.state.size,
+            "Client acknowledged zwlr_layer_surface_v1 configure"
+        );
+    }
+
+    fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        let surf_id = surface.wl_surface().id();
+        let Some(tracked) = self.core.tracked_layers.remove(&surf_id) else {
+            return;
+        };
+
+        if self.core.focused_on_demand_layer.as_ref() == Some(&tracked.desktop_layer) {
+            self.core.focused_on_demand_layer = None;
+        }
+
+        let non_excl_zone = {
+            let mut map = layer_map_for_output(&tracked.output);
+            map.unmap_layer(&tracked.desktop_layer);
+            map.cleanup();
+            let zone = map.non_exclusive_zone();
+            // Architectural Invariant #3: Explicitly drop `LayerMap` MutexGuard before layout/focus callbacks!
+            drop(map);
+            zone
+        };
+
+        self.core.popups.cleanup();
+        self.sync_output_exclusive_zone(&tracked.output, non_excl_zone);
+        self.sync_layout_and_focus();
+    }
+}
+
+impl State {
+    /// Intercepts `wl_shm` commits on `Layer::Background` surfaces (`awww-daemon`), immediately
+    /// uploading pixel data into VRAM (`GlesTexture`) and firing `wl_buffer.release()` on the spot
+    /// so `awww` releases its `~19 MB` shared memory pool immediately (`01_ARCHITECTURE.md` §4.3).
+    pub fn preprocess_background_layer_shm_commit(&mut self, surface: &WlSurface) {
+        let Some(tracked) = self.core.tracked_layers.get(&surface.id()) else {
+            return;
+        };
+        if tracked.desktop_layer.layer() != WlrLayer::Background {
+            // If the client dynamically moved out of `Layer::Background`, drop any cached SHM texture.
+            clear_fast_shm_texture(surface);
+            return;
+        }
+
+        let Backend::Winit(winit_backend) = &mut self.backend;
+        let renderer: &mut GlesRenderer = winit_backend.graphics.renderer();
+        let ctx_id = renderer.context_id();
+
+        let mut should_install_hook = false;
+
+        compositor::with_states(surface, |states| {
+            states
+                .data_map
+                .insert_if_missing_threadsafe(|| FastShmUserData::new(None));
+            let hook_tracker = states
+                .data_map
+                .get_or_insert_threadsafe(|| Mutex::new(FastShmHookRegistered::default()));
+            if let Ok(mut hg) = hook_tracker.lock()
+                && !hg.installed
+            {
+                hg.installed = true;
+                should_install_hook = true;
+            }
+
+            let is_shm_new = {
+                let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
+                match attrs_guard.current().buffer.as_ref() {
+                    Some(BufferAssignment::NewBuffer(buf)) => {
+                        matches!(
+                            smithay::backend::renderer::buffer_type(buf),
+                            Some(BufferType::Shm)
+                        )
+                    }
+                    _ => false,
+                }
+            };
+
+            if is_shm_new {
+                let (wl_buf, buffer_scale, buffer_transform, raw_damage) = {
+                    let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
+                    let attrs = attrs_guard.current();
+                    let Some(BufferAssignment::NewBuffer(buf)) = attrs.buffer.take() else {
+                        return;
+                    };
+                    let scale = attrs.buffer_scale.max(1);
+                    let transform: Transform = attrs.buffer_transform.into();
+                    let dmg: Vec<Damage> = std::mem::take(&mut attrs.damage);
+                    (buf, scale, transform, dmg)
+                };
+
+                let Some(dims) = buffer_dimensions(&wl_buf) else {
+                    wl_buf.release();
+                    if let Some(slot) = states.data_map.get::<FastShmUserData>()
+                        && let Ok(mut guard) = slot.lock()
+                    {
+                        *guard = None;
+                    }
+                    return;
+                };
+
+                let is_opaque = !buffer_has_alpha(&wl_buf).unwrap_or(true);
+                let surface_size = dims.to_logical(buffer_scale, buffer_transform);
+                let (src_logical, dst_logical) = resolve_viewport_geometry(states, surface_size);
+
+                let full_buf_rect = Rectangle::from_size(dims);
+                let mut buffer_damage: Vec<Rectangle<i32, BufferCoord>> = raw_damage
+                    .into_iter()
+                    .filter_map(|d| match d {
+                        Damage::Buffer(r) => r.intersection(full_buf_rect),
+                        Damage::Surface(r) => {
+                            let local_rect = map_dst_rect_to_surface_local(
+                                r,
+                                src_logical,
+                                dst_logical,
+                                surface_size,
+                            );
+                            local_rect
+                                .to_i32_up()
+                                .to_buffer(buffer_scale, buffer_transform, &surface_size)
+                                .intersection(full_buf_rect)
+                        }
+                    })
+                    .collect();
+
+                if buffer_damage.is_empty() {
+                    buffer_damage.push(full_buf_rect);
+                }
+
+                match renderer.import_shm_buffer(&wl_buf, Some(states), &buffer_damage) {
+                    Ok(tex) => {
+                        if let Some(slot) = states.data_map.get::<FastShmUserData>()
+                            && let Ok(mut guard) = slot.lock()
+                        {
+                            match guard.as_mut() {
+                                Some(existing)
+                                    if existing.context_id == ctx_id
+                                        && existing.buffer_dims == dims =>
+                                {
+                                    existing.texture = tex;
+                                    existing.buffer_scale = buffer_scale;
+                                    existing.buffer_transform = buffer_transform;
+                                    existing.src_logical = src_logical;
+                                    existing.dst_logical = dst_logical;
+                                    existing.is_opaque = is_opaque;
+                                    existing.damage_bag.add(buffer_damage);
+                                }
+                                _ => {
+                                    let mut bag = DamageBag::default();
+                                    bag.add([full_buf_rect]);
+                                    *guard = Some(FastShmLayerTexture {
+                                        element_id: Id::from_wayland_resource(surface),
+                                        context_id: ctx_id,
+                                        texture: tex,
+                                        buffer_dims: dims,
+                                        buffer_scale,
+                                        buffer_transform,
+                                        src_logical,
+                                        dst_logical,
+                                        is_opaque,
+                                        damage_bag: bag,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to upload background layer wl_shm buffer into GlesRenderer"
+                        );
+                    }
+                }
+
+                // Instant CPU memory release (`awww` immediately munmaps its ~19 MB SHM pool!).
+                wl_buf.release();
+                return;
+            }
+
+            // Handle `BufferAssignment::Removed`, non-SHM `NewBuffer` (DMA-BUF), or viewport-only commits.
+            let buffer_state_kind = {
+                let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
+                match attrs_guard.current().buffer.as_ref() {
+                    Some(BufferAssignment::Removed) | Some(BufferAssignment::NewBuffer(_)) => true,
+                    None => false,
+                }
+            };
+
+            if buffer_state_kind {
+                // Either unmapped (`Removed`) or switched to DMA-BUF/1px buffer: drop cached SHM texture.
+                if let Some(slot) = states.data_map.get::<FastShmUserData>()
+                    && let Ok(mut guard) = slot.lock()
+                {
+                    *guard = None;
+                }
+            } else {
+                // Metadata/viewport-only commit on an existing fast-SHM surface: refresh viewport view!
+                let existing_dims = states
+                    .data_map
+                    .get::<FastShmUserData>()
+                    .and_then(|s| s.lock().ok())
+                    .and_then(|g| {
+                        g.as_ref()
+                            .map(|f| (f.buffer_dims, f.buffer_scale, f.buffer_transform))
+                    });
+
+                if let Some((dims, b_scale, b_transform)) = existing_dims {
+                    let surface_size = dims.to_logical(b_scale, b_transform);
+                    let (src_logical, dst_logical) =
+                        resolve_viewport_geometry(states, surface_size);
+                    if let Some(slot) = states.data_map.get::<FastShmUserData>()
+                        && let Ok(mut guard) = slot.lock()
+                        && let Some(fast) = guard.as_mut()
+                    {
+                        fast.src_logical = src_logical;
+                        fast.dst_logical = dst_logical;
+                    }
+                }
+            }
+        });
+
+        if should_install_hook {
+            add_destruction_hook(surface, |_: &mut Self, surf| {
+                clear_fast_shm_texture(surf);
+            });
+        }
+    }
+
+    /// Processes `wl_surface.commit` for a tracked `wlr-layer-shell-v1` surface.
+    pub fn handle_layer_surface_commit(&mut self, surface: &WlSurface) {
+        let Some((desktop_layer, output, initial_configure_sent, was_mapped)) = self
+            .core
+            .tracked_layers
+            .get(&surface.id())
+            .map(|t| (t.desktop_layer.clone(), t.output.clone(), t.initial_configure_sent, t.is_mapped))
+        else {
+            return;
+        };
+
+        let cached = desktop_layer.cached_state();
+
+        if !initial_configure_sent {
+            let non_excl_zone = {
+                let mut map = layer_map_for_output(&output);
+                let _ = map.map_layer(&desktop_layer);
+                let zone = map.non_exclusive_zone();
+                // Architectural Invariant #3: Explicitly drop `LayerMap` before `send_configure`!
+                drop(map);
+                zone
+            };
+
+            if let Some(tracked) = self.core.tracked_layers.get_mut(&surface.id()) {
+                tracked.initial_configure_sent = true;
+            }
+            desktop_layer.layer_surface().send_configure();
+            self.sync_output_exclusive_zone(&output, non_excl_zone);
+            return;
+        }
+
+        let is_now_mapped = cached.last_acked.is_some() && surface_has_standard_or_fast_buffer(surface);
+        let newly_mapped = !was_mapped && is_now_mapped;
+        let newly_unmapped = was_mapped && !is_now_mapped;
+
+        if let Some(tracked) = self.core.tracked_layers.get_mut(&surface.id()) {
+            tracked.is_mapped = is_now_mapped;
+            if newly_unmapped {
+                tracked.initial_configure_sent = false;
+            }
+        }
+
+        let non_excl_zone = {
+            let mut map = layer_map_for_output(&output);
+            if newly_unmapped {
+                map.unmap_layer(&desktop_layer);
+            } else {
+                let _ = map.map_layer(&desktop_layer);
+                map.arrange();
+            }
+            let zone = map.non_exclusive_zone();
+            // Architectural Invariant #3: Explicitly drop `LayerMap` guard!
+            drop(map);
+            zone
+        };
+
+        if newly_unmapped {
+            if self.core.focused_on_demand_layer.as_ref() == Some(&desktop_layer) {
+                self.core.focused_on_demand_layer = None;
+            }
+            if !desktop_layer.layer_surface().has_pending_changes() {
+                // Ready for re-initial configure if client maps again later.
+            }
+        } else if newly_mapped
+            && cached.keyboard_interactivity == KeyboardInteractivity::OnDemand
+            && self.is_layer_eligible_for_on_demand_focus(&desktop_layer)
+        {
+            // Contract (`02_WM_SPEC.md` §3.2 & M3a): Auto-focus `OnDemand` surface when newly mapped!
+            self.core.focused_on_demand_layer = Some(desktop_layer);
+        }
+
+        self.sync_output_exclusive_zone(&output, non_excl_zone);
+        self.sync_layout_and_focus();
+    }
+
+    /// Returns `true` when `layer` is allowed to claim `OnDemand` keyboard focus under `02_WM_SPEC.md` §3.2.
+    #[must_use]
+    pub fn is_layer_eligible_for_on_demand_focus(&self, layer: &DesktopLayerSurface) -> bool {
+        match layer.layer() {
+            WlrLayer::Overlay | WlrLayer::Top => true,
+            WlrLayer::Bottom | WlrLayer::Background => self.active_workspace_is_empty(),
+        }
+    }
+
+    /// Evaluates the strict M3a keyboard focus priority hierarchy (`02_WM_SPEC.md` §3.2):
+    /// `Overlay+Exclusive` > `Top+Exclusive` > `Overlay/Top+OnDemand` > `Active Window` > `Bottom/Background` (when empty).
+    pub fn resolve_desired_keyboard_focus(
+        &mut self,
+        window_focus: Option<soopr_core::id::WindowId>,
+    ) -> Option<KeyboardFocusTarget> {
+        // 1. Validate `focused_on_demand_layer` is still alive, mapped, and still requesting `OnDemand`.
+        if let Some(ref on_demand) = self.core.focused_on_demand_layer {
+            let valid = on_demand.alive()
+                && surface_has_standard_or_fast_buffer(on_demand.wl_surface())
+                && on_demand.cached_state().keyboard_interactivity
+                    == KeyboardInteractivity::OnDemand
+                && self.is_layer_eligible_for_on_demand_focus(on_demand);
+            if !valid {
+                self.core.focused_on_demand_layer = None;
+            }
+        }
+
+        // Ordered output search: focused output first, then remaining outputs.
+        let mut ordered_outputs: Vec<Output> = Vec::with_capacity(self.core.outputs.len());
+        if let Some(foc_id) = self.core.layout.focused_output
+            && let Some(rt) = self.core.outputs.get(foc_id)
+        {
+            ordered_outputs.push(rt.output.clone());
+        }
+        for (_, rt) in &self.core.outputs {
+            if !ordered_outputs.contains(&rt.output) {
+                ordered_outputs.push(rt.output.clone());
+            }
+        }
+
+        // Priority 3 (`02_WM_SPEC.md` §3.2): `Layer::Overlay` with `KeyboardInteractivity::Exclusive` (e.g., Fuzzel/Rofi).
+        if let Some(excl_overlay) = find_exclusive_layer_on(&ordered_outputs, WlrLayer::Overlay) {
+            return Some(KeyboardFocusTarget::Layer(excl_overlay));
+        }
+
+        // Priority 4 (`02_WM_SPEC.md` §3.2): `Layer::Top` with `KeyboardInteractivity::Exclusive`
+        // (Strictly beats `OnDemand` even on `Overlay` or `Top` — `Exclusive > OnDemand`!).
+        if let Some(excl_top) = find_exclusive_layer_on(&ordered_outputs, WlrLayer::Top) {
+            return Some(KeyboardFocusTarget::Layer(excl_top));
+        }
+
+        // Priority 5 (`02_WM_SPEC.md` §3.2): `Layer::Overlay` or `Layer::Top` with `OnDemand` when active.
+        if let Some(ref on_demand) = self.core.focused_on_demand_layer
+            && matches!(on_demand.layer(), WlrLayer::Overlay | WlrLayer::Top)
+        {
+            // `Layer::Top` `OnDemand` yields only if the active workspace has a `Fullscreen` window covering `Top`.
+            let occluded_by_fullscreen = on_demand.layer() == WlrLayer::Top
+                && window_focus.is_some_and(|wid| {
+                    matches!(
+                        self.core.layout.window_placement(&wid),
+                        Some(WindowPlacement::Fullscreen { .. })
+                    )
+                });
+            if !occluded_by_fullscreen {
+                return Some(KeyboardFocusTarget::Layer(on_demand.clone()));
+            }
+        }
+
+        // Priority 6 (`02_WM_SPEC.md` §3.2): Active workspace window (`Fullscreen` > `Floating` > `Tiled`).
+        if let Some(win_id) = window_focus
+            && let Some(win) = self.core.windows.get(win_id)
+            && win.is_mapped
+            && win.toplevel.alive()
+        {
+            return Some(KeyboardFocusTarget::Toplevel(win.toplevel.clone()));
+        }
+
+        // Priority 7 (`02_WM_SPEC.md` §3.2): `Layer::Bottom` & `Layer::Background` ONLY when active workspace is empty.
+        if self.active_workspace_is_empty() {
+            if let Some(excl_bot) = find_exclusive_layer_on(&ordered_outputs, WlrLayer::Bottom) {
+                return Some(KeyboardFocusTarget::Layer(excl_bot));
+            }
+            if let Some(excl_bg) = find_exclusive_layer_on(&ordered_outputs, WlrLayer::Background) {
+                return Some(KeyboardFocusTarget::Layer(excl_bg));
+            }
+            if let Some(ref on_demand) = self.core.focused_on_demand_layer {
+                return Some(KeyboardFocusTarget::Layer(on_demand.clone()));
+            }
+        }
+
+        None
+    }
+
+    /// Updates `LayoutOp::UpdateOutputExclusiveZone` for `output` from `LayerMap::non_exclusive_zone()`.
+    pub fn sync_output_exclusive_zone(&mut self, output: &Output, zone: Rectangle<i32, Logical>) {
+        let Some((out_id, out_loc)) = self.core.outputs.iter().find_map(|(id, rt)| {
+            (rt.output == *output).then(|| (id, rt.output.current_location().to_f64()))
+        }) else {
+            return;
+        };
+
+        let non_exclusive_rect = (zone.size.w > 0 && zone.size.h > 0).then(|| {
+            LogicalRect::new(
+                out_loc.x + f64::from(zone.loc.x),
+                out_loc.y + f64::from(zone.loc.y),
+                f64::from(zone.size.w),
+                f64::from(zone.size.h),
+            )
+        });
+
+        self.core.layout.apply(LayoutOp::UpdateOutputExclusiveZone {
+            id: out_id,
+            non_exclusive_rect,
+        });
+        self.core.ipc.mark_outputs_dirty();
+    }
+
+    /// Re-arranges all mapped layer surfaces on `output_id` after an output mode/scale change.
+    pub fn rearrange_layers_for_output(&mut self, output_id: OutputId) {
+        let Some(output) = self.core.outputs.get(output_id).map(|rt| rt.output.clone()) else {
+            return;
+        };
+        let zone = {
+            let mut map = layer_map_for_output(&output);
+            map.cleanup();
+            map.arrange();
+            let z = map.non_exclusive_zone();
+            drop(map);
+            z
+        };
+        self.sync_output_exclusive_zone(&output, zone);
+    }
+
+    /// Deterministically unmaps and closes all `LayerSurface`s on `output` upon disconnect/shutdown
+    /// (`01_ARCHITECTURE.md` §4.2 item 1 — prevents `~84 MiB` leak on monitor hotplug).
+    pub fn cleanup_layers_for_output(&mut self, output: &Output) {
+        let layers_to_close: Vec<DesktopLayerSurface> = {
+            let mut map = layer_map_for_output(output);
+            let collected: Vec<DesktopLayerSurface> = map.layers().cloned().collect();
+            for layer in &collected {
+                map.unmap_layer(layer);
+            }
+            // Architectural Invariant #3: Explicitly drop `LayerMap` before sending `closed()`!
+            drop(map);
+            collected
+        };
+
+        self.core
+            .tracked_layers
+            .retain(|_, tracked| tracked.output != *output);
+
+        for layer in layers_to_close {
+            if self.core.focused_on_demand_layer.as_ref() == Some(&layer) {
+                self.core.focused_on_demand_layer = None;
+            }
+            clear_fast_shm_texture(layer.wl_surface());
+            layer.layer_surface().send_close();
+        }
+    }
+
+    fn active_workspace_is_empty(&self) -> bool {
+        if let Some(spec_id) = self.core.layout.active_special_workspace
+            && let Some(ws) = self.core.layout.workspaces.get(spec_id)
+            && !ws.is_empty()
+        {
+            return false;
+        }
+        if let Some(out_id) = self.core.layout.focused_output
+            && let Some(mon) = self.core.layout.monitors.get(&out_id)
+            && let Some(ws) = self.core.layout.workspaces.get(mon.active_workspace)
+        {
+            return ws.is_empty();
+        }
+        true
+    }
+}
+
+fn find_exclusive_layer_on(outputs: &[Output], level: WlrLayer) -> Option<DesktopLayerSurface> {
+    for output in outputs {
+        let found = {
+            let map = layer_map_for_output(output);
+            let res = map
+                .layers_on(level)
+                .rev()
+                .find(|l| {
+                    l.alive()
+                        && surface_has_standard_or_fast_buffer(l.wl_surface())
+                        && l.cached_state().keyboard_interactivity
+                            == KeyboardInteractivity::Exclusive
+                })
+                .cloned();
+            drop(map);
+            res
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// Checks whether `surface` currently has either a standard `RendererSurfaceState` view OR an
+/// uploaded `FastShmLayerTexture` (`awww` fast-released SHM wallpaper).
+#[must_use]
+pub fn surface_has_standard_or_fast_buffer(surface: &WlSurface) -> bool {
+    let has_standard = smithay::backend::renderer::utils::with_renderer_surface_state(
+        surface,
+        |state| state.view().is_some(),
+    )
+    .unwrap_or(false);
+    if has_standard {
+        return true;
+    }
+    compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get::<FastShmUserData>()
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|g| g.is_some())
+    })
+}
+
+/// Builds a `TextureRenderElement<GlesTexture>` if `surface` holds an active `FastShmLayerTexture`.
+#[must_use]
+pub fn render_element_from_fast_shm_layer(
+    surface: &WlSurface,
+    phys_location: Point<i32, Physical>,
+    alpha: f32,
+) -> Option<TextureRenderElement<GlesTexture>> {
+    compositor::with_states(surface, |states| {
+        let slot = states.data_map.get::<FastShmUserData>()?;
+        let guard = slot.lock().ok()?;
+        let fast = guard.as_ref()?;
+
+        let opaque_regions = fast
+            .is_opaque
+            .then(|| vec![Rectangle::from_size(fast.buffer_dims)]);
+
+        Some(TextureRenderElement::from_texture_with_damage(
+            fast.element_id.clone(),
+            fast.context_id.clone(),
+            phys_location.to_f64(),
+            fast.texture.clone(),
+            fast.buffer_scale,
+            fast.buffer_transform,
+            Some(alpha),
+            fast.src_logical,
+            Some(fast.dst_logical),
+            opaque_regions,
+            fast.damage_bag.snapshot(),
+            Kind::Unspecified,
+        ))
+    })
+}
+
+/// Returns the output-local logical origin `(x, y)` of a mapped `DesktopLayerSurface` inside `output`.
+#[must_use]
+pub fn layer_local_origin(output: &Output, layer: &DesktopLayerSurface) -> Point<i32, Logical> {
+    let map = layer_map_for_output(output);
+    let loc = map
+        .layer_geometry(layer)
+        .map(|g| g.loc - layer.geometry().loc)
+        .unwrap_or_default();
+    // Architectural Invariant #3: Drop `LayerMap` guard promptly!
+    drop(map);
+    loc
+}
+
+/// Returns the logical `(x, y, width, height)` of a mapped `DesktopLayerSurface` strictly from its
+/// main surface state (`LayerMap` location + main surface view/configured size, NEVER subsurfaces!).
+#[must_use]
+pub fn main_layer_surface_logical_rect(
+    output: &Output,
+    layer: &DesktopLayerSurface,
+) -> LogicalRect {
+    let out_loc = output.current_location().to_f64();
+    let local_loc = layer_local_origin(output, layer);
+
+    let main_size = compositor::with_states(layer.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<FastShmUserData>()
+            .and_then(|s| s.lock().ok())
+            .and_then(|g| g.as_ref().map(|f| f.dst_logical))
+    })
+    .or_else(|| {
+        let geo = layer.geometry();
+        (geo.size.w > 0 && geo.size.h > 0).then_some(geo.size)
+    })
+    .unwrap_or_else(|| {
+        let cached = layer.cached_state();
+        cached
+            .last_acked
+            .and_then(|c| c.state.size)
+            .unwrap_or(cached.size)
+    });
+
+    LogicalRect::new(
+        out_loc.x + f64::from(local_loc.x),
+        out_loc.y + f64::from(local_loc.y),
+        f64::from(main_size.w.max(0)),
+        f64::from(main_size.h.max(0)),
+    )
+}
+
+/// Hit-tests a `DesktopLayerSurface` (popups first, then main surface + subsurfaces), returning
+/// `(hit_wl_surface, hit_surface_global_logical_origin)` ready for `PointerHandle::motion`.
+#[must_use]
+pub fn hit_test_desktop_layer(
+    output: &Output,
+    layer: &DesktopLayerSurface,
+    local_loc: Point<i32, Logical>,
+    global_pos: Point<f64, Logical>,
+) -> Option<(WlSurface, Point<f64, Logical>)> {
+    let out_loc = output.current_location().to_f64();
+    let layer_origin_global = out_loc + local_loc.to_f64();
+    let rel_point = global_pos - layer_origin_global;
+
+    if let Some((surf, surf_rel)) = layer.surface_under(rel_point, WindowSurfaceType::ALL) {
+        return Some((surf, layer_origin_global + surf_rel.to_f64()));
+    }
+
+    // Fallback hit-test for `FastShmLayerTexture` background surfaces (where `RendererSurfaceState.view` is `None`).
+    let hit_fast = compositor::with_states(layer.wl_surface(), |states| {
+        let dst = states
+            .data_map
+            .get::<FastShmUserData>()
+            .and_then(|s| s.lock().ok())
+            .and_then(|g| g.as_ref().map(|f| f.dst_logical))?;
+        let bounds = Rectangle::<f64, Logical>::from_size(dst.to_f64());
+        if !bounds.contains(rel_point) {
+            return None;
+        }
+        let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
+        let allowed = match attrs_guard.current().input_region.as_ref() {
+            Some(region) => region.contains(rel_point.to_i32_floor()),
+            None => true,
+        };
+        allowed.then_some(())
+    });
+
+    hit_fast.map(|()| (layer.wl_surface().clone(), layer_origin_global))
+}
+
+fn clear_fast_shm_texture(surface: &WlSurface) {
+    compositor::with_states(surface, |states| {
+        if let Some(slot) = states.data_map.get::<FastShmUserData>()
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = None;
+        }
+    });
+}
+
+fn resolve_viewport_geometry(
+    states: &compositor::SurfaceData,
+    surface_size: Size<i32, Logical>,
+) -> (Option<Rectangle<f64, Logical>>, Size<i32, Logical>) {
+    viewporter::ensure_viewport_valid(states, surface_size);
+    let mut vp_guard = states.cached_state.get::<ViewportCachedState>();
+    let vp = vp_guard.current();
+    let src = vp.src;
+    let dst = vp.size().unwrap_or(surface_size);
+    (src, Size::from((dst.w.max(1), dst.h.max(1))))
+}
+
+fn map_dst_rect_to_surface_local(
+    rect: Rectangle<i32, Logical>,
+    src: Option<Rectangle<f64, Logical>>,
+    dst: Size<i32, Logical>,
+    surface_size: Size<i32, Logical>,
+) -> Rectangle<f64, Logical> {
+    let src_rect = src.unwrap_or_else(|| Rectangle::from_size(surface_size.to_f64()));
+    let sx = (f64::from(dst.w.max(1)) / src_rect.size.w.max(1.0)).max(1e-4);
+    let sy = (f64::from(dst.h.max(1)) / src_rect.size.h.max(1.0)).max(1e-4);
+    let mut out = rect.to_f64().downscale(Scale::from((sx, sy)));
+    out.loc += src_rect.loc;
+    out
+}
