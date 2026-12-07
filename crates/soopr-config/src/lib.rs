@@ -365,4 +365,36 @@ transform = "bogus"
         );
         assert!(invalid.is_err());
     }
+
+    #[test]
+    fn extreme_blur_passes_and_decoration_border_width_clamp_cleanly() {
+        let valid = parse_and_validate_str(
+            r#"
+[decoration]
+border_width = 3.5
+
+[decoration.blur]
+passes = 999
+"#,
+            std::path::Path::new("virtual.toml"),
+        );
+        assert!(valid.is_ok(), "extreme blur passes must clamp, got: {valid:?}");
+        if let Ok(v) = valid {
+            assert_eq!(v.config.decoration.blur.passes, 8);
+            assert!((v.config.effective_border_width() - 3.5).abs() < 1e-9);
+            assert!((v.config.to_layout_params().border_width - 3.5).abs() < 1e-9);
+        }
+
+        let zero_passes = parse_and_validate_str(
+            r#"
+[decoration.blur]
+passes = -10
+"#,
+            std::path::Path::new("virtual.toml"),
+        );
+        assert!(zero_passes.is_ok());
+        if let Ok(v) = zero_passes {
+            assert_eq!(v.config.decoration.blur.passes, 1);
+        }
+    }
 }

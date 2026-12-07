@@ -510,6 +510,30 @@ impl<W: LayoutElement> Layout<W> {
         out
     }
 
+    /// Appends visible windows of a specific regular `workspace_id` on `output` in front-to-back
+    /// order into `out` (used to render outgoing workspaces during `workspace_slide` transitions).
+    pub fn regular_workspace_windows_for_output_into(
+        &self,
+        output: OutputId,
+        workspace_id: WorkspaceId,
+        out: &mut Vec<PositionedWindow<W>>,
+    ) {
+        out.clear();
+        let Some(mon) = self.monitors.get(&output) else {
+            return;
+        };
+        let Some(ws) = self.workspaces.get(workspace_id) else {
+            return;
+        };
+        let metrics = compute_output_working_metrics_with_zone(
+            mon.logical_rect,
+            mon.non_exclusive_rect,
+            mon.scale,
+            &self.params,
+        );
+        ws.collect_visible_front_to_back(metrics, None, false, out);
+    }
+
     /// Returns positioned tiles for `output` in deterministic tree order (compat helper).
     #[must_use]
     pub fn tiles_for_output(&self, output: OutputId) -> Vec<PositionedTile<W>> {

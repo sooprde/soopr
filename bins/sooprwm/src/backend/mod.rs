@@ -93,6 +93,21 @@ impl RedrawState {
         };
     }
 
+    /// Flags that another frame is required for active animations at the next real or estimated
+    /// VBlank without cancelling an already-armed estimated VBlank pacing timer.
+    pub fn mark_animation_redraw_needed(&mut self) {
+        match self {
+            Self::WaitingForVBlank { redraw_needed }
+            | Self::WaitingForEstimatedVBlank { redraw_needed, .. } => {
+                *redraw_needed = true;
+            }
+            Self::Idle => {
+                *self = Self::Queued;
+            }
+            Self::Queued => {}
+        }
+    }
+
     /// Completes a real or estimated VBlank cycle. Returns `true` if another redraw was queued
     /// while waiting and must now be scheduled.
     pub fn on_vblank(&mut self) -> bool {
@@ -158,5 +173,53 @@ mod tests {
         state.mark_waiting_for_vblank();
         assert!(!state.on_vblank());
         Ok(())
+    }
+
+    #[test]
+    fn animation_vblank_loop_reaches_zero_fps_idle_on_completion() {
+        use soopr_core::{
+            animation::{ClockSource, CubicBezier, MockClock, PopinStyle, WindowAnimTrack},
+            geometry::LogicalRect,
+        };
+
+        let clock = MockClock::new(Duration::ZERO);
+        let target = LogicalRect::new(0.0, 0.0, 960.0, 1080.0);
+        let mut track = WindowAnimTrack::new_open(
+            target,
+            1.0,
+            [0.5, 0.6, 0.9, 1.0],
+            [0.8, 0.6, 0.9, 1.0],
+            clock.now(),
+            Duration::from_millis(48),
+            CubicBezier::SNAPPY,
+            PopinStyle::Popin(0.85),
+            Duration::from_millis(32),
+            CubicBezier::SMOOTH,
+        );
+
+        let mut redraw = RedrawState::Queued;
+        let mut frame_count = 0_u32;
+
+        loop {
+            let active = !track.is_complete_at(clock.now());
+            let _sampled = track.tick(clock.now());
+            frame_count += 1;
+
+            redraw.mark_waiting_for_vblank();
+            if active {
+                redraw.mark_animation_redraw_needed();
+            }
+
+            if !redraw.on_vblank() {
+                break;
+            }
+            clock.advance(Duration::from_millis(16));
+            assert!(frame_count < 16);
+        }
+
+        assert!(frame_count >= 4);
+        assert!(track.is_complete());
+        assert!(matches!(redraw, RedrawState::Idle));
+        assert!(!redraw.on_vblank());
     }
 }

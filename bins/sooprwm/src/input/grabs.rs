@@ -174,7 +174,11 @@ impl PointerGrab<State> for MoveSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut State) {}
+    fn unset(&mut self, data: &mut State) {
+        if let Some(win) = data.core.windows.get_mut(self.window) {
+            win.is_dragging = false;
+        }
+    }
 }
 
 /// Interactive pointer grab resizing a floating window along any edge/corner or resizing a tiled
@@ -377,7 +381,12 @@ impl State {
         self.core.layout.apply(LayoutOp::FocusWindow { window });
         self.sync_layout_and_focus();
 
-        let Some(rect) = self.core.windows.get(window).map(|w| w.render_rect) else {
+        let Some(rect) = self.core.windows.get_mut(window).map(|w| {
+            if is_floating {
+                w.is_dragging = true;
+            }
+            w.render_rect
+        }) else {
             return;
         };
 

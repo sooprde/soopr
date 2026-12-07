@@ -29,6 +29,7 @@ use soopr_config::{
     set_dotted_key_preserving_format,
 };
 use soopr_core::{
+    animation::{ClockSource, CubicBezier},
     geometry::LogicalRect,
     id::{OutputId, WindowId, WorkspaceId},
     layout::{Direction, LayoutOp, TargetMode, WorkspaceTarget, workspace::WorkspaceKind},
@@ -773,6 +774,24 @@ impl State {
                 }
             }
             Request::ApplyTheme(theme) => {
+                self.core.clock.sync_live();
+                let now = self.core.clock.now();
+                let target_pal = crate::state::theme_to_anim_palette(
+                    &theme,
+                    self.core.config.background_color,
+                );
+                let anims_cfg = &self.core.config.animations;
+                let fade_dur = std::time::Duration::from_millis(u64::from(anims_cfg.fade.duration_ms));
+                let fade_curve =
+                    CubicBezier::from_name_or_map(&anims_cfg.fade.curve, &anims_cfg.curves);
+                if anims_cfg.enabled && !fade_dur.is_zero() {
+                    self.core
+                        .theme_anim
+                        .retarget(target_pal, now, fade_dur, fade_curve);
+                } else {
+                    self.core.theme_anim.snap_to(target_pal);
+                }
+
                 self.core.active_theme = theme;
                 match &mut self.backend {
                     Backend::Winit(wb) => {
@@ -787,8 +806,11 @@ impl State {
                         }
                     }
                 }
+                for out_rt in self.core.outputs.values_mut() {
+                    out_rt.blur_state.mark_xray_dirty();
+                }
                 self.core.ipc.mark_theme_changed();
-                self.schedule_all_outputs_redraw();
+                self.sync_layout_and_focus();
                 Ok(Response::Handled)
             }
             Request::EventStream => Ok(Response::Handled),
@@ -894,11 +916,10 @@ impl State {
                     return Err(format!("workspace `{index}` out of range 1..=10"));
                 }
                 self.core.focused_on_demand_layer = None;
-                self.core.layout.apply(LayoutOp::SwitchWorkspace {
+                self.apply_workspace_layout_op_animated(LayoutOp::SwitchWorkspace {
                     output: None,
                     index,
                 });
-                self.sync_layout_and_focus();
                 Ok(())
             }
             Action::MoveToWorkspace { index, follow } => {
@@ -906,31 +927,26 @@ impl State {
                     return Err(format!("workspace `{index}` out of range 1..=10"));
                 }
                 if let Some(win_id) = self.core.focused_window {
-                    self.core.layout.apply(LayoutOp::MoveWindowToWorkspace {
+                    self.apply_workspace_layout_op_animated(LayoutOp::MoveWindowToWorkspace {
                         window: win_id,
                         target: WorkspaceTarget::Number(index),
                         follow,
                     });
-                    self.sync_layout_and_focus();
                 }
                 Ok(())
             }
             Action::ToggleSpecial { name } => {
                 self.core.focused_on_demand_layer = None;
-                self.core
-                    .layout
-                    .apply(LayoutOp::ToggleSpecialWorkspace { name });
-                self.sync_layout_and_focus();
+                self.apply_workspace_layout_op_animated(LayoutOp::ToggleSpecialWorkspace { name });
                 Ok(())
             }
             Action::MoveToSpecial { name, follow } => {
                 if let Some(win_id) = self.core.focused_window {
-                    self.core.layout.apply(LayoutOp::MoveWindowToWorkspace {
+                    self.apply_workspace_layout_op_animated(LayoutOp::MoveWindowToWorkspace {
                         window: win_id,
                         target: WorkspaceTarget::Special(name),
                         follow,
                     });
-                    self.sync_layout_and_focus();
                 }
                 Ok(())
             }

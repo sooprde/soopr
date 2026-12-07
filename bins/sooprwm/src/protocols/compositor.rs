@@ -1,3 +1,4 @@
+use smallvec::SmallVec;
 use smithay::{
     backend::{
         allocator::dmabuf::Dmabuf,
@@ -12,11 +13,17 @@ use smithay::{
             protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
         },
     },
+    utils::{Logical, Rectangle},
     wayland::{
+        background_effect::{
+            BackgroundEffectSurfaceCachedState, Capability as BackgroundCapability,
+            ExtBackgroundEffectHandler,
+        },
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SurfaceAttributes, add_blocker, add_pre_commit_hook, is_sync_subsurface, with_states,
+            RectangleKind, RegionAttributes, SurfaceAttributes, add_blocker, add_pre_commit_hook,
+            is_sync_subsurface, with_states,
         },
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         drm_lease::{
@@ -335,5 +342,100 @@ impl DrmLeaseHandler for State {
             dev.active_leases.retain(|lease| lease.id() != lease_id);
             tracing::info!(?node, lease_id, "Revoked/destroyed VR/HMD DRM lease");
         }
+    }
+}
+
+impl ExtBackgroundEffectHandler for State {
+    fn capabilities(&self) -> BackgroundCapability {
+        BackgroundCapability::Blur
+    }
+
+    fn set_blur_region(&mut self, _wl_surface: WlSurface, _region: RegionAttributes) {
+        // Double-buffered in `BackgroundEffectSurfaceCachedState`; applied on `wl_surface.commit`.
+    }
+
+    fn unset_blur_region(&mut self, _wl_surface: WlSurface) {
+        // Double-buffered in `BackgroundEffectSurfaceCachedState`; applied on `wl_surface.commit`.
+    }
+}
+
+/// Evaluates double-buffered `ext_background_effect_surface_v1` blur region rects clamped to `bounds`.
+/// Returns `None` when the client has not set a blur region, or `Some(rects)` when set (`rects` may
+/// be empty if the client passed an empty `wl_region` to explicitly request 0 blurred area).
+#[must_use]
+pub fn resolve_surface_blur_region(
+    surface: &WlSurface,
+    bounds: Rectangle<i32, Logical>,
+) -> Option<SmallVec<[Rectangle<i32, Logical>; 8]>> {
+    with_states(surface, |states| {
+        let mut guard = states
+            .cached_state
+            .get::<BackgroundEffectSurfaceCachedState>();
+        let region = guard.current().blur_region.as_ref()?;
+        Some(evaluate_blur_region_rects(region, bounds))
+    })
+}
+
+/// Flattens a `RegionAttributes` (`Add` / `Subtract` ops) into disjoint/bounded logical rectangles.
+#[must_use]
+pub fn evaluate_blur_region_rects(
+    region: &RegionAttributes,
+    bounds: Rectangle<i32, Logical>,
+) -> SmallVec<[Rectangle<i32, Logical>; 8]> {
+    if bounds.size.w <= 0 || bounds.size.h <= 0 {
+        return SmallVec::new();
+    }
+    let mut rects: Vec<Rectangle<i32, Logical>> = Vec::new();
+    for &(kind, rect) in &region.rects {
+        match kind {
+            RectangleKind::Add => {
+                if let Some(clipped) = rect.intersection(bounds)
+                    && clipped.size.w > 0
+                    && clipped.size.h > 0
+                {
+                    rects.push(clipped);
+                }
+            }
+            RectangleKind::Subtract => {
+                if !rects.is_empty() && rect.size.w > 0 && rect.size.h > 0 {
+                    rects = Rectangle::subtract_rects_many_in_place(rects, [rect]);
+                }
+            }
+        }
+    }
+    rects.retain(|r| r.size.w > 0 && r.size.h > 0);
+    SmallVec::from_vec(rects)
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::{
+        utils::Rectangle,
+        wayland::compositor::{RectangleKind, RegionAttributes},
+    };
+
+    use super::evaluate_blur_region_rects;
+
+    #[test]
+    fn background_effect_region_evaluates_add_subtract_and_bounds() {
+        let region = RegionAttributes {
+            rects: vec![
+                (RectangleKind::Add, Rectangle::new((0, 0).into(), (400, 300).into())),
+                (
+                    RectangleKind::Subtract,
+                    Rectangle::new((100, 50).into(), (200, 100).into()),
+                ),
+            ],
+        };
+        let bounds = Rectangle::new((0, 0).into(), (350, 250).into());
+        let out = evaluate_blur_region_rects(&region, bounds);
+        assert!(!out.is_empty());
+        // Verify subtracted cutout is absent while surrounding edges remain within bounds.
+        assert!(
+            out.iter()
+                .all(|r| r.loc.x >= 0 && r.loc.y >= 0 && r.loc.x + r.size.w <= 350 && r.loc.y + r.size.h <= 250)
+        );
+        let hole = Rectangle::new((100, 50).into(), (200, 100).into());
+        assert!(out.iter().all(|r| r.intersection(hole).is_none()));
     }
 }

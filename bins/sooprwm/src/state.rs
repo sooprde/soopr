@@ -8,12 +8,17 @@ use std::{
 };
 
 use ahash::AHashMap;
-use slotmap::{SlotMap, SparseSecondaryMap};
+use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap};
+use smallvec::SmallVec;
 use smithay::{
     backend::{
         input::Keycode,
         renderer::{
-            damage::OutputDamageTracker, element::solid::SolidColorBuffer, gles::GlesRenderer,
+            ErasedContextId,
+            damage::OutputDamageTracker,
+            element::{Id, solid::SolidColorBuffer},
+            gles::GlesRenderer,
+            utils::CommitCounter,
         },
     },
     desktop::{LayerSurface as DesktopLayerSurface, PopupManager},
@@ -32,7 +37,7 @@ use smithay::{
             protocol::wl_surface::WlSurface,
         },
     },
-    utils::{Logical, Point, Size},
+    utils::{Logical, Point, Rectangle, Size},
     wayland::{
         compositor::CompositorClientState, foreign_toplevel_list::ForeignToplevelHandle,
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor, security_context::SecurityContext,
@@ -41,9 +46,13 @@ use smithay::{
 };
 use soopr_config::{CompiledKeymap, ConfigWatcher, SooprConfig, ValidatedConfig};
 use soopr_core::{
+    animation::{
+        AnimTrack, ClockSource, ClosingAnimTrack, CubicBezier, ThemeAnimPalette, ThemeColorAnim,
+        WindowAnimTrack, WorkspaceSlideStyle, WorkspaceSlideTrack,
+    },
     geometry::{LogicalRect, OutputScale},
     id::{OutputId, WindowId, WorkspaceId},
-    layout::{Layout, LayoutOp, PositionedWindow, WindowPlacement},
+    layout::{Layout, LayoutOp, PositionedWindow, WindowPlacement, WorkspaceKind},
     rules::{DynamicRuleOverrides, RuleEngine},
 };
 use soopr_ipc::ThemeGpuUniforms;
@@ -53,7 +62,14 @@ use crate::{
     clock::CompositorClock,
     ipc_server::IpcServerState,
     protocols::{WaylandProtocolStates, layer::TrackedLayerSurface},
-    render::SooprRenderElement,
+    render::{
+        SooprRenderElement,
+        blur::{CachedBlurElementIds, OutputBlurState},
+        border::CachedBorderVisual,
+        rounded::CachedSurfaceSnapshot,
+        shaders::ShaderRegistry,
+        shadow::CachedShadowVisual,
+    },
     xwayland::XWaylandSatelliteSupervisor,
 };
 
@@ -85,6 +101,9 @@ impl State {
     /// Atomically swaps in a freshly parsed and pre-compiled [`ValidatedConfig`], updating layout
     /// metrics, output scales, XKB keyboard configuration, and dynamic window rules in $< 1\text{ ms}$.
     pub fn apply_validated_config(&mut self, validated: ValidatedConfig) {
+        self.core.clock.sync_live();
+        let now = self.core.clock.now();
+
         let kb_changed = self.core.config.input.kb_layout != validated.config.input.kb_layout
             || self.core.config.input.kb_variant != validated.config.input.kb_variant
             || self.core.config.input.kb_model != validated.config.input.kb_model
@@ -159,12 +178,132 @@ impl State {
             }
         }
 
+        // 5. Refresh theme backdrop, blur cache dirty state, and active animation policy (`[animations]`).
+        let anims_cfg = &self.core.config.animations;
+        let fade_dur = std::time::Duration::from_millis(u64::from(anims_cfg.fade.duration_ms));
+        let fade_curve = CubicBezier::from_name_or_map(&anims_cfg.fade.curve, &anims_cfg.curves);
+        let target_pal =
+            theme_to_anim_palette(&self.core.active_theme, self.core.config.background_color);
+        if anims_cfg.enabled && !fade_dur.is_zero() {
+            self.core
+                .theme_anim
+                .retarget(target_pal, now, fade_dur, fade_curve);
+        } else {
+            self.core.theme_anim.snap_to(target_pal);
+        }
+
+        let dim_special_target = self.core.config.decoration.dim_special;
+        let is_winit = matches!(self.backend, Backend::Winit(_));
+        for (oid, out_rt) in &mut self.core.outputs {
+            out_rt.blur_state.mark_xray_dirty();
+            let spec_active = self.core.layout.is_special_active_on_output(oid);
+            let target_dim = if spec_active { dim_special_target } else { 0.0 };
+            if anims_cfg.enabled && !fade_dur.is_zero() {
+                out_rt
+                    .special_dim_anim
+                    .retarget(target_dim, now, fade_dur, fade_curve);
+            } else {
+                out_rt.special_dim_anim.snap_to(target_dim);
+                out_rt.workspace_anim = None;
+            }
+            if !is_winit {
+                out_rt.damage_tracker = OutputDamageTracker::from_output(&out_rt.output);
+            }
+        }
+
+        if !anims_cfg.enabled {
+            self.core.closing_windows.clear();
+        }
+
         if let Backend::Winit(winit_backend) = &mut self.backend {
             winit_backend.full_redraw = 4;
         }
 
         self.core.ipc.mark_outputs_dirty();
         self.core.ipc.mark_workspaces_dirty();
+        self.sync_layout_and_focus();
+    }
+
+    /// Applies any workspace-affecting [`LayoutOp`] (`SwitchWorkspace`, `ToggleSpecialWorkspace`,
+    /// `MoveWindowToWorkspace`) and triggers synchronized `WorkspaceSlideTrack` + `dim_special` animations.
+    pub fn apply_workspace_layout_op_animated(&mut self, op: LayoutOp<WindowId>) {
+        self.core.clock.sync_live();
+        let now = self.core.clock.now();
+
+        let mut before: SmallVec<[(OutputId, WorkspaceId, Option<u8>, bool); 4]> = SmallVec::new();
+        for (&out_id, mon) in &self.core.layout.monitors {
+            let ws_num = self
+                .core
+                .layout
+                .workspaces
+                .get(mon.active_workspace)
+                .and_then(|ws| match ws.kind {
+                    WorkspaceKind::Regular(n) => Some(n),
+                    WorkspaceKind::Special(_) => None,
+                });
+            let was_special = self.core.layout.is_special_active_on_output(out_id);
+            before.push((out_id, mon.active_workspace, ws_num, was_special));
+        }
+
+        self.core.layout.apply(op);
+
+        let anims_cfg = &self.core.config.animations;
+        let ws_dur = std::time::Duration::from_millis(u64::from(anims_cfg.workspace.duration_ms));
+        let ws_curve = CubicBezier::from_name_or_map(&anims_cfg.workspace.curve, &anims_cfg.curves);
+        let ws_style = WorkspaceSlideStyle::parse(anims_cfg.workspace.style.as_deref());
+        let fade_dur = std::time::Duration::from_millis(u64::from(anims_cfg.fade.duration_ms));
+        let fade_curve = CubicBezier::from_name_or_map(&anims_cfg.fade.curve, &anims_cfg.curves);
+        let dim_special = self.core.config.decoration.dim_special;
+
+        for (out_id, old_ws, old_num, was_special) in before {
+            let Some(mon) = self.core.layout.monitors.get(&out_id) else {
+                continue;
+            };
+            let new_ws = mon.active_workspace;
+            let now_special = self.core.layout.is_special_active_on_output(out_id);
+
+            let Some(out_rt) = self.core.outputs.get_mut(out_id) else {
+                continue;
+            };
+
+            if new_ws != old_ws {
+                if anims_cfg.enabled && !ws_dur.is_zero() {
+                    let new_num = self.core.layout.workspaces.get(new_ws).and_then(|ws| {
+                        match ws.kind {
+                            WorkspaceKind::Regular(n) => Some(n),
+                            WorkspaceKind::Special(_) => None,
+                        }
+                    });
+                    let dir = match (old_num, new_num) {
+                        (Some(a), Some(b)) if b < a => -1.0,
+                        _ => 1.0,
+                    };
+                    let span = match ws_style {
+                        WorkspaceSlideStyle::SlideVertical => mon.logical_rect.height,
+                        WorkspaceSlideStyle::SlideHorizontal | WorkspaceSlideStyle::Fade => {
+                            mon.logical_rect.width
+                        }
+                    };
+                    out_rt.workspace_anim = Some(WorkspaceSlideTrack::new(
+                        old_ws, dir, span, now, ws_dur, ws_curve, ws_style,
+                    ));
+                } else {
+                    out_rt.workspace_anim = None;
+                }
+            }
+
+            if was_special != now_special {
+                let target_dim = if now_special { dim_special } else { 0.0 };
+                if anims_cfg.enabled && !fade_dur.is_zero() {
+                    out_rt
+                        .special_dim_anim
+                        .retarget(target_dim, now, fade_dur, fade_curve);
+                } else {
+                    out_rt.special_dim_anim.snap_to(target_dim);
+                }
+            }
+        }
+
         self.sync_layout_and_focus();
     }
 
@@ -302,6 +441,45 @@ impl From<WindowPlacement> for WindowMode {
     }
 }
 
+/// Converts IPC `ThemeGpuUniforms` + configured fallback dark backdrop into an animatable GPU palette.
+#[must_use]
+pub fn theme_to_anim_palette(theme: &ThemeGpuUniforms, fallback_bg: [f32; 4]) -> ThemeAnimPalette {
+    let backdrop = if theme.theme_name == "soopr-default-dark" {
+        fallback_bg
+    } else {
+        theme.backdrop_srgb
+    };
+    ThemeAnimPalette {
+        active_border_start: theme.active_border_start_srgb,
+        active_border_end: theme.active_border_end_srgb,
+        inactive_border: theme.inactive_border_srgb,
+        urgent_border: theme.urgent_border_srgb,
+        shadow_color: theme.shadow_color_srgb,
+        backdrop,
+    }
+}
+
+/// Persistent per-window visual shader & damage caches preserving stable IDs during idle frames.
+#[derive(Debug, Default)]
+pub struct WindowVisualState {
+    pub border: CachedBorderVisual,
+    pub shadow: CachedShadowVisual,
+    pub blur_ids: CachedBlurElementIds,
+    pub last_snapshot: Option<(ErasedContextId, CachedSurfaceSnapshot)>,
+}
+
+/// Transient closing-window snapshot & animation track rendered cleanly without FBO leaks.
+#[derive(Debug, Clone)]
+pub struct ClosingWindowVisual {
+    pub id: Id,
+    pub commit: CommitCounter,
+    pub workspace: Option<WorkspaceId>,
+    pub context_id: ErasedContextId,
+    pub snapshot: CachedSurfaceSnapshot,
+    pub track: ClosingAnimTrack,
+    pub last_sampled: Option<(LogicalRect, f32)>,
+}
+
 /// Primary window arena record stored exactly once in `SlotMap<WindowId, WindowCore>`.
 pub struct WindowCore {
     pub toplevel: ToplevelSurface,
@@ -315,10 +493,9 @@ pub struct WindowCore {
     pub is_modal_dialog: bool,
     pub pending_fullscreen_request: bool,
     pub is_resizing: bool,
+    pub is_dragging: bool,
     pub render_rect: LogicalRect,
     pub last_acked_size: Option<Size<i32, Logical>>,
-    /// Reusable `[top, bottom, left, right]` solid border buffers with stable damage IDs.
-    pub border_strips: [SolidColorBuffer; 4],
 }
 
 /// Runtime state per active output stored in the primary `SlotMap<OutputId, OutputRuntime>`.
@@ -334,6 +511,18 @@ pub struct OutputRuntime {
     pub render_elements_scratch: Vec<SooprRenderElement<GlesRenderer>>,
     /// Pre-allocated visible-window scratch list reused across frames.
     pub windows_scratch: Vec<PositionedWindow<WindowId>>,
+    /// Pre-allocated outgoing-workspace window scratch list used during `workspace_slide`.
+    pub outgoing_windows_scratch: Vec<PositionedWindow<WindowId>>,
+    /// Per-output pre-allocated Dual Kawase pyramid & Xray wallpaper blur cache + `Smithay#1363` tracker.
+    pub blur_state: OutputBlurState,
+    /// Active workspace switch slide/fade track for this output, if any.
+    pub workspace_anim: Option<WorkspaceSlideTrack>,
+    /// Animated scratchpad backdrop dim opacity (`0.0..=dim_special`).
+    pub special_dim_anim: AnimTrack<f32>,
+    /// `true` during the last rendered frame whenever any track had pending progress.
+    pub has_active_animations: bool,
+    /// Prevents stacking multiple 33 ms animated-wallpaper throttle timers.
+    pub xray_throttle_timer_armed: bool,
 }
 
 /// Core compositor state shared across Wayland protocol handlers and backend ticks.
@@ -357,10 +546,17 @@ pub struct CoreState {
     )]
     pub config_watcher: Option<ConfigWatcher>,
     pub active_theme: ThemeGpuUniforms,
+    pub theme_anim: ThemeColorAnim,
+    pub shaders: ShaderRegistry,
 
     // --- Primary Arena, Subsystem Secondary Tables, & Pure Layout Engine ---
     pub windows: SlotMap<WindowId, WindowCore>,
+    pub anim_tracks: SecondaryMap<WindowId, WindowAnimTrack>,
+    pub window_visuals: SecondaryMap<WindowId, WindowVisualState>,
     pub rule_overrides: SparseSecondaryMap<WindowId, DynamicRuleOverrides>,
+    pub blur_regions: SparseSecondaryMap<WindowId, SmallVec<[Rectangle<i32, Logical>; 8]>>,
+    pub popup_blur_ids: AHashMap<ObjectId, CachedBlurElementIds>,
+    pub closing_windows: Vec<ClosingWindowVisual>,
     pub layout: Layout<WindowId>,
     pub surface_to_window: AHashMap<ObjectId, WindowId>,
     pub tracked_layers: AHashMap<ObjectId, TrackedLayerSurface>,
@@ -434,5 +630,44 @@ mod tests {
             ClientState::MAX_SYNCOBJ_BLOCKERS_PER_CLIENT - 1
         );
         assert!(client.try_acquire_syncobj_blocker_slot());
+    }
+
+    #[test]
+    fn theme_palette_uses_config_background_for_default_dark_and_interpolates_smoothly() {
+        use std::time::Duration;
+
+        use soopr_core::animation::{ClockSource, CubicBezier, MockClock, ThemeColorAnim};
+        use soopr_ipc::ThemeGpuUniforms;
+
+        use super::theme_to_anim_palette;
+
+        let config_bg = [0.07, 0.08, 0.11, 1.0];
+        let default_theme = ThemeGpuUniforms::default();
+        let pal_default = theme_to_anim_palette(&default_theme, config_bg);
+        assert_eq!(pal_default.backdrop, config_bg);
+
+        let custom_theme = ThemeGpuUniforms {
+            theme_name: String::from("mocha-custom"),
+            backdrop_srgb: [0.12, 0.12, 0.18, 1.0],
+            ..default_theme
+        };
+        let pal_custom = theme_to_anim_palette(&custom_theme, config_bg);
+        assert_eq!(pal_custom.backdrop, [0.12, 0.12, 0.18, 1.0]);
+
+        let clock = MockClock::new(Duration::ZERO);
+        let mut anim = ThemeColorAnim::settled(pal_default);
+        anim.retarget(
+            pal_custom,
+            clock.now(),
+            Duration::from_millis(150),
+            CubicBezier::LINEAR,
+        );
+        clock.advance(Duration::from_millis(75));
+        let mid = anim.tick(clock.now());
+        let [mid_r, ..] = mid.backdrop;
+        assert!(mid_r > 0.07 && mid_r < 0.12);
+        clock.advance(Duration::from_millis(75));
+        assert_eq!(anim.tick(clock.now()).backdrop, pal_custom.backdrop);
+        assert!(anim.is_complete_at(clock.now()));
     }
 }

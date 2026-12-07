@@ -24,6 +24,7 @@ use smithay::{
 };
 use soopr_config::SooprConfig;
 use soopr_core::{
+    animation::{AnimTrack, ClockSource},
     geometry::{LogicalRect, OutputScale},
     id::{OutputId, WindowId},
     layout::{Layout, LayoutOp},
@@ -33,8 +34,8 @@ use crate::{
     backend::{Backend, RedrawState},
     protocols::WaylandProtocolStates,
     render::{
-        build_output_render_elements, fallback_presentation_flags, flush_unblocked_clients,
-        init_output_scratch, post_render_output, pre_repaint_output,
+        blur::OutputBlurState, build_output_render_elements, fallback_presentation_flags,
+        flush_unblocked_clients, init_output_scratch, post_render_output, pre_repaint_output,
     },
     state::{OutputRuntime, State},
 };
@@ -137,6 +138,12 @@ pub fn init_winit(
         special_dim_buffer: SolidColorBuffer::default(),
         render_elements_scratch,
         windows_scratch,
+        outgoing_windows_scratch: Vec::with_capacity(24),
+        blur_state: OutputBlurState::default(),
+        workspace_anim: None,
+        special_dim_anim: AnimTrack::settled(0.0),
+        has_active_animations: false,
+        xray_throttle_timer_armed: false,
     });
 
     layout.apply(LayoutOp::AddOutput {
@@ -183,6 +190,7 @@ fn handle_winit_event(state: &mut State, output_id: OutputId, event: WinitEvent)
                     None,
                 );
                 out_rt.output.set_preferred(mode);
+                out_rt.blur_state.mark_xray_dirty();
                 output_logical_rect(&out_rt.output, mode, effective_scale)
             });
 
@@ -240,6 +248,7 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
         return;
     }
 
+    state.core.clock.sync_live();
     let refresh_mhz = state
         .core
         .outputs
@@ -258,13 +267,6 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
     };
     let core = &mut state.core;
 
-    let clear_color = if !core.outputs.get(output_id).is_none_or(|rt| rt.dpms_on) {
-        [0.0, 0.0, 0.0, 1.0]
-    } else if core.active_theme.theme_name == "soopr-default-dark" {
-        core.config.background_color
-    } else {
-        core.active_theme.backdrop_srgb
-    };
     winit_backend.full_redraw = winit_backend.full_redraw.saturating_sub(1);
     let age = if winit_backend.full_redraw > 0 {
         0
@@ -272,8 +274,7 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
         winit_backend.graphics.buffer_age().unwrap_or(0)
     };
 
-    let render_outcome =
-        { build_render_and_submit(winit_backend, core, output_id, age, clear_color) };
+    let render_outcome = { build_render_and_submit(winit_backend, core, output_id, age) };
 
     match core.cursor_status {
         CursorImageStatus::Hidden | CursorImageStatus::Surface(_) => {
@@ -311,6 +312,9 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
             }
             if let Some(out_rt) = core.outputs.get_mut(output_id) {
                 out_rt.redraw_state.mark_waiting_for_vblank();
+                if out_rt.has_active_animations {
+                    out_rt.redraw_state.mark_animation_redraw_needed();
+                }
                 if out_rt.redraw_state.on_vblank() || winit_backend.full_redraw > 0 {
                     winit_backend.graphics.window().request_redraw();
                 }
@@ -320,25 +324,32 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
                 discarded.discarded();
             }
             if let Some(out_rt) = core.outputs.get_mut(output_id) {
-                match core.loop_handle.insert_source(
-                    Timer::from_duration(period),
-                    move |_, (), state| {
-                        let needs_redraw = state
-                            .core
-                            .outputs
-                            .get_mut(output_id)
-                            .is_some_and(|rt| rt.redraw_state.on_vblank());
-                        if needs_redraw && let Backend::Winit(wb) = &mut state.backend {
-                            wb.graphics.window().request_redraw();
+                if out_rt.has_active_animations || winit_backend.full_redraw > 0 {
+                    match core.loop_handle.insert_source(
+                        Timer::from_duration(period),
+                        move |_, (), state| {
+                            let needs_redraw = state
+                                .core
+                                .outputs
+                                .get_mut(output_id)
+                                .is_some_and(|rt| rt.redraw_state.on_vblank());
+                            if needs_redraw && let Backend::Winit(wb) = &mut state.backend {
+                                wb.graphics.window().request_redraw();
+                            }
+                            TimeoutAction::Drop
+                        },
+                    ) {
+                        Ok(token) => {
+                            out_rt.redraw_state.mark_waiting_for_estimated_vblank(token);
+                            out_rt.redraw_state.mark_animation_redraw_needed();
                         }
-                        TimeoutAction::Drop
-                    },
-                ) {
-                    Ok(token) => out_rt.redraw_state.mark_waiting_for_estimated_vblank(token),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Failed to arm estimated VBlank timer");
-                        out_rt.redraw_state = RedrawState::Idle;
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Failed to arm estimated VBlank timer");
+                            out_rt.redraw_state = RedrawState::Idle;
+                        }
                     }
+                } else {
+                    out_rt.redraw_state = RedrawState::Idle;
                 }
             }
         }
@@ -352,12 +363,17 @@ fn build_render_and_submit(
     core: &mut crate::state::CoreState,
     output_id: OutputId,
     age: usize,
-    clear_color: [f32; 4],
 ) -> Option<(
     bool,
     smithay::backend::renderer::element::RenderElementStates,
 )> {
     build_output_render_elements(winit_backend.graphics.renderer(), core, output_id);
+
+    let clear_color = if !core.outputs.get(output_id).is_none_or(|rt| rt.dpms_on) {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        core.theme_anim.backdrop.value_at(core.clock.now())
+    };
 
     let out_rt = core.outputs.get_mut(output_id)?;
     let render_res = {

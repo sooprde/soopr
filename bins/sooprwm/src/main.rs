@@ -31,7 +31,7 @@ use std::{
 
 use ahash::AHashMap;
 use clap::{Parser, ValueEnum};
-use slotmap::{SlotMap, SparseSecondaryMap};
+use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap};
 use smithay::{
     desktop::PopupManager,
     input::pointer::CursorImageStatus,
@@ -49,7 +49,7 @@ use smithay::{
 use soopr_config::{
     ConfigWatchEvent, ConfigWatcher, ValidatedConfig, default_config_path, load_and_validate_config,
 };
-use soopr_core::layout::Layout;
+use soopr_core::{animation::ThemeColorAnim, layout::Layout};
 use soopr_ipc::ThemeGpuUniforms;
 use tracing_subscriber::EnvFilter;
 
@@ -62,7 +62,8 @@ use crate::{
     clock::CompositorClock,
     ipc_server::{IpcServerState, compute_ipc_socket_path},
     protocols::WaylandProtocolStates,
-    state::{ClientState, CoreState, State},
+    render::shaders::ShaderRegistry,
+    state::{ClientState, CoreState, State, theme_to_anim_palette},
     xwayland::{SatelliteConfig, XWaylandSatelliteSupervisor},
 };
 
@@ -371,6 +372,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     };
 
     let autostart_cmds = initial_validated.config.autostart.commands.clone();
+    let initial_theme = ThemeGpuUniforms::default();
+    let initial_palette =
+        theme_to_anim_palette(&initial_theme, initial_validated.config.background_color);
 
     let mut state = State {
         backend,
@@ -387,9 +391,16 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             keymap: initial_validated.keymap,
             active_submap: String::from("default"),
             config_watcher,
-            active_theme: ThemeGpuUniforms::default(),
+            active_theme: initial_theme,
+            theme_anim: ThemeColorAnim::settled(initial_palette),
+            shaders: ShaderRegistry::default(),
             windows: SlotMap::with_key(),
+            anim_tracks: SecondaryMap::new(),
+            window_visuals: SecondaryMap::new(),
             rule_overrides: SparseSecondaryMap::new(),
+            blur_regions: SparseSecondaryMap::new(),
+            popup_blur_ids: AHashMap::new(),
+            closing_windows: Vec::with_capacity(8),
             layout,
             surface_to_window: AHashMap::new(),
             tracked_layers: AHashMap::new(),
@@ -473,8 +484,33 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             .remove_global::<State>(out_rt.global.clone());
     }
 
-    if let Backend::Tty(ref mut tty) = state.backend {
-        tty.shutdown(&state.core.loop_handle, &state.core.display_handle);
+    state.core.closing_windows.clear();
+    state.core.window_visuals.clear();
+
+    match state.backend {
+        Backend::Winit(ref mut wb) => {
+            let renderer = wb.graphics.renderer();
+            for out_rt in state.core.outputs.values_mut() {
+                out_rt.blur_state.destroy_with_renderer(renderer);
+            }
+            state.core.shaders.destroy_context(renderer);
+        }
+        Backend::Tty(ref mut tty) => {
+            if let Ok(mut renderer) = tty.gpus.single_renderer(&tty.render_gpu) {
+                for out_rt in state.core.outputs.values_mut() {
+                    out_rt.blur_state.destroy_with_renderer(renderer.as_mut());
+                }
+                state.core.shaders.destroy_context(renderer.as_mut());
+            }
+            let rnodes: Vec<_> = tty.devices.values().filter_map(|d| d.render_node).collect();
+            for rnode in rnodes {
+                if let Ok(mut renderer) = tty.gpus.single_renderer(&rnode) {
+                    state.core.shaders.destroy_context(renderer.as_mut());
+                }
+            }
+            state.core.shaders.clear_all();
+            tty.shutdown(&state.core.loop_handle, &state.core.display_handle);
+        }
     }
 
     tracing::info!("sooprwm shut down cleanly");

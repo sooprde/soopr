@@ -2,12 +2,21 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use soopr_core::animation::ClockSource;
+
 /// Deterministic compositor clock synchronized once per `calloop` dispatch cycle
 /// so all animation tracks within a single frame observe an identical timestamp.
 #[derive(Debug, Clone)]
 pub struct CompositorClock {
     inner: Rc<Cell<Duration>>,
     mono_origin: Instant,
+}
+
+impl ClockSource for CompositorClock {
+    #[inline]
+    fn now(&self) -> Duration {
+        self.inner.get()
+    }
 }
 
 impl CompositorClock {

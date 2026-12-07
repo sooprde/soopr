@@ -207,11 +207,20 @@ impl Default for ShadowConfig {
     }
 }
 
+fn deserialize_clamped_blur_passes<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = i64::deserialize(deserializer)?;
+    Ok(raw.clamp(1, 8) as u8)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BlurConfig {
     pub enabled: bool,
     pub default_window_mode: BlurMode,
+    #[serde(deserialize_with = "deserialize_clamped_blur_passes")]
     pub passes: u8,
     pub offset: f64,
     pub noise: f32,
@@ -238,6 +247,10 @@ impl Default for BlurConfig {
 pub struct DecorationConfig {
     pub corner_radius: f64,
     pub dim_special: f32,
+    /// Optional override alias for `general.border_width` (`sooprctl config set decoration.border_width ...`).
+    pub border_width: Option<f64>,
+    /// Optional override alias for `general.border_angle_deg`.
+    pub border_angle_deg: Option<f64>,
     pub shadow: ShadowConfig,
     pub blur: BlurConfig,
 }
@@ -247,6 +260,8 @@ impl Default for DecorationConfig {
         Self {
             corner_radius: 10.0,
             dim_special: 0.25,
+            border_width: None,
+            border_angle_deg: None,
             shadow: ShadowConfig::default(),
             blur: BlurConfig::default(),
         }
@@ -701,12 +716,66 @@ impl SooprConfig {
         if !self.general.border_width.is_finite() || self.general.border_width < 0.0 {
             self.general.border_width = 0.0;
         }
+        if !self.general.border_angle_deg.is_finite() {
+            self.general.border_angle_deg = 45.0;
+        }
+        if let Some(ref mut bw) = self.decoration.border_width
+            && (!bw.is_finite() || *bw < 0.0)
+        {
+            *bw = 0.0;
+        }
+        if let Some(ref mut angle) = self.decoration.border_angle_deg
+            && !angle.is_finite()
+        {
+            *angle = 45.0;
+        }
+        if !self.decoration.corner_radius.is_finite() || self.decoration.corner_radius < 0.0 {
+            self.decoration.corner_radius = 0.0;
+        }
+        if !self.decoration.shadow.radius.is_finite() || self.decoration.shadow.radius < 0.0 {
+            self.decoration.shadow.radius = 0.0;
+        }
+        if !self.decoration.shadow.spread.is_finite() {
+            self.decoration.shadow.spread = 0.0;
+        }
+        for v in &mut self.decoration.shadow.offset {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        if !self.decoration.shadow.opacity_active.is_finite() {
+            self.decoration.shadow.opacity_active = 0.45;
+        } else {
+            self.decoration.shadow.opacity_active =
+                self.decoration.shadow.opacity_active.clamp(0.0, 1.0);
+        }
+        if !self.decoration.shadow.opacity_inactive.is_finite() {
+            self.decoration.shadow.opacity_inactive = 0.22;
+        } else {
+            self.decoration.shadow.opacity_inactive =
+                self.decoration.shadow.opacity_inactive.clamp(0.0, 1.0);
+        }
         if !self.dwindle.default_split_ratio.is_finite() {
             self.dwindle.default_split_ratio = 0.50;
         } else {
             self.dwindle.default_split_ratio = self.dwindle.default_split_ratio.clamp(0.10, 0.90);
         }
         self.decoration.blur.passes = self.decoration.blur.passes.clamp(1, 8);
+        if !self.decoration.blur.offset.is_finite() {
+            self.decoration.blur.offset = 3.0;
+        } else {
+            self.decoration.blur.offset = self.decoration.blur.offset.clamp(0.0, 16.0);
+        }
+        if !self.decoration.blur.noise.is_finite() {
+            self.decoration.blur.noise = 0.02;
+        } else {
+            self.decoration.blur.noise = self.decoration.blur.noise.clamp(0.0, 0.5);
+        }
+        if !self.decoration.blur.saturation.is_finite() {
+            self.decoration.blur.saturation = 1.35;
+        } else {
+            self.decoration.blur.saturation = self.decoration.blur.saturation.clamp(0.0, 3.0);
+        }
         if !self.decoration.dim_special.is_finite() {
             self.decoration.dim_special = 0.25;
         } else {
@@ -716,12 +785,30 @@ impl SooprConfig {
         self.input.repeat_rate_hz = self.input.repeat_rate_hz.clamp(1, 200);
     }
 
+    /// Returns effective border width (`decoration.border_width` overrides `general.border_width`).
+    #[inline]
+    #[must_use]
+    pub fn effective_border_width(&self) -> f64 {
+        self.decoration
+            .border_width
+            .unwrap_or(self.general.border_width)
+    }
+
+    /// Returns effective gradient angle (`decoration.border_angle_deg` overrides `general.border_angle_deg`).
+    #[inline]
+    #[must_use]
+    pub fn effective_border_angle_deg(&self) -> f64 {
+        self.decoration
+            .border_angle_deg
+            .unwrap_or(self.general.border_angle_deg)
+    }
+
     #[must_use]
     pub fn to_layout_params(&self) -> LayoutParams {
         LayoutParams {
             gaps_in: self.general.gaps_in,
             gaps_out: self.general.gaps_out,
-            border_width: self.general.border_width,
+            border_width: self.effective_border_width(),
             smart_split: self.dwindle.smart_split,
             preserve_split: self.dwindle.preserve_split,
             default_split_ratio: self.dwindle.default_split_ratio,

@@ -63,6 +63,7 @@ use smithay_drm_extras::{
 };
 use soopr_config::{OutputConfigEntry, OutputModeSelector, OutputTransformSpec, SooprConfig};
 use soopr_core::{
+    animation::{AnimTrack, ClockSource},
     geometry::{LogicalRect, OutputScale},
     id::OutputId,
     layout::LayoutOp,
@@ -77,9 +78,9 @@ use crate::{
         },
     },
     render::{
-        SooprRenderElement, SurfaceDmabufFeedback, build_tty_output_render_elements,
-        create_default_cursor_buffer, fallback_presentation_flags, flush_unblocked_clients,
-        init_output_scratch, post_render_output, pre_repaint_output,
+        SooprRenderElement, SurfaceDmabufFeedback, blur::OutputBlurState,
+        build_tty_output_render_elements, create_default_cursor_buffer, fallback_presentation_flags,
+        flush_unblocked_clients, init_output_scratch, post_render_output, pre_repaint_output,
     },
     state::{OutputRuntime, State},
 };
@@ -555,6 +556,9 @@ pub fn remove_drm_device(state: &mut State, node: DrmNode) {
             lease_state.disable_global::<State>();
         }
         if let Some(rnode) = removed.render_node {
+            if let Ok(mut renderer) = tty.gpus.single_renderer(&rnode) {
+                state.core.shaders.destroy_context(renderer.as_mut());
+            }
             tty.gpus.as_mut().remove_node(&rnode);
         }
         let _ = tty.gpus.cleanup_texture_cache();
@@ -890,6 +894,12 @@ fn connector_connected(
         special_dim_buffer: smithay::backend::renderer::element::solid::SolidColorBuffer::default(),
         render_elements_scratch,
         windows_scratch,
+        outgoing_windows_scratch: Vec::with_capacity(24),
+        blur_state: OutputBlurState::default(),
+        workspace_anim: None,
+        special_dim_anim: AnimTrack::settled(0.0),
+        has_active_animations: false,
+        xray_throttle_timer_armed: false,
     });
 
     let scale_milli = (effective_scale * 1_000.0).round() as u32;
@@ -1025,15 +1035,24 @@ fn connector_disconnected(
         return;
     };
     let output_id = surf_data.output_id;
+    let surf_render_node = surf_data.render_node;
     drop(surf_data);
 
-    // 3. Deterministically close all `wlr-layer-shell` surfaces on this output (`01_ARCHITECTURE.md` §4.2 item 1)
-    // and remove `OutputRuntime` + schedule 5-second delayed `wl_output` global destruction (item 2).
+    // 3. Deterministically close all `wlr-layer-shell` surfaces on this output (`01_ARCHITECTURE.md` §4.2 item 1),
+    // release pre-allocated blur FBOs cleanly (0 VRAM leak), remove `OutputRuntime`, and schedule 5-second delayed `wl_output` global destruction (item 2).
     if let Some(mut removed_rt) = state.core.outputs.remove(output_id) {
         let out_name = removed_rt.output.name();
         removed_rt
             .redraw_state
             .reset_to_idle(&state.core.loop_handle);
+        if let Backend::Tty(ref mut tty) = state.backend {
+            let rnode = surf_render_node.unwrap_or(tty.render_gpu);
+            if let Ok(mut renderer) = tty.gpus.single_renderer(&rnode) {
+                removed_rt.blur_state.destroy_with_renderer(renderer.as_mut());
+            } else if let Ok(mut renderer) = tty.gpus.single_renderer(&tty.render_gpu) {
+                removed_rt.blur_state.destroy_with_renderer(renderer.as_mut());
+            }
+        }
         state.cleanup_layers_for_output(&removed_rt.output);
 
         let global = removed_rt.global;
@@ -1234,6 +1253,7 @@ fn apply_drm_mode_on_output(
             .change_current_state(Some(wl_mode), None, None, None);
         if mode_changed {
             out_rt.damage_tracker = OutputDamageTracker::from_output(&out_rt.output);
+            out_rt.blur_state.mark_xray_dirty();
         }
         (
             compute_output_logical_rect(&out_rt.output, wl_mode, frac),
@@ -1278,6 +1298,7 @@ pub fn schedule_tty_redraw(state: &mut State, output_id: OutputId) {
 
 /// Executes a single per-output KMS render + atomic page-flip submission (`01_ARCHITECTURE.md` §3.4).
 pub fn render_tty_output(state: &mut State, output_id: OutputId) {
+    state.core.clock.sync_live();
     let Some((refresh_mhz, dpms_on, is_queued, out_name)) =
         state.core.outputs.get(output_id).map(|rt| {
             let mhz = rt.output.current_mode().map_or(60_000_u64, |m| {
@@ -1333,11 +1354,6 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
     };
 
     let core = &mut state.core;
-    let clear_color = if core.active_theme.theme_name == "soopr-default-dark" {
-        core.config.background_color
-    } else {
-        core.active_theme.backdrop_srgb
-    };
     let vrr_policy = core.config.general.vrr;
     let disable_scanout = tty.disable_direct_scanout;
     let render_gpu = tty.render_gpu;
@@ -1381,6 +1397,8 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
         Some(&surf.cursor_buffer),
         &mut elements,
     );
+
+    let clear_color = core.theme_anim.backdrop.value_at(core.clock.now());
 
     let desired_vrr = evaluate_desired_vrr(vrr_policy, scene_state);
     let connector_handle = surf.connector;
@@ -1458,10 +1476,18 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
                         tty.ignore_bogus_vblank = false;
                         if let Some(rt) = core.outputs.get_mut(output_id) {
                             rt.redraw_state.mark_waiting_for_vblank();
+                            if rt.has_active_animations {
+                                rt.redraw_state.mark_animation_redraw_needed();
+                            }
                         }
                     }
                     Err(FrameError::EmptyFrame) => {
                         arm_estimated_vblank_timer(core, output_id, period);
+                        if let Some(rt) = core.outputs.get_mut(output_id)
+                            && rt.has_active_animations
+                        {
+                            rt.redraw_state.mark_animation_redraw_needed();
+                        }
                     }
                     Err(err) => {
                         handle_kms_submit_error(
@@ -1479,6 +1505,11 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
                     discarded.discarded();
                 }
                 arm_estimated_vblank_timer(core, output_id, period);
+                if let Some(rt) = core.outputs.get_mut(output_id)
+                    && rt.has_active_animations
+                {
+                    rt.redraw_state.mark_animation_redraw_needed();
+                }
             }
 
             flush_unblocked_clients(state, unblocked_clients);

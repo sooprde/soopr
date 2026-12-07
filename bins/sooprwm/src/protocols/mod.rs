@@ -18,6 +18,7 @@ use smithay::{
     reexports::wayland_server::{DisplayHandle, protocol::wl_output::WlOutput},
     wayland::{
         alpha_modifier::AlphaModifierState,
+        background_effect::BackgroundEffectState,
         commit_timing::CommitTimingManagerState,
         compositor::CompositorState,
         cursor_shape::CursorShapeManagerState,
@@ -141,6 +142,11 @@ pub struct WaylandProtocolStates {
     pub alpha_modifier_state: AlphaModifierState,
     #[expect(
         dead_code,
+        reason = "Keeps ext_background_effect_manager_v1 global alive for Display lifetime"
+    )]
+    pub background_effect_state: BackgroundEffectState,
+    #[expect(
+        dead_code,
         reason = "Keeps wp_cursor_shape_manager_v1 (v2) global alive for Display lifetime"
     )]
     pub cursor_shape_state: CursorShapeManagerState,
@@ -253,6 +259,7 @@ impl WaylandProtocolStates {
         let fractional_scale_state = FractionalScaleManagerState::new::<State>(display_handle);
         let single_pixel_buffer_state = SinglePixelBufferState::new::<State>(display_handle);
         let alpha_modifier_state = AlphaModifierState::new::<State>(display_handle);
+        let background_effect_state = BackgroundEffectState::new::<State>(display_handle);
         let cursor_shape_state = CursorShapeManagerState::new::<State>(display_handle);
 
         let mut seat_state = SeatState::<State>::new();
@@ -346,6 +353,7 @@ impl WaylandProtocolStates {
                 fractional_scale_state,
                 single_pixel_buffer_state,
                 alpha_modifier_state,
+                background_effect_state,
                 cursor_shape_state,
                 seat_state,
                 tablet_manager_state,

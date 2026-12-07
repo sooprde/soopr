@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use smithay::{
-    backend::renderer::element::solid::SolidColorBuffer,
+    backend::renderer::utils::CommitCounter,
     desktop::{
         PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
         find_popup_root_surface, get_popup_toplevel_coords,
@@ -38,6 +38,7 @@ use smithay::{
     },
 };
 use soopr_core::{
+    animation::{ClockSource, ClosingAnimTrack, CubicBezier, PopinStyle, WindowAnimTrack},
     geometry::{LogicalRect, ResizeEdge, SizeConstraints},
     id::{WindowId, WorkspaceId},
     layout::{ElementInfo, LayoutOp, TargetMode, WindowPlacement, WorkspaceTarget},
@@ -46,8 +47,11 @@ use soopr_core::{
 
 use crate::{
     input::KeyboardFocusTarget,
-    protocols::layer::main_layer_surface_logical_rect,
-    state::{State, WindowCore, WindowMode},
+    protocols::{
+        compositor::resolve_surface_blur_region, layer::main_layer_surface_logical_rect,
+    },
+    render::rounded::next_closing_element_id,
+    state::{ClosingWindowVisual, State, WindowCore, WindowMode},
 };
 
 /// Maximum age (`10 seconds`) accepted for `xdg-activation-v1` tokens (`01_ARCHITECTURE.md` §5.2).
@@ -82,9 +86,9 @@ impl XdgShellHandler for State {
             is_modal_dialog: false,
             pending_fullscreen_request: false,
             is_resizing: false,
+            is_dragging: false,
             render_rect: LogicalRect::default(),
             last_acked_size: None,
-            border_strips: std::array::from_fn(|_| SolidColorBuffer::default()),
         });
         self.core.surface_to_window.insert(surface_id, win_id);
 
@@ -106,7 +110,18 @@ impl XdgShellHandler for State {
                 .foreign_toplevel_list_state
                 .remove_toplevel(ft_handle);
         }
-        let was_mapped = removed_win.is_some_and(|w| w.is_mapped);
+        let was_mapped = removed_win.as_ref().is_some_and(|w| w.is_mapped);
+        let (last_rect, last_mode, last_ws) = removed_win.map_or(
+            (LogicalRect::default(), WindowMode::Tiled, None),
+            |w| (w.render_rect, w.mode, w.workspace),
+        );
+
+        self.cleanup_window_visuals_and_spawn_closing(
+            win_id, was_mapped, last_rect, last_mode, last_ws,
+        );
+        if self.core.popup_blur_ids.len() > 64 {
+            self.core.popup_blur_ids.clear();
+        }
 
         self.core.popups.cleanup();
         self.core.reap_children();
@@ -140,7 +155,7 @@ impl XdgShellHandler for State {
                 self.core.rule_overrides.insert(win_id, dyn_rules);
             }
             self.core.ipc.mark_window_changed(win_id);
-            self.schedule_all_outputs_redraw();
+            self.sync_layout_and_focus();
         }
     }
 
@@ -163,7 +178,7 @@ impl XdgShellHandler for State {
                 self.core.rule_overrides.insert(win_id, dyn_rules);
             }
             self.core.ipc.mark_window_changed(win_id);
-            self.schedule_all_outputs_redraw();
+            self.sync_layout_and_focus();
         }
     }
 
@@ -507,7 +522,7 @@ impl XdgActivationHandler for State {
                 "Marked off-workspace window urgent via xdg_activation_v1"
             );
             self.sync_ext_workspaces();
-            self.schedule_all_outputs_redraw();
+            self.sync_layout_and_focus();
         }
     }
 }
@@ -579,7 +594,7 @@ impl XdgSystemBellHandler for State {
             win.is_urgent = true;
             self.core.ipc.mark_window_urgency(win_id, true);
             self.sync_ext_workspaces();
-            self.schedule_all_outputs_redraw();
+            self.sync_layout_and_focus();
         }
     }
 }
@@ -641,11 +656,35 @@ impl State {
 
         match committed_state_size {
             Some(acked_size) => {
+                self.core.clock.sync_live();
                 let dyn_rules = self.core.rules.evaluate_dynamic(&app_id, &title);
                 if dyn_rules == DynamicRuleOverrides::default() {
                     self.core.rule_overrides.remove(win_id);
                 } else {
                     self.core.rule_overrides.insert(win_id, dyn_rules);
+                }
+
+                let surface_bounds = compositor::with_states(toplevel.wl_surface(), |states| {
+                    let mut guard = states.cached_state.get::<SurfaceCachedState>();
+                    guard.current().geometry.map(|g| {
+                        Rectangle::new(
+                            (0, 0).into(),
+                            (
+                                g.loc.x.saturating_add(g.size.w).max(1),
+                                g.loc.y.saturating_add(g.size.h).max(1),
+                            )
+                                .into(),
+                        )
+                    })
+                })
+                .or_else(|| acked_size.map(|s| Rectangle::new((0, 0).into(), s)))
+                .unwrap_or_else(|| Rectangle::new((0, 0).into(), (8192, 8192).into()));
+                if let Some(rects) =
+                    resolve_surface_blur_region(toplevel.wl_surface(), surface_bounds)
+                {
+                    self.core.blur_regions.insert(win_id, rects);
+                } else {
+                    self.core.blur_regions.remove(win_id);
                 }
 
                 if let Some(win) = self.core.windows.get_mut(win_id) {
@@ -761,7 +800,13 @@ impl State {
             }
             None => {
                 if was_mapped {
+                    let mut last_rect = LogicalRect::default();
+                    let mut last_mode = WindowMode::Tiled;
+                    let mut last_ws = None;
                     let removed_ft = self.core.windows.get_mut(win_id).and_then(|win| {
+                        last_rect = win.render_rect;
+                        last_mode = win.mode;
+                        last_ws = win.workspace;
                         win.is_mapped = false;
                         win.last_acked_size = None;
                         win.foreign_toplevel_handle.take()
@@ -772,6 +817,9 @@ impl State {
                             .foreign_toplevel_list_state
                             .remove_toplevel(&ft);
                     }
+                    self.cleanup_window_visuals_and_spawn_closing(
+                        win_id, true, last_rect, last_mode, last_ws,
+                    );
                     self.core.ipc.mark_window_closed(win_id);
                     self.core
                         .layout
@@ -902,36 +950,104 @@ impl State {
             }
         }
 
+        self.core.clock.sync_live();
+        let now = self.core.clock.now();
+        let anims_cfg = &self.core.config.animations;
+        let anims_enabled = anims_cfg.enabled;
+        let open_dur = Duration::from_millis(u64::from(anims_cfg.window_open.duration_ms));
+        let open_curve = CubicBezier::from_name_or_map(&anims_cfg.window_open.curve, &anims_cfg.curves);
+        let open_style = PopinStyle::parse(anims_cfg.window_open.style.as_deref());
+        let move_dur = Duration::from_millis(u64::from(anims_cfg.window_move.duration_ms));
+        let move_curve = CubicBezier::from_name_or_map(&anims_cfg.window_move.curve, &anims_cfg.curves);
+        let fade_dur = Duration::from_millis(u64::from(anims_cfg.fade.duration_ms));
+        let fade_curve = CubicBezier::from_name_or_map(&anims_cfg.fade.curve, &anims_cfg.curves);
+
         for (_out_id, item) in all_active {
+            let effective_focused = item.is_focused && self.core.focused_on_demand_layer.is_none();
+            let (target_opacity, border_start, border_end) =
+                self.resolve_window_target_visuals(item.window, effective_focused);
+
             let mut geo_changed = false;
-            {
-                let Some(win) = self.core.windows.get_mut(item.window) else {
-                    continue;
+            let Some((prev_mode, is_resizing, is_dragging)) =
+                self.core.windows.get_mut(item.window).map(|win| {
+                    let prev_mode = win.mode;
+                    let next_mode = WindowMode::from(item.placement);
+                    if win.render_rect != item.render_rect || win.mode != next_mode {
+                        geo_changed = true;
+                    }
+                    win.render_rect = item.render_rect;
+                    win.mode = next_mode;
+                    let is_resizing = win.is_resizing;
+                    let is_dragging = win.is_dragging;
+
+                    let desired_size = Size::from(item.configure_size);
+                    win.toplevel.with_pending_state(|pending| {
+                        pending.size = Some(desired_size);
+                        pending.decoration_mode = Some(DecorationMode::ServerSide);
+                        apply_xdg_placement_states(
+                            pending,
+                            item.placement,
+                            effective_focused,
+                            is_resizing,
+                        );
+                    });
+
+                    if win.toplevel.is_initial_configure_sent() {
+                        let _ = win.toplevel.send_pending_configure();
+                    }
+                    (prev_mode, is_resizing, is_dragging)
+                })
+            else {
+                continue;
+            };
+
+            let next_mode = WindowMode::from(item.placement);
+            let is_fullscreen = matches!(next_mode, WindowMode::Fullscreen { .. });
+            let was_fullscreen = matches!(prev_mode, WindowMode::Fullscreen { .. });
+
+            if let Some(track) = self.core.anim_tracks.get_mut(item.window) {
+                if !anims_enabled || is_fullscreen || was_fullscreen {
+                    track.snap_all(item.render_rect, target_opacity, border_start, border_end);
+                } else {
+                    if is_resizing || is_dragging || move_dur.is_zero() {
+                        track.snap_rect(item.render_rect);
+                    } else {
+                        track.retarget_rect(item.render_rect, now, move_dur, move_curve);
+                    }
+                    if fade_dur.is_zero() {
+                        track.opacity.snap_to(target_opacity);
+                        track.border_start.snap_to(border_start);
+                        track.border_end.snap_to(border_end);
+                    } else {
+                        track.retarget_opacity(target_opacity, now, fade_dur, fade_curve);
+                        track.retarget_border(border_start, border_end, now, fade_dur, fade_curve);
+                    }
+                }
+            } else {
+                let new_track = if !anims_enabled || is_fullscreen {
+                    WindowAnimTrack::settled(
+                        item.render_rect,
+                        target_opacity,
+                        border_start,
+                        border_end,
+                    )
+                } else {
+                    WindowAnimTrack::new_open(
+                        item.render_rect,
+                        target_opacity,
+                        border_start,
+                        border_end,
+                        now,
+                        open_dur,
+                        open_curve,
+                        open_style,
+                        fade_dur,
+                        fade_curve,
+                    )
                 };
-                let next_mode = WindowMode::from(item.placement);
-                if win.render_rect != item.render_rect || win.mode != next_mode {
-                    geo_changed = true;
-                }
-                win.render_rect = item.render_rect;
-                win.mode = next_mode;
-                let is_resizing = win.is_resizing;
-
-                let desired_size = Size::from(item.configure_size);
-                win.toplevel.with_pending_state(|pending| {
-                    pending.size = Some(desired_size);
-                    pending.decoration_mode = Some(DecorationMode::ServerSide);
-                    apply_xdg_placement_states(
-                        pending,
-                        item.placement,
-                        item.is_focused && self.core.focused_on_demand_layer.is_none(),
-                        is_resizing,
-                    );
-                });
-
-                if win.toplevel.is_initial_configure_sent() {
-                    let _ = win.toplevel.send_pending_configure();
-                }
+                self.core.anim_tracks.insert(item.window, new_track);
             }
+
             if geo_changed {
                 self.core.ipc.mark_window_changed(item.window);
             }
@@ -948,6 +1064,103 @@ impl State {
         self.sync_ext_workspaces();
 
         self.schedule_all_outputs_redraw();
+    }
+
+    fn resolve_window_target_visuals(
+        &self,
+        win_id: WindowId,
+        is_focused: bool,
+    ) -> (f32, [f32; 4], [f32; 4]) {
+        let dyn_rule = self
+            .core
+            .rule_overrides
+            .get(win_id)
+            .copied()
+            .unwrap_or_default();
+        let target_opacity = if let Some(pair) = dyn_rule.opacity {
+            if is_focused {
+                pair.active
+            } else {
+                pair.inactive
+            }
+        } else {
+            1.0_f32
+        };
+        let is_urgent = self.core.windows.get(win_id).is_some_and(|w| w.is_urgent);
+        let (border_start, border_end) = if is_urgent {
+            let u = self.core.theme_anim.urgent_border.target();
+            (u, u)
+        } else if let Some(override_col) = dyn_rule.border_color {
+            (override_col, override_col)
+        } else if is_focused {
+            (
+                self.core.theme_anim.active_border_start.target(),
+                self.core.theme_anim.active_border_end.target(),
+            )
+        } else {
+            let inact = self.core.theme_anim.inactive_border.target();
+            (inact, inact)
+        };
+        (target_opacity, border_start, border_end)
+    }
+
+    fn cleanup_window_visuals_and_spawn_closing(
+        &mut self,
+        win_id: WindowId,
+        was_mapped: bool,
+        last_rect: LogicalRect,
+        last_mode: WindowMode,
+        last_ws: Option<WorkspaceId>,
+    ) {
+        self.core.blur_regions.remove(win_id);
+        let removed_track = self.core.anim_tracks.remove(win_id);
+        let removed_visual = self.core.window_visuals.remove(win_id);
+
+        if !was_mapped || matches!(last_mode, WindowMode::Fullscreen { .. }) {
+            return;
+        }
+        let anims = &self.core.config.animations;
+        let close_dur = Duration::from_millis(u64::from(anims.window_close.duration_ms));
+        if !anims.enabled || close_dur.is_zero() {
+            return;
+        }
+
+        let Some(vis) = removed_visual else {
+            return;
+        };
+        let Some((ctx_id, snapshot)) = vis.last_snapshot else {
+            return;
+        };
+
+        self.core.clock.sync_live();
+        let now = self.core.clock.now();
+        let start_rect = removed_track.map_or(last_rect, |t| t.rect.value_at(now));
+        let start_opacity = removed_track.map_or(1.0, |t| t.opacity.value_at(now));
+        if start_rect.width < 1.0 || start_rect.height < 1.0 || start_opacity <= 0.001 {
+            return;
+        }
+
+        let close_curve = CubicBezier::from_name_or_map(&anims.window_close.curve, &anims.curves);
+        let close_style = PopinStyle::parse(anims.window_close.style.as_deref());
+        if self.core.closing_windows.len() >= 32 {
+            self.core.closing_windows.remove(0);
+        }
+        self.core.closing_windows.push(ClosingWindowVisual {
+            id: next_closing_element_id(),
+            commit: CommitCounter::default(),
+            workspace: last_ws,
+            context_id: ctx_id,
+            snapshot,
+            track: ClosingAnimTrack::new(
+                start_rect,
+                start_opacity,
+                now,
+                close_dur,
+                close_curve,
+                close_style,
+            ),
+            last_sampled: None,
+        });
     }
 
     /// Constrains an `xdg_popup` within the logical bounds of its parent window's or layer-shell

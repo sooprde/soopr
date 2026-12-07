@@ -888,37 +888,31 @@ impl State {
             }
             BindAction::Workspace(index) => {
                 self.core.focused_on_demand_layer = None;
-                self.core.layout.apply(LayoutOp::SwitchWorkspace {
+                self.apply_workspace_layout_op_animated(LayoutOp::SwitchWorkspace {
                     output: None,
                     index,
                 });
-                self.sync_layout_and_focus();
             }
             BindAction::MoveToWorkspace { index, follow } => {
                 if let Some(win_id) = self.core.focused_window {
-                    self.core.layout.apply(LayoutOp::MoveWindowToWorkspace {
+                    self.apply_workspace_layout_op_animated(LayoutOp::MoveWindowToWorkspace {
                         window: win_id,
                         target: WorkspaceTarget::Number(index),
                         follow,
                     });
-                    self.sync_layout_and_focus();
                 }
             }
             BindAction::ToggleSpecial(name) => {
                 self.core.focused_on_demand_layer = None;
-                self.core
-                    .layout
-                    .apply(LayoutOp::ToggleSpecialWorkspace { name });
-                self.sync_layout_and_focus();
+                self.apply_workspace_layout_op_animated(LayoutOp::ToggleSpecialWorkspace { name });
             }
             BindAction::MoveToSpecial { name, follow } => {
                 if let Some(win_id) = self.core.focused_window {
-                    self.core.layout.apply(LayoutOp::MoveWindowToWorkspace {
+                    self.apply_workspace_layout_op_animated(LayoutOp::MoveWindowToWorkspace {
                         window: win_id,
                         target: WorkspaceTarget::Special(name),
                         follow,
                     });
-                    self.sync_layout_and_focus();
                 }
             }
             BindAction::Submap(new_submap) => {

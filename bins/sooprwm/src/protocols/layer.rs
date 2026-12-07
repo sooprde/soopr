@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 
 use smithay::{
     backend::renderer::{
@@ -12,9 +12,12 @@ use smithay::{
         LayerSurface as DesktopLayerSurface, PopupKind, WindowSurfaceType, layer_map_for_output,
     },
     output::Output,
-    reexports::wayland_server::{
-        Resource,
-        protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+    reexports::{
+        calloop::timer::{TimeoutAction, Timer},
+        wayland_server::{
+            Resource,
+            protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+        },
     },
     utils::{
         Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
@@ -32,12 +35,18 @@ use smithay::{
     },
 };
 use soopr_core::{
+    animation::ClockSource,
     geometry::LogicalRect,
     id::OutputId,
     layout::{LayoutOp, WindowPlacement},
 };
 
-use crate::{backend::Backend, input::KeyboardFocusTarget, state::State};
+use crate::{
+    backend::Backend,
+    input::KeyboardFocusTarget,
+    render::blur::{CachedBlurElementIds, XrayRebuildPolicy},
+    state::State,
+};
 
 /// Per-layer-surface tracking record stored in `CoreState::tracked_layers` (keyed by `wl_surface` `ObjectId`).
 #[derive(Debug, Clone)]
@@ -46,6 +55,7 @@ pub struct TrackedLayerSurface {
     pub output: Output,
     pub initial_configure_sent: bool,
     pub is_mapped: bool,
+    pub blur_ids: CachedBlurElementIds,
 }
 
 /// Fast-path GPU-uploaded texture for `Layer::Background` `wl_shm` surfaces (`awww` optimization,
@@ -119,6 +129,7 @@ impl WlrLayerShellHandler for State {
                 output,
                 initial_configure_sent: false,
                 is_mapped: false,
+                blur_ids: CachedBlurElementIds::default(),
             },
         );
 
@@ -167,12 +178,64 @@ impl WlrLayerShellHandler for State {
         };
 
         self.core.popups.cleanup();
+        if tracked.desktop_layer.layer() == WlrLayer::Background {
+            self.notify_background_layer_changed(&tracked.output);
+        }
         self.sync_output_exclusive_zone(&tracked.output, non_excl_zone);
         self.sync_layout_and_focus();
     }
 }
 
 impl State {
+    /// Marks `output`'s Xray wallpaper blur cache dirty and arms a single non-stacking `34 ms`
+    /// coalesce timer when animated wallpaper throttling (`throttle-30fps`) skips an intermediate frame.
+    pub fn notify_background_layer_changed(&mut self, output: &Output) {
+        self.core.clock.sync_live();
+        let now = self.core.clock.now();
+        let policy_str = self
+            .core
+            .config
+            .decoration
+            .blur
+            .xray_animated_policy
+            .clone();
+
+        let mut matched_oid = None;
+        let mut need_timer = false;
+        for (oid, out_rt) in &mut self.core.outputs {
+            if out_rt.output == *output {
+                out_rt.blur_state.on_background_commit(now);
+                if matches!(
+                    out_rt.blur_state.detector.evaluate_policy(now, &policy_str),
+                    XrayRebuildPolicy::SkipThrottled
+                ) && !out_rt.xray_throttle_timer_armed
+                {
+                    out_rt.xray_throttle_timer_armed = true;
+                    need_timer = true;
+                    matched_oid = Some(oid);
+                }
+                break;
+            }
+        }
+
+        if need_timer && let Some(out_id) = matched_oid {
+            let _ = self.core.loop_handle.insert_source(
+                Timer::from_duration(Duration::from_millis(34)),
+                move |_, (), state| {
+                    let should_redraw = if let Some(rt) = state.core.outputs.get_mut(out_id) {
+                        rt.xray_throttle_timer_armed = false;
+                        rt.blur_state.xray_dirty
+                    } else {
+                        false
+                    };
+                    if should_redraw {
+                        state.schedule_output_redraw(out_id);
+                    }
+                    TimeoutAction::Drop
+                },
+            );
+        }
+    }
     /// Intercepts `wl_shm` commits on `Layer::Background` surfaces (`awww-daemon`), immediately
     /// uploading pixel data into VRAM and firing `wl_buffer.release()` on the spot
     /// so `awww` releases its `~19 MB` shared memory pool immediately (`01_ARCHITECTURE.md` §4.3).
@@ -286,6 +349,10 @@ impl State {
         {
             // Contract (`02_WM_SPEC.md` §3.2 & M3a): Auto-focus `OnDemand` surface when newly mapped!
             self.core.focused_on_demand_layer = Some(desktop_layer);
+        }
+
+        if desktop_layer.layer() == WlrLayer::Background {
+            self.notify_background_layer_changed(&output);
         }
 
         self.sync_output_exclusive_zone(&output, non_excl_zone);
