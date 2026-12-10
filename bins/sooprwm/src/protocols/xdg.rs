@@ -38,7 +38,7 @@ use smithay::{
     },
 };
 use soopr_core::{
-    animation::{ClockSource, ClosingAnimTrack, CubicBezier, PopinStyle, WindowAnimTrack},
+    animation::{ClosingAnimTrack, CubicBezier, PopinStyle, WindowAnimTrack},
     geometry::{LogicalRect, ResizeEdge, SizeConstraints},
     id::{WindowId, WorkspaceId},
     layout::{ElementInfo, LayoutOp, TargetMode, WindowPlacement, WorkspaceTarget},
@@ -123,6 +123,7 @@ impl XdgShellHandler for State {
             self.core.popup_blur_ids.clear();
         }
 
+        self.stop_capture_sessions_for_window(win_id);
         self.core.popups.cleanup();
         self.core.reap_children();
 
@@ -132,6 +133,8 @@ impl XdgShellHandler for State {
                 .layout
                 .apply(LayoutOp::RemoveWindow { window: win_id });
             self.sync_layout_and_focus();
+        } else {
+            self.refresh_idle_inhibition();
         }
         tracing::debug!(?win_id, was_mapped, "Cleaned up destroyed xdg_toplevel");
     }
@@ -217,6 +220,34 @@ impl XdgShellHandler for State {
         let Ok(root_surface) = find_popup_root_surface(&kind) else {
             return;
         };
+        if self.is_session_locked() {
+            let lock_target = self.core.outputs.values().find_map(|rt| {
+                let ls = rt.lock_surface.as_ref()?;
+                (ls.alive() && ls.wl_surface() == &root_surface)
+                    .then(|| KeyboardFocusTarget::Lock(ls.clone()))
+            });
+            let Some(root_target) = lock_target else {
+                // Reject popup grabs from background unlocked clients while session is locked!
+                return;
+            };
+            if let Ok(mut grab) = self
+                .core
+                .popups
+                .grab_popup(root_target, kind, &seat, serial)
+                && let Some(keyboard) = seat.get_keyboard()
+            {
+                if keyboard.is_grabbed()
+                    && !(keyboard.has_grab(serial)
+                        || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
+                {
+                    grab.ungrab(PopupUngrabStrategy::All);
+                    return;
+                }
+                keyboard.set_focus(self, grab.current_grab(), serial);
+                keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+            }
+            return;
+        }
         let root_target = if let Some(&win_id) = self.core.surface_to_window.get(&root_surface.id())
         {
             self.core
@@ -498,6 +529,18 @@ impl XdgActivationHandler for State {
             return;
         }
 
+        // Never allow `xdg_activation_v1` to steal focus while `ext-session-lock-v1` is active!
+        if self.is_session_locked() {
+            if let Some(win) = self.core.windows.get_mut(win_id)
+                && !win.is_urgent
+            {
+                win.is_urgent = true;
+                self.core.ipc.mark_window_urgency(win_id, true);
+                self.sync_ext_workspaces();
+            }
+            return;
+        }
+
         if self.core.layout.is_window_on_visible_workspace(&win_id) {
             if let Some(win) = self.core.windows.get_mut(win_id)
                 && win.is_urgent
@@ -711,6 +754,7 @@ impl State {
                         .protocols
                         .foreign_toplevel_list_state
                         .new_toplevel::<Self>(title.clone(), app_id.clone());
+                    ft_handle.user_data().insert_if_missing(|| win_id);
 
                     let static_outcome = self.core.rules.evaluate_static(&app_id, &title);
                     let target_ws = self.resolve_rule_target_workspace(
@@ -793,8 +837,11 @@ impl State {
                     }
                     self.core.ipc.mark_window_changed(win_id);
                     self.core.ipc.mark_workspaces_dirty();
+                    self.notify_window_capture_damage(win_id);
                     self.sync_layout_and_focus();
                 } else {
+                    self.notify_window_capture_damage(win_id);
+                    self.refresh_idle_inhibition();
                     self.schedule_all_outputs_redraw();
                 }
             }
@@ -817,6 +864,7 @@ impl State {
                             .foreign_toplevel_list_state
                             .remove_toplevel(&ft);
                     }
+                    self.stop_capture_sessions_for_window(win_id);
                     self.cleanup_window_visuals_and_spawn_closing(
                         win_id, true, last_rect, last_mode, last_ws,
                     );
@@ -1062,6 +1110,7 @@ impl State {
         }
         self.core.focused_window = new_focus;
         self.sync_ext_workspaces();
+        self.refresh_idle_inhibition();
 
         self.schedule_all_outputs_redraw();
     }

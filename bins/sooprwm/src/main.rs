@@ -61,7 +61,11 @@ use crate::{
     },
     clock::CompositorClock,
     ipc_server::{IpcServerState, compute_ipc_socket_path},
-    protocols::WaylandProtocolStates,
+    protocols::{
+        WaylandProtocolStates,
+        capture::CaptureRuntimeState,
+        session::{IdleRuntimeState, SessionLockRuntimeState},
+    },
     render::shaders::ShaderRegistry,
     state::{ClientState, CoreState, State, theme_to_anim_palette},
     xwayland::{SatelliteConfig, XWaylandSatelliteSupervisor},
@@ -347,7 +351,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     let _ = &mut xwayland_satellite;
 
     let (mut protocols, initialized_seat) =
-        WaylandProtocolStates::new(&display_handle, &initial_validated.config.input)?;
+        WaylandProtocolStates::new(&display_handle, &loop_handle, &initial_validated.config.input)?;
     let ipc_socket_path = compute_ipc_socket_path(&wayland_socket_name);
     let ipc = IpcServerState::bind_and_register(ipc_socket_path, &loop_handle)?;
     let mut outputs = SlotMap::with_key();
@@ -421,6 +425,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             active_shortcut_inhibitor: None,
             spawned_children: Vec::new(),
             outputs,
+            session_lock: SessionLockRuntimeState::default(),
+            idle: IdleRuntimeState::default(),
+            capture: CaptureRuntimeState::default(),
             xwayland_satellite,
             ipc,
             protocols,
@@ -511,6 +518,8 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             state.core.shaders.clear_all();
             tty.shutdown(&state.core.loop_handle, &state.core.display_handle);
         }
+        #[cfg(test)]
+        Backend::Headless => {}
     }
 
     tracing::info!("sooprwm shut down cleanly");

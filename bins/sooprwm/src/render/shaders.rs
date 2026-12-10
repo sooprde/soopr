@@ -542,6 +542,10 @@ void main() {
 pub trait GlesRenderBackend: Renderer + ImportAll + ImportMem {
     fn as_gles_renderer(&mut self) -> &mut GlesRenderer;
     fn gles_context_id(&self) -> ErasedContextId;
+    #[expect(
+        dead_code,
+        reason = "Trait hook for mapping GlesError to backend-specific Renderer::Error"
+    )]
     fn map_gles_error(err: GlesError) -> Self::Error;
     fn extract_gles_texture(&self, tex: &Self::TextureId) -> Option<GlesTexture>;
     fn with_gles_frame<T>(

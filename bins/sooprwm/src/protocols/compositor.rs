@@ -174,6 +174,10 @@ impl CompositorHandler for State {
 
         self.core.popups.commit(surface);
 
+        if self.handle_lock_surface_commit(surface) {
+            return;
+        }
+
         if let Some(&win_id) = self.core.surface_to_window.get(&surface.id()) {
             self.handle_toplevel_commit(win_id);
             return;
@@ -181,6 +185,7 @@ impl CompositorHandler for State {
 
         if self.core.tracked_layers.contains_key(&surface.id()) {
             self.handle_layer_surface_commit(surface);
+            self.refresh_idle_inhibition();
             return;
         }
 
@@ -193,11 +198,13 @@ impl CompositorHandler for State {
                     tracing::warn!(error = %err, "Failed to send initial xdg_popup configure");
                 }
             }
+            self.refresh_idle_inhibition();
             self.schedule_all_outputs_redraw();
             return;
         }
 
         // Unsynchronized subsurface, custom cursor surface, or DnD icon commit.
+        self.refresh_idle_inhibition();
         self.schedule_all_outputs_redraw();
     }
 }
@@ -238,6 +245,8 @@ impl DmabufHandler for State {
                 }
                 ok
             }
+            #[cfg(test)]
+            Backend::Headless => false,
         };
 
         // Architectural Invariant #5: Always signal `successful` or `failed` on `ImportNotifier`.

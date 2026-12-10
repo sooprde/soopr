@@ -29,7 +29,7 @@ use soopr_config::{
     set_dotted_key_preserving_format,
 };
 use soopr_core::{
-    animation::{ClockSource, CubicBezier},
+    animation::CubicBezier,
     geometry::LogicalRect,
     id::{OutputId, WindowId, WorkspaceId},
     layout::{Direction, LayoutOp, TargetMode, WorkspaceTarget, workspace::WorkspaceKind},
@@ -198,7 +198,9 @@ pub struct IpcServerState {
 
 impl Drop for IpcServerState {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.socket_path);
+        if !self.socket_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -214,6 +216,20 @@ pub fn compute_ipc_socket_path(wayland_display: &str) -> PathBuf {
 }
 
 impl IpcServerState {
+    #[cfg(test)]
+    #[must_use]
+    pub fn disabled_for_test() -> Self {
+        Self {
+            socket_path: PathBuf::new(),
+            clients: SlotMap::with_key(),
+            pending: PendingIpcEvents::default(),
+            last_emitted_focus: None,
+            last_emitted_active_ws_per_output: IndexMap::new(),
+            last_emitted_submap: String::from("default"),
+            listener_token: None,
+        }
+    }
+
     /// Binds a non-blocking `UnixListener` at `socket_path` and registers it in `loop_handle`.
     pub fn bind_and_register(
         socket_path: PathBuf,
@@ -805,6 +821,8 @@ impl State {
                                 );
                         }
                     }
+                    #[cfg(test)]
+                    Backend::Headless => {}
                 }
                 for out_rt in self.core.outputs.values_mut() {
                     out_rt.blur_state.mark_xray_dirty();
@@ -968,16 +986,25 @@ impl State {
                 Ok(())
             }
             Action::Dpms { state } => {
-                for (_, out_rt) in &mut self.core.outputs {
+                let mut turned_off_ids = Vec::new();
+                for (out_id, out_rt) in &mut self.core.outputs {
                     out_rt.dpms_on = match state {
                         DpmsAction::On => true,
                         DpmsAction::Off => false,
                         DpmsAction::Toggle => !out_rt.dpms_on,
                     };
+                    if !out_rt.dpms_on {
+                        turned_off_ids.push(out_id);
+                    }
+                }
+                for out_id in turned_off_ids {
+                    self.mark_output_presented_while_locked(out_id);
                 }
                 if matches!(self.backend, Backend::Tty(_)) {
                     crate::backend::tty::apply_tty_dpms_state(self);
                 }
+                self.refresh_idle_inhibition();
+                self.notify_all_captures_dirty();
                 self.core.ipc.mark_outputs_dirty();
                 self.schedule_all_outputs_redraw();
                 Ok(())

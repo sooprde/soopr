@@ -291,6 +291,7 @@ pub fn handle_prepare_for_sleep_enter(state: &mut State) {
 
     tracing::info!("PrepareForSleep(true): stabilizing DPMS and pausing KMS/leases/libinput");
     state.release_all_pressed_keys();
+    state.confirm_pending_session_lock_all();
 
     let Backend::Tty(ref mut tty) = state.backend else {
         return;

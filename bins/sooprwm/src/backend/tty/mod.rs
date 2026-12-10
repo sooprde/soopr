@@ -300,6 +300,8 @@ pub fn initialize_tty_gpus_and_globals(
     let render_gpu = match &state.backend {
         Backend::Tty(tty) => tty.render_gpu,
         Backend::Winit(_) => return Ok(()),
+        #[cfg(test)]
+        Backend::Headless => return Ok(()),
     };
 
     // Sort so the primary/render GPU card initializes first before any secondary display-only GPUs.
@@ -428,6 +430,7 @@ pub fn apply_tty_dpms_state(state: &mut State) {
     if any_woke {
         drain_current_and_pending_frame_callbacks(&state.core);
     }
+    state.refresh_idle_inhibition();
     state.schedule_all_outputs_redraw();
 }
 

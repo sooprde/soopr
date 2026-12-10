@@ -3,7 +3,10 @@
 //!
 //! Privileged globals (filtered with [`client_is_trusted`]): `ext-data-control-v1`,
 //! `wlr-data-control-v1`, `zwp-input-method-v2`, `wp-security-context-v1` itself (no nested
-//! contexts), `wlr-layer-shell-v1`, `ext-foreign-toplevel-list-v1` and `ext-workspace-v1`.
+//! contexts), `wlr-layer-shell-v1`, `ext-foreign-toplevel-list-v1`, `ext-workspace-v1`,
+//! `zwp-virtual-keyboard-v1`, `zwlr-virtual-pointer-v1`, `ext-session-lock-v1`,
+//! `ext-output-image-capture-source-v1`, `ext-foreign-toplevel-image-capture-source-v1`,
+//! `ext-image-copy-capture-v1`, and `wlr-screencopy-unstable-v1`.
 
 use std::sync::Arc;
 

@@ -63,7 +63,7 @@ use smithay_drm_extras::{
 };
 use soopr_config::{OutputConfigEntry, OutputModeSelector, OutputTransformSpec, SooprConfig};
 use soopr_core::{
-    animation::{AnimTrack, ClockSource},
+    animation::AnimTrack,
     geometry::{LogicalRect, OutputScale},
     id::OutputId,
     layout::LayoutOp,
@@ -77,6 +77,7 @@ use crate::{
             sync_compositor_vrr,
         },
     },
+    protocols::session::FAIL_CLOSED_LOCK_BACKDROP,
     render::{
         SooprRenderElement, SurfaceDmabufFeedback, blur::OutputBlurState,
         build_tty_output_render_elements, create_default_cursor_buffer, fallback_presentation_flags,
@@ -891,6 +892,8 @@ fn connector_connected(
         damage_tracker,
         redraw_state: RedrawState::Idle,
         dpms_on: true,
+        lock_surface: None,
+        lock_backdrop_buffer: smithay::backend::renderer::element::solid::SolidColorBuffer::default(),
         special_dim_buffer: smithay::backend::renderer::element::solid::SolidColorBuffer::default(),
         render_elements_scratch,
         windows_scratch,
@@ -1054,6 +1057,8 @@ fn connector_disconnected(
             }
         }
         state.cleanup_layers_for_output(&removed_rt.output);
+        state.stop_capture_sessions_for_output(&removed_rt.output, output_id);
+        state.mark_output_presented_while_locked(output_id);
 
         let global = removed_rt.global;
         state.core.display_handle.disable_global::<State>(global.clone());
@@ -1190,6 +1195,8 @@ pub fn apply_tty_output_configs(state: &mut State) {
                 logical_rect: rect,
                 scale: OutputScale::new(new_scale),
             });
+            state.configure_lock_surface_for_output(output_id);
+            state.refresh_output_capture_constraints(output_id);
         }
     }
 }
@@ -1268,6 +1275,8 @@ fn apply_drm_mode_on_output(
             scale: OutputScale::new(frac),
         });
         state.rearrange_layers_for_output(output_id);
+        state.configure_lock_surface_for_output(output_id);
+        state.refresh_output_capture_constraints(output_id);
         state.core.ipc.mark_outputs_dirty();
         state.sync_layout_and_focus();
         schedule_tty_redraw(state, output_id);
@@ -1398,7 +1407,11 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
         &mut elements,
     );
 
-    let clear_color = core.theme_anim.backdrop.value_at(core.clock.now());
+    let clear_color = if core.session_lock.is_locked() {
+        FAIL_CLOSED_LOCK_BACKDROP
+    } else {
+        core.theme_anim.backdrop.value_at(core.clock.now())
+    };
 
     let desired_vrr = evaluate_desired_vrr(vrr_policy, scene_state);
     let connector_handle = surf.connector;
@@ -1470,6 +1483,7 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
                 frame_time,
             );
 
+            let mut lock_immediately_settled = false;
             if has_changes {
                 match surf.drm_output.queue_frame(pres_feedback.take()) {
                     Ok(()) => {
@@ -1482,6 +1496,7 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
                         }
                     }
                     Err(FrameError::EmptyFrame) => {
+                        lock_immediately_settled = true;
                         arm_estimated_vblank_timer(core, output_id, period);
                         if let Some(rt) = core.outputs.get_mut(output_id)
                             && rt.has_active_animations
@@ -1501,6 +1516,7 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
                     }
                 }
             } else {
+                lock_immediately_settled = true;
                 if let Some(mut discarded) = pres_feedback.take() {
                     discarded.discarded();
                 }
@@ -1513,6 +1529,12 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
             }
 
             flush_unblocked_clients(state, unblocked_clients);
+            if lock_immediately_settled && state.is_session_locked() {
+                state.mark_output_presented_while_locked(output_id);
+            }
+            if has_changes {
+                state.notify_output_capture_damage(output_id);
+            }
         }
         Err(swap_err) => {
             handle_kms_submit_error(dev, core, output_id, &out_name, swap_err, period);
@@ -1677,6 +1699,10 @@ fn on_drm_vblank(
                 fallback_presentation_flags(),
             );
         }
+    }
+
+    if state.is_session_locked() {
+        state.mark_output_presented_while_locked(output_id);
     }
 
     let needs_next_redraw = state

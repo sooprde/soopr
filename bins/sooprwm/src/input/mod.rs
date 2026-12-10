@@ -51,6 +51,7 @@ use smithay::{
             data_device::{WlOfferData, set_data_device_focus},
             primary_selection::set_primary_focus,
         },
+        session_lock::LockSurface,
         shell::{
             wlr_layer::{KeyboardInteractivity, Layer as WlrLayer},
             xdg::ToplevelSurface,
@@ -88,6 +89,7 @@ pub enum KeyboardFocusTarget {
     Toplevel(ToplevelSurface),
     Layer(DesktopLayerSurface),
     Popup(PopupKind),
+    Lock(LockSurface),
 }
 
 impl KeyboardFocusTarget {
@@ -98,6 +100,7 @@ impl KeyboardFocusTarget {
             Self::Toplevel(toplevel) => toplevel.wl_surface(),
             Self::Layer(layer) => layer.wl_surface(),
             Self::Popup(popup) => popup.wl_surface(),
+            Self::Lock(lock) => lock.wl_surface(),
         }
     }
 }
@@ -120,6 +123,12 @@ impl From<PopupKind> for KeyboardFocusTarget {
     }
 }
 
+impl From<LockSurface> for KeyboardFocusTarget {
+    fn from(lock: LockSurface) -> Self {
+        Self::Lock(lock)
+    }
+}
+
 impl IsAlive for KeyboardFocusTarget {
     #[inline]
     fn alive(&self) -> bool {
@@ -127,6 +136,7 @@ impl IsAlive for KeyboardFocusTarget {
             Self::Toplevel(toplevel) => toplevel.alive(),
             Self::Layer(layer) => layer.alive(),
             Self::Popup(popup) => popup.alive(),
+            Self::Lock(lock) => lock.alive(),
         }
     }
 }
@@ -506,6 +516,7 @@ impl SeatHandler for State {
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         self.core.cursor_status = image;
+        self.notify_cursor_capture_activity();
         self.schedule_all_outputs_redraw();
     }
 }
@@ -515,6 +526,7 @@ impl TabletSeatHandler for State {
 
     fn tablet_tool_image(&mut self, _tool: &TabletToolDescriptor, image: CursorImageStatus) {
         self.core.cursor_status = image;
+        self.notify_cursor_capture_activity();
         self.schedule_all_outputs_redraw();
     }
 }
@@ -600,6 +612,32 @@ impl State {
     /// Processes bare-metal `libinput` (and virtual input) events across all seat capabilities:
     /// keyboard, relative/absolute pointer, touchpad 3/4-finger gestures, touchscreen, and tablet.
     pub fn process_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
+        if matches!(
+            &event,
+            InputEvent::Keyboard { .. }
+                | InputEvent::PointerMotion { .. }
+                | InputEvent::PointerMotionAbsolute { .. }
+                | InputEvent::PointerButton { .. }
+                | InputEvent::PointerAxis { .. }
+                | InputEvent::GestureSwipeBegin { .. }
+                | InputEvent::GestureSwipeUpdate { .. }
+                | InputEvent::GestureSwipeEnd { .. }
+                | InputEvent::GesturePinchBegin { .. }
+                | InputEvent::GesturePinchUpdate { .. }
+                | InputEvent::GesturePinchEnd { .. }
+                | InputEvent::GestureHoldBegin { .. }
+                | InputEvent::GestureHoldEnd { .. }
+                | InputEvent::TouchDown { .. }
+                | InputEvent::TouchMotion { .. }
+                | InputEvent::TouchUp { .. }
+                | InputEvent::TabletToolProximity { .. }
+                | InputEvent::TabletToolAxis { .. }
+                | InputEvent::TabletToolTip { .. }
+                | InputEvent::TabletToolButton { .. }
+        ) {
+            self.notify_user_input_activity();
+        }
+
         match event {
             InputEvent::DeviceAdded { device } => self.on_device_added::<B>(device),
             InputEvent::DeviceRemoved { device } => self.on_device_removed::<B>(device),
@@ -658,6 +696,16 @@ impl State {
         output_id: OutputId,
         event: InputEvent<B>,
     ) {
+        if matches!(
+            &event,
+            InputEvent::Keyboard { .. }
+                | InputEvent::PointerMotionAbsolute { .. }
+                | InputEvent::PointerButton { .. }
+                | InputEvent::PointerAxis { .. }
+        ) {
+            self.notify_user_input_activity();
+        }
+
         match event {
             InputEvent::Keyboard { event } => self.on_keyboard_key_internal::<B>(event, false),
             InputEvent::PointerMotionAbsolute { event } => {
@@ -778,7 +826,7 @@ impl State {
                                 raw_keycode: raw_evdev,
                                 on_release: false,
                                 is_repeat,
-                                session_locked: false,
+                                session_locked: state.is_session_locked(),
                             };
 
                             if let Some(maybe_act) = state.core.keymap.match_key(query) {
@@ -812,7 +860,7 @@ impl State {
                                 raw_keycode: raw_evdev,
                                 on_release: true,
                                 is_repeat: false,
-                                session_locked: false,
+                                session_locked: state.is_session_locked(),
                             };
 
                             if let Some(maybe_act) = state.core.keymap.match_key(query) {
@@ -1075,10 +1123,16 @@ impl State {
         let scene_hit = self.hit_test_scene_on_output(output_id, pos);
 
         // `input.follow_mouse` policy (`02_WM_SPEC.md` §3.2):
+        // - While locked (`ext-session-lock-v1`), moving onto another monitor focuses its `LockSurface`.
         // - `Hover`: keyboard & layout focus follow genuine physical pointer motion across windows
         //   when no `OnDemand`/`Exclusive` layer surface is holding focus.
         // - `Click` / `Sloppy`: keyboard focus stays until an explicit click or keybind.
-        if self.core.config.input.follow_mouse == FollowMouseMode::Hover
+        if self.is_session_locked() {
+            if self.core.layout.focused_output != Some(output_id) {
+                self.core.layout.focused_output = Some(output_id);
+                self.sync_layout_and_focus();
+            }
+        } else if self.core.config.input.follow_mouse == FollowMouseMode::Hover
             && let Some((SceneHitOwner::Window(win_id), _, _)) = &scene_hit
             && self.core.focused_on_demand_layer.is_none()
             && !self.core.pointer.is_grabbed()
@@ -1119,6 +1173,7 @@ impl State {
             );
         }
         pointer.frame(self);
+        self.notify_cursor_capture_activity();
 
         // Pointer entered a new surface: a pending lock/confine request may now be granted.
         if self.pointer_focus_surface().map(|s| s.id()) != focus_before {
@@ -1231,7 +1286,12 @@ impl State {
         let serial = SERIAL_COUNTER.next_serial();
         let scene_hit = self.hit_test_scene_on_output(output_id, pos);
 
-        if self.core.config.input.follow_mouse == FollowMouseMode::Hover
+        if self.is_session_locked() {
+            if self.core.layout.focused_output != Some(output_id) {
+                self.core.layout.focused_output = Some(output_id);
+                self.sync_layout_and_focus();
+            }
+        } else if self.core.config.input.follow_mouse == FollowMouseMode::Hover
             && let Some((SceneHitOwner::Window(win_id), _, _)) = &scene_hit
             && self.core.focused_on_demand_layer.is_none()
             && !self.core.pointer.is_grabbed()
@@ -1279,6 +1339,7 @@ impl State {
             );
         }
         pointer.frame(self);
+        self.notify_cursor_capture_activity();
 
         if self.pointer_focus_surface().map(|s| s.id()) != focus_before {
             let kb_surface = self.keyboard_focus_surface();
@@ -1402,6 +1463,13 @@ impl State {
 
     fn focus_scene_target_on_press(&mut self, output_id: OutputId, pos: Point<f64, Logical>) {
         if self.core.pointer.is_grabbed() || self.core.keyboard.is_grabbed() {
+            return;
+        }
+        if self.is_session_locked() {
+            if self.core.layout.focused_output != Some(output_id) {
+                self.core.layout.focused_output = Some(output_id);
+            }
+            self.sync_layout_and_focus();
             return;
         }
         match self.hit_test_scene_on_output(output_id, pos) {
@@ -1699,7 +1767,7 @@ impl State {
                         &self.core.active_submap,
                         mods_mask,
                         button,
-                        false,
+                        self.is_session_locked(),
                     ) {
                         let start_data = GrabStartData {
                             focus: Some((target, surf_loc)),
@@ -1748,6 +1816,12 @@ impl State {
                         && self.is_layer_eligible_for_on_demand_focus(&layer) =>
                 {
                     self.core.focused_on_demand_layer = Some(layer);
+                    self.sync_layout_and_focus();
+                }
+                Some((SceneHitOwner::Lock, _, _)) => {
+                    if self.core.layout.focused_output != Some(output_id) {
+                        self.core.layout.focused_output = Some(output_id);
+                    }
                     self.sync_layout_and_focus();
                 }
                 _ => {}
@@ -1816,6 +1890,57 @@ impl State {
         output_id: OutputId,
         pos: Point<f64, Logical>,
     ) -> Option<(SceneHitOwner, PointerFocusTarget, Point<f64, Logical>)> {
+        // M5b Fail-Closed `ext-session-lock-v1` Input Isolation (`02_WM_SPEC.md` §3.2 #1):
+        // Only the active `LockSurface` on `output_id` may receive pointer/touch/tablet focus!
+        if self.is_session_locked() {
+            let out_rt = self.core.outputs.get(output_id)?;
+            let lock_surf = out_rt.lock_surface.as_ref()?;
+            if !lock_surf.alive()
+                || !self
+                    .core
+                    .session_lock
+                    .matches_lock(lock_surf.ext_session_lock())
+                || !crate::protocols::session::surface_has_committed_buffer(lock_surf.wl_surface())
+            {
+                return None;
+            }
+            let out_loc = out_rt.output.current_location();
+            let popups: Vec<_> = PopupManager::popups_for_surface(lock_surf.wl_surface()).collect();
+            for (popup, popup_rel_loc) in popups.into_iter().rev() {
+                if !popup.alive() {
+                    continue;
+                }
+                let pgeo = popup.geometry();
+                let popup_origin = Point::<i32, Logical>::from((
+                    out_loc.x + popup_rel_loc.x - pgeo.loc.x,
+                    out_loc.y + popup_rel_loc.y - pgeo.loc.y,
+                ));
+                if let Some((surf, surf_loc)) = under_from_surface_tree(
+                    popup.wl_surface(),
+                    pos,
+                    popup_origin,
+                    WindowSurfaceType::ALL,
+                ) {
+                    return Some((
+                        SceneHitOwner::Lock,
+                        PointerFocusTarget(surf),
+                        surf_loc.to_f64(),
+                    ));
+                }
+            }
+            let (surf, surf_loc) = under_from_surface_tree(
+                lock_surf.wl_surface(),
+                pos,
+                out_loc,
+                WindowSurfaceType::ALL,
+            )?;
+            return Some((
+                SceneHitOwner::Lock,
+                PointerFocusTarget(surf),
+                surf_loc.to_f64(),
+            ));
+        }
+
         let visible = self.core.layout.visible_windows_for_output(output_id);
         let has_fullscreen = visible.iter().any(|w| {
             !w.is_in_special_workspace && matches!(w.placement, WindowPlacement::Fullscreen { .. })
@@ -1930,6 +2055,7 @@ impl State {
 enum SceneHitOwner {
     Window(WindowId),
     Layer(DesktopLayerSurface),
+    Lock,
 }
 
 fn hit_test_wlr_layer_level(
@@ -1992,6 +2118,7 @@ impl VirtualKeyboardHandler for State {
                 }
             }
             InputEvent::Keyboard { event } => {
+                self.notify_user_input_activity();
                 let device = event.device();
                 let grab_client = self.core.seat.input_method().keyboard_grab_client();
                 if grab_client.is_some() && grab_client == device.client() {
@@ -2028,6 +2155,7 @@ impl VirtualPointerHandler for State {
     fn process_virtual_pointer_event(&mut self, event: InputEvent<VirtualPointerBackend>) {
         match event {
             InputEvent::PointerMotionAbsolute { event } => {
+                self.notify_user_input_activity();
                 let requested_output_id = event.device().output().and_then(|target_out| {
                     self.core
                         .outputs

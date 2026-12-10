@@ -1,9 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use smallvec::SmallVec;
 use smithay::{
     backend::renderer::{
-        Frame, ImportAll, Renderer, Texture,
+        ImportAll, Renderer, Texture,
         element::{
             Element, Id, Kind, RenderElement, UnderlyingStorage,
             surface::{WaylandSurfaceRenderElement, WaylandSurfaceTexture},
@@ -41,6 +39,10 @@ pub struct CachedSurfaceSnapshot {
 pub enum ClippedInner<R: Renderer> {
     Surface(WaylandSurfaceRenderElement<R>),
     RescaledSurface(RescaleRenderElement<WaylandSurfaceRenderElement<R>>),
+    #[expect(
+        dead_code,
+        reason = "Variant retained for rounded texture clipping on cached textures"
+    )]
     Texture(TextureRenderElement<R::TextureId>),
 }
 
@@ -147,7 +149,9 @@ where
         match self {
             Self::Surface(el) => el.draw(frame, src, dst, damage, opaque_regions, cache),
             Self::RescaledSurface(el) => el.draw(frame, src, dst, damage, opaque_regions, cache),
-            Self::Texture(el) => el.draw(frame, src, dst, damage, opaque_regions, cache),
+            Self::Texture(el) => {
+                RenderElement::<R>::draw(el, frame, src, dst, damage, opaque_regions, cache)
+            }
         }
     }
 
@@ -236,7 +240,7 @@ impl<R: Renderer + ImportAll> Element for ClippedSurfaceElement<R> {
             )
                 .into(),
         )
-        .to_physical_precise_round::<i32>(scale);
+        .to_physical_precise_round::<_, i32>(scale);
 
         let r_phys = (self.corner_radius_logical * scale.x.max(scale.y))
             .ceil()
@@ -255,7 +259,7 @@ impl<R: Renderer + ImportAll> Element for ClippedSurfaceElement<R> {
             (clip_phys.loc.x, clip_phys.loc.y + r_phys).into(),
             (clip_phys.size.w, (clip_phys.size.h - 2 * r_phys).max(0)).into(),
         );
-        let vert = Rectangle::new(
+        let vert = Rectangle::<i32, Physical>::new(
             (clip_phys.loc.x + r_phys, clip_phys.loc.y).into(),
             ((clip_phys.size.w - 2 * r_phys).max(0), clip_phys.size.h).into(),
         );
@@ -451,13 +455,10 @@ pub fn capture_surface_snapshot<R: GlesRenderBackend>(
     })
 }
 
-static NEXT_CLOSING_ID: AtomicU64 = AtomicU64::new(1);
-
 /// Generates a unique `Id` for a closing-window texture snapshot element.
 #[must_use]
 pub fn next_closing_element_id() -> Id {
-    let n = NEXT_CLOSING_ID.fetch_add(1, Ordering::Relaxed);
-    Id::from_raw(0x00C1_05E0_0000_0000_u64 ^ n)
+    Id::new()
 }
 
 /// Render element drawing a closing window's cached `GlesTexture` snapshot with `clipped_surface.frag`.

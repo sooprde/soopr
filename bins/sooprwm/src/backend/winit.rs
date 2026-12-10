@@ -24,7 +24,7 @@ use smithay::{
 };
 use soopr_config::SooprConfig;
 use soopr_core::{
-    animation::{AnimTrack, ClockSource},
+    animation::AnimTrack,
     geometry::{LogicalRect, OutputScale},
     id::{OutputId, WindowId},
     layout::{Layout, LayoutOp},
@@ -32,7 +32,7 @@ use soopr_core::{
 
 use crate::{
     backend::{Backend, RedrawState},
-    protocols::WaylandProtocolStates,
+    protocols::{WaylandProtocolStates, session::FAIL_CLOSED_LOCK_BACKDROP},
     render::{
         blur::OutputBlurState, build_output_render_elements, fallback_presentation_flags,
         flush_unblocked_clients, init_output_scratch, post_render_output, pre_repaint_output,
@@ -135,6 +135,8 @@ pub fn init_winit(
         damage_tracker,
         redraw_state: RedrawState::Queued,
         dpms_on: true,
+        lock_surface: None,
+        lock_backdrop_buffer: SolidColorBuffer::default(),
         special_dim_buffer: SolidColorBuffer::default(),
         render_elements_scratch,
         windows_scratch,
@@ -201,6 +203,8 @@ fn handle_winit_event(state: &mut State, output_id: OutputId, event: WinitEvent)
                     scale: OutputScale::new(effective_scale),
                 });
                 state.rearrange_layers_for_output(output_id);
+                state.configure_lock_surface_for_output(output_id);
+                state.refresh_output_capture_constraints(output_id);
                 state.core.ipc.mark_outputs_dirty();
                 state.sync_layout_and_focus();
             }
@@ -355,6 +359,12 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
         }
 
         flush_unblocked_clients(state, unblocked_clients);
+        if state.is_session_locked() {
+            state.mark_output_presented_while_locked(output_id);
+        }
+        if had_damage {
+            state.notify_output_capture_damage(output_id);
+        }
     }
 }
 
@@ -371,6 +381,8 @@ fn build_render_and_submit(
 
     let clear_color = if !core.outputs.get(output_id).is_none_or(|rt| rt.dpms_on) {
         [0.0, 0.0, 0.0, 1.0]
+    } else if core.session_lock.is_locked() {
+        FAIL_CLOSED_LOCK_BACKDROP
     } else {
         core.theme_anim.backdrop.value_at(core.clock.now())
     };

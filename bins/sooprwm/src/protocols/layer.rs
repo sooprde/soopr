@@ -35,7 +35,6 @@ use smithay::{
     },
 };
 use soopr_core::{
-    animation::ClockSource,
     geometry::LogicalRect,
     id::OutputId,
     layout::{LayoutOp, WindowPlacement},
@@ -266,6 +265,8 @@ impl State {
                     should_install_hook = preprocess_shm_with_renderer(&mut renderer, surface);
                 }
             }
+            #[cfg(test)]
+            Backend::Headless => {}
         }
 
         if should_install_hook {
@@ -348,7 +349,7 @@ impl State {
             && self.is_layer_eligible_for_on_demand_focus(&desktop_layer)
         {
             // Contract (`02_WM_SPEC.md` §3.2 & M3a): Auto-focus `OnDemand` surface when newly mapped!
-            self.core.focused_on_demand_layer = Some(desktop_layer);
+            self.core.focused_on_demand_layer = Some(desktop_layer.clone());
         }
 
         if desktop_layer.layer() == WlrLayer::Background {
@@ -368,12 +369,21 @@ impl State {
         }
     }
 
-    /// Evaluates the strict M3a keyboard focus priority hierarchy (`02_WM_SPEC.md` §3.2):
-    /// `Overlay+Exclusive` > `Top+Exclusive` > `Overlay/Top+OnDemand` > `Active Window` > `Bottom/Background` (when empty).
+    /// Evaluates the strict M3a/M5b keyboard focus priority hierarchy (`02_WM_SPEC.md` §3.2):
+    /// `SessionLock` > `Overlay+Exclusive` > `Top+Exclusive` > `Overlay/Top+OnDemand` >
+    /// `Active Window` > `Bottom/Background` (when empty).
     pub fn resolve_desired_keyboard_focus(
         &mut self,
         window_focus: Option<soopr_core::id::WindowId>,
     ) -> Option<KeyboardFocusTarget> {
+        // Priority 1 (`02_WM_SPEC.md` §3.2): Active `ext-session-lock-v1` strictly isolates keyboard
+        // focus to `LockSurface` (or `None` on fail-closed crash blackout).
+        if self.is_session_locked() {
+            return self
+                .resolve_locked_keyboard_focus()
+                .map(KeyboardFocusTarget::Lock);
+        }
+
         // 1. Validate `focused_on_demand_layer` is still alive, mapped, and still requesting `OnDemand`.
         if let Some(ref on_demand) = self.core.focused_on_demand_layer {
             let valid = on_demand.alive()

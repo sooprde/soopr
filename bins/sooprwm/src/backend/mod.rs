@@ -16,6 +16,8 @@ use self::{tty::TtyBackend, winit::WinitBackend};
 pub enum Backend {
     Winit(WinitBackend),
     Tty(TtyBackend),
+    #[cfg(test)]
+    Headless,
 }
 
 impl Backend {
@@ -23,6 +25,8 @@ impl Backend {
         match self {
             Self::Winit(_) => {}
             Self::Tty(tty) => tty.early_import_if_awake(surface),
+            #[cfg(test)]
+            Self::Headless => {}
         }
     }
 }

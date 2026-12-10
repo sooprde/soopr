@@ -1,8 +1,8 @@
 use smithay::{
     backend::renderer::{
-        ErasedContextId, ImportAll, Renderer,
+        ErasedContextId,
         element::{Element, Id, Kind, RenderElement, UnderlyingStorage},
-        gles::{GlesPixelProgram, GlesRenderer, PixelShaderElement, Uniform},
+        gles::{GlesPixelProgram, GlesRenderer, Uniform, element::PixelShaderElement},
         utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
     utils::{
@@ -134,7 +134,7 @@ impl BorderParams {
     }
 
     #[must_use]
-    pub fn to_uniforms(&self) -> Vec<Uniform<'static>> {
+    pub fn to_uniforms(self) -> Vec<Uniform<'static>> {
         vec![
             Uniform::new("u_box_logical", self.box_logical),
             Uniform::new("u_border_width", self.border_width),
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(area.size.h.rem_euclid(4), 0);
 
         for raw in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            let phys = area.to_physical_precise_round::<i32>(Scale::from(raw));
+            let phys = area.to_physical_precise_round::<_, i32>(Scale::from(raw));
             assert!((f64::from(phys.loc.x) - f64::from(area.loc.x) * raw).abs() < 1e-6);
             assert!((f64::from(phys.size.w) - f64::from(area.size.w) * raw).abs() < 1e-6);
         }

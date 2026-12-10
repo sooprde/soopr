@@ -1,7 +1,9 @@
+pub mod capture;
 pub mod compositor;
 pub mod layer;
 pub mod sandbox;
 pub mod selection;
+pub mod session;
 pub mod workspace;
 pub mod xdg;
 
@@ -15,7 +17,10 @@ use smithay::{
         touch::TouchHandle,
     },
     output::Output,
-    reexports::wayland_server::{DisplayHandle, protocol::wl_output::WlOutput},
+    reexports::{
+        calloop::LoopHandle,
+        wayland_server::{DisplayHandle, protocol::wl_output::WlOutput},
+    },
     wayland::{
         alpha_modifier::AlphaModifierState,
         background_effect::BackgroundEffectState,
@@ -29,6 +34,12 @@ use smithay::{
         fixes::FixesState,
         foreign_toplevel_list::ForeignToplevelListState,
         fractional_scale::FractionalScaleManagerState,
+        idle_inhibit::IdleInhibitManagerState,
+        idle_notify::IdleNotifierState,
+        image_capture_source::{
+            ImageCaptureSourceState, OutputCaptureSourceState, ToplevelCaptureSourceState,
+        },
+        image_copy_capture::ImageCopyCaptureState,
         input_method::InputMethodManagerState,
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         output::{OutputHandler, OutputManagerState},
@@ -44,6 +55,7 @@ use smithay::{
             primary_selection::PrimarySelectionState,
             wlr_data_control::DataControlState as WlrDataControlState,
         },
+        session_lock::SessionLockManagerState,
         shell::{
             wlr_layer::WlrLayerShellState,
             xdg::{XdgShellState, decoration::XdgDecorationState, dialog::XdgDialogState},
@@ -64,7 +76,10 @@ use smithay::{
 use soopr_config::InputConfig;
 
 use crate::{
-    protocols::{sandbox::client_is_trusted, workspace::ExtWorkspaceManagerState},
+    protocols::{
+        capture::WlrScreencopyManagerState, sandbox::client_is_trusted,
+        workspace::ExtWorkspaceManagerState,
+    },
     state::State,
 };
 
@@ -206,6 +221,22 @@ pub struct WaylandProtocolStates {
         reason = "Keeps wp_security_context_manager_v1 global alive for Display lifetime"
     )]
     pub security_context_state: SecurityContextState,
+    pub session_lock_state: SessionLockManagerState,
+    pub idle_notifier_state: IdleNotifierState<State>,
+    #[expect(
+        dead_code,
+        reason = "Keeps zwp_idle_inhibit_manager_v1 global alive for Display lifetime"
+    )]
+    pub idle_inhibit_state: IdleInhibitManagerState,
+    #[expect(
+        dead_code,
+        reason = "Dispatches ext_image_capture_source_v1 instances via Dispatch2"
+    )]
+    pub image_capture_source_state: ImageCaptureSourceState,
+    pub output_capture_source_state: OutputCaptureSourceState,
+    pub toplevel_capture_source_state: ToplevelCaptureSourceState,
+    pub image_copy_capture_state: ImageCopyCaptureState,
+    pub wlr_screencopy_state: WlrScreencopyManagerState,
     #[expect(
         dead_code,
         reason = "Keeps wl_output / zxdg_output_manager_v1 global alive for Display lifetime"
@@ -229,6 +260,7 @@ pub struct InitializedSeat {
 impl WaylandProtocolStates {
     pub fn new(
         display_handle: &DisplayHandle,
+        loop_handle: &LoopHandle<'static, State>,
         input_cfg: &InputConfig,
     ) -> Result<(Self, InitializedSeat), String> {
         let compositor_state = CompositorState::new::<State>(display_handle);
@@ -326,6 +358,25 @@ impl WaylandProtocolStates {
             InputMethodManagerState::new::<State, _>(display_handle, client_is_trusted);
         let security_context_state =
             SecurityContextState::new::<State, _>(display_handle, client_is_trusted);
+
+        // M5b: session lock (privileged), idle notify v2 + idle inhibit, and dual screen capture
+        // (`ext-image-copy-capture-v1` + standalone `wlr-screencopy-unstable-v1` v3, all privileged).
+        let session_lock_state =
+            SessionLockManagerState::new::<State, _>(display_handle, client_is_trusted);
+        let idle_notifier_state =
+            IdleNotifierState::<State>::new(display_handle, loop_handle.clone());
+        let idle_inhibit_state = IdleInhibitManagerState::new::<State>(display_handle);
+        let image_capture_source_state = ImageCaptureSourceState::new();
+        let output_capture_source_state =
+            OutputCaptureSourceState::new_with_filter::<State, _>(display_handle, client_is_trusted);
+        let toplevel_capture_source_state = ToplevelCaptureSourceState::new_with_filter::<State, _>(
+            display_handle,
+            client_is_trusted,
+        );
+        let image_copy_capture_state =
+            ImageCopyCaptureState::new_with_filter::<State, _>(display_handle, client_is_trusted);
+        let wlr_screencopy_state = WlrScreencopyManagerState::new(display_handle);
+
         let output_manager_state = OutputManagerState::new_with_xdg_output::<State>(display_handle);
         let fixes_state = FixesState::new::<State>(display_handle);
 
@@ -371,6 +422,14 @@ impl WaylandProtocolStates {
                 text_input_state,
                 input_method_state,
                 security_context_state,
+                session_lock_state,
+                idle_notifier_state,
+                idle_inhibit_state,
+                image_capture_source_state,
+                output_capture_source_state,
+                toplevel_capture_source_state,
+                image_copy_capture_state,
+                wlr_screencopy_state,
                 output_manager_state,
                 fixes_state,
             },
@@ -394,7 +453,7 @@ smithay::delegate_dispatch2!(State);
 
 #[cfg(test)]
 mod tests {
-    use smithay::reexports::wayland_server::Display;
+    use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
     use soopr_config::InputConfig;
 
     use super::WaylandProtocolStates;
@@ -402,9 +461,11 @@ mod tests {
 
     #[test]
     fn all_m3b_wayland_globals_register_cleanly_on_display() -> Result<(), String> {
+        let evt_loop = EventLoop::<State>::try_new().map_err(|e| e.to_string())?;
+        let lh = evt_loop.handle();
         let display = Display::<State>::new().map_err(|e| e.to_string())?;
         let dh = display.handle();
-        let _initialized = WaylandProtocolStates::new(&dh, &InputConfig::default())?;
+        let _initialized = WaylandProtocolStates::new(&dh, &lh, &InputConfig::default())?;
         Ok(())
     }
 }

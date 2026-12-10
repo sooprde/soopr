@@ -41,13 +41,13 @@ use smithay::{
     wayland::{
         compositor::CompositorClientState, foreign_toplevel_list::ForeignToplevelHandle,
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor, security_context::SecurityContext,
-        shell::xdg::ToplevelSurface,
+        session_lock::LockSurface, shell::xdg::ToplevelSurface,
     },
 };
 use soopr_config::{CompiledKeymap, ConfigWatcher, SooprConfig, ValidatedConfig};
 use soopr_core::{
     animation::{
-        AnimTrack, ClockSource, ClosingAnimTrack, CubicBezier, ThemeAnimPalette, ThemeColorAnim,
+        AnimTrack, ClosingAnimTrack, CubicBezier, ThemeAnimPalette, ThemeColorAnim,
         WindowAnimTrack, WorkspaceSlideStyle, WorkspaceSlideTrack,
     },
     geometry::{LogicalRect, OutputScale},
@@ -61,7 +61,12 @@ use crate::{
     backend::{Backend, RedrawState, winit::schedule_winit_redraw},
     clock::CompositorClock,
     ipc_server::IpcServerState,
-    protocols::{WaylandProtocolStates, layer::TrackedLayerSurface},
+    protocols::{
+        WaylandProtocolStates,
+        capture::CaptureRuntimeState,
+        layer::TrackedLayerSurface,
+        session::{IdleRuntimeState, SessionLockRuntimeState},
+    },
     render::{
         SooprRenderElement,
         blur::{CachedBlurElementIds, OutputBlurState},
@@ -87,6 +92,12 @@ impl State {
         match &self.backend {
             Backend::Winit(_) => schedule_winit_redraw(self, output_id),
             Backend::Tty(_) => crate::backend::tty::kms::schedule_tty_redraw(self, output_id),
+            #[cfg(test)]
+            Backend::Headless => {
+                if let Some(rt) = self.core.outputs.get_mut(output_id) {
+                    let _ = rt.redraw_state.queue_redraw(&self.core.loop_handle);
+                }
+            }
         }
     }
 
@@ -128,6 +139,8 @@ impl State {
                 tty.apply_input_config_to_all_devices(&self.core.config.input);
                 true
             }
+            #[cfg(test)]
+            Backend::Headless => false,
         };
         if is_tty {
             crate::backend::tty::kms::apply_tty_output_configs(self);
@@ -230,7 +243,8 @@ impl State {
         self.core.clock.sync_live();
         let now = self.core.clock.now();
 
-        let mut before: SmallVec<[(OutputId, WorkspaceId, Option<u8>, bool); 4]> = SmallVec::new();
+        type MonitorWsSnapshot = (OutputId, WorkspaceId, Option<u8>, bool);
+        let mut before: SmallVec<[MonitorWsSnapshot; 4]> = SmallVec::new();
         for (&out_id, mon) in &self.core.layout.monitors {
             let ws_num = self
                 .core
@@ -358,6 +372,8 @@ impl State {
                 logical_rect,
                 scale,
             });
+            self.configure_lock_surface_for_output(id);
+            self.refresh_output_capture_constraints(id);
         }
     }
 }
@@ -505,6 +521,10 @@ pub struct OutputRuntime {
     pub damage_tracker: OutputDamageTracker,
     pub redraw_state: RedrawState,
     pub dpms_on: bool,
+    /// Active `ext-session-lock-v1` lock surface assigned to this output, if any (M5b).
+    pub lock_surface: Option<LockSurface>,
+    /// Reusable single-quad buffer for fail-closed session lock blackout backdrop (0 FBO, M5b).
+    pub lock_backdrop_buffer: SolidColorBuffer,
     /// Reusable single-quad buffer for `dim_special` backdrop behind scratchpad overlays (0 FBO).
     pub special_dim_buffer: SolidColorBuffer,
     /// Pre-allocated render element scratch list reused across frames (zero hot-path heap alloc).
@@ -587,6 +607,11 @@ pub struct CoreState {
     // --- Output Arena ---
     pub outputs: SlotMap<OutputId, OutputRuntime>,
 
+    // --- Session Lock, Idle Management & Screen-Capture Runtime (M5b) ---
+    pub session_lock: SessionLockRuntimeState,
+    pub idle: IdleRuntimeState,
+    pub capture: CaptureRuntimeState,
+
     // --- Lazy `xwayland-satellite` Supervisor (0 processes until the first X11 client) ---
     pub xwayland_satellite: XWaylandSatelliteSupervisor,
 
@@ -602,6 +627,92 @@ impl CoreState {
     pub fn reap_children(&mut self) {
         self.spawned_children
             .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// Constructs a full in-memory headless [`State`] with a real `calloop::EventLoop` and
+    /// `wayland_server::Display` for deterministic protocol & security integration testing.
+    pub fn new_headless_for_test() -> Result<
+        (
+            smithay::reexports::calloop::EventLoop<'static, Self>,
+            smithay::reexports::wayland_server::Display<Self>,
+            Self,
+        ),
+        String,
+    > {
+        let validated = ValidatedConfig::default();
+        let event_loop = smithay::reexports::calloop::EventLoop::<Self>::try_new()
+            .map_err(|e| format!("EventLoop::try_new failed: {e}"))?;
+        let loop_handle = event_loop.handle();
+        let loop_signal = event_loop.get_signal();
+        let display = smithay::reexports::wayland_server::Display::<Self>::new()
+            .map_err(|e| format!("Display::new failed: {e}"))?;
+        let display_handle = display.handle();
+
+        let (protocols, initialized_seat) =
+            WaylandProtocolStates::new(&display_handle, &loop_handle, &validated.config.input)?;
+        let initial_theme = ThemeGpuUniforms::default();
+        let initial_palette = theme_to_anim_palette(&initial_theme, validated.config.background_color);
+        let layout = Layout::new(validated.config.to_layout_params());
+        let sat_cfg = crate::xwayland::SatelliteConfig::system_default(String::from("wayland-test"));
+
+        let state = Self {
+            backend: Backend::Headless,
+            core: CoreState {
+                display_handle,
+                loop_handle,
+                loop_signal,
+                clock: CompositorClock::new_mock(std::time::Duration::ZERO),
+                wayland_socket_name: String::from("wayland-test"),
+                config_path: PathBuf::new(),
+                ephemeral_config_toml: None,
+                config: validated.config,
+                rules: validated.rules,
+                keymap: validated.keymap,
+                active_submap: String::from("default"),
+                config_watcher: None,
+                active_theme: initial_theme,
+                theme_anim: ThemeColorAnim::settled(initial_palette),
+                shaders: ShaderRegistry::default(),
+                windows: SlotMap::with_key(),
+                anim_tracks: SecondaryMap::new(),
+                window_visuals: SecondaryMap::new(),
+                rule_overrides: SparseSecondaryMap::new(),
+                blur_regions: SparseSecondaryMap::new(),
+                popup_blur_ids: AHashMap::new(),
+                closing_windows: Vec::new(),
+                layout,
+                surface_to_window: AHashMap::new(),
+                tracked_layers: AHashMap::new(),
+                focused_on_demand_layer: None,
+                popups: PopupManager::default(),
+                focused_window: None,
+                seat: initialized_seat.seat,
+                keyboard: initialized_seat.keyboard,
+                pointer: initialized_seat.pointer,
+                touch: initialized_seat.touch,
+                cursor_status: CursorImageStatus::default_named(),
+                dnd_icon: None,
+                suppressed_keys: Vec::new(),
+                clipboard_suppression_counter: 0,
+                clipboard_effective_changes: 0,
+                last_host_pointer_pos: None,
+                cursor_position_hint: None,
+                active_shortcut_inhibitor: None,
+                spawned_children: Vec::new(),
+                outputs: SlotMap::with_key(),
+                session_lock: SessionLockRuntimeState::default(),
+                idle: IdleRuntimeState::default(),
+                capture: CaptureRuntimeState::default(),
+                xwayland_satellite: XWaylandSatelliteSupervisor::disabled(sat_cfg),
+                ipc: IpcServerState::disabled_for_test(),
+                protocols,
+            },
+        };
+
+        Ok((event_loop, display, state))
     }
 }
 

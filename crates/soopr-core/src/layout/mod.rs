@@ -2,6 +2,8 @@ pub mod dwindle;
 pub mod floating;
 pub mod workspace;
 
+pub use workspace::WorkspaceKind;
+
 #[cfg(test)]
 mod proptests;
 
@@ -15,7 +17,7 @@ use crate::{
         snap_to_physical_grid,
     },
     id::{OutputId, WindowId, WorkspaceId},
-    layout::workspace::{Workspace, WorkspaceKind, WorkspaceMetrics},
+    layout::workspace::{Workspace, WorkspaceMetrics},
     rules::WorkspaceTargetSpec,
 };
 

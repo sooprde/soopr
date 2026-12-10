@@ -1,8 +1,5 @@
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -19,8 +16,8 @@ use smithay::{
                 render_elements_from_surface_tree,
             },
         },
-        gles::{GlesError, GlesFrame, GlesRenderer, GlesTexture, ffi},
-        utils::{CommitCounter, DamageSet, OpaqueRegions},
+        gles::{GlesError, GlesRenderer, GlesTexture, ffi},
+        utils::{CommitCounter, OpaqueRegions},
     },
     desktop::LayerSurface as DesktopLayerSurface,
     utils::{
@@ -107,6 +104,16 @@ impl AnimatedWallpaperDetector {
 
     /// Records a `Layer::Background` commit timestamp and updates `is_animated`.
     pub fn record_commit(&mut self, now: Duration) {
+        let mut any_prior_within_idle = false;
+        for idx in 0..self.len {
+            if let Some(&ts) = self.timestamps.get(idx)
+                && now.saturating_sub(ts) <= Self::IDLE_RESET
+            {
+                any_prior_within_idle = true;
+                break;
+            }
+        }
+
         if let Some(slot) = self.timestamps.get_mut(self.head) {
             *slot = now;
         }
@@ -114,21 +121,16 @@ impl AnimatedWallpaperDetector {
         self.len = (self.len + 1).min(self.timestamps.len());
 
         let mut recent_count = 0_usize;
-        let mut any_within_idle = false;
         for idx in 0..self.len {
-            if let Some(&ts) = self.timestamps.get(idx) {
-                let age = now.saturating_sub(ts);
-                if age <= Self::WINDOW {
-                    recent_count += 1;
-                }
-                if age <= Self::IDLE_RESET {
-                    any_within_idle = true;
-                }
+            if let Some(&ts) = self.timestamps.get(idx)
+                && now.saturating_sub(ts) <= Self::WINDOW
+            {
+                recent_count += 1;
             }
         }
         if recent_count > 3 {
             self.is_animated = true;
-        } else if !any_within_idle {
+        } else if !any_prior_within_idle {
             self.is_animated = false;
         }
     }
@@ -209,8 +211,8 @@ impl BlurFboLevel {
             gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
 
             if status != ffi::FRAMEBUFFER_COMPLETE {
-                gl.DeleteFramebuffers(1, &mut fbo);
-                gl.DeleteTextures(1, &mut tex);
+                gl.DeleteFramebuffers(1, &fbo);
+                gl.DeleteTextures(1, &tex);
                 return Err(GlesError::FramebufferBindingError);
             }
 
@@ -226,13 +228,13 @@ impl BlurFboLevel {
     unsafe fn destroy(&self, gl: &ffi::Gles2) {
         // SAFETY: Handles were allocated on this GL context and are freed once.
         unsafe {
-            let mut fbo = self.fbo;
-            let mut tex = self.tex;
+            let fbo = self.fbo;
+            let tex = self.tex;
             if fbo != 0 {
-                gl.DeleteFramebuffers(1, &mut fbo);
+                gl.DeleteFramebuffers(1, &fbo);
             }
             if tex != 0 {
-                gl.DeleteTextures(1, &mut tex);
+                gl.DeleteTextures(1, &tex);
             }
         }
     }
@@ -398,7 +400,7 @@ struct PrevElementSnapshot {
     seen_this_frame: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct CachedHaloState {
     id: Id,
     commit: CommitCounter,
@@ -1018,6 +1020,10 @@ pub struct BlurMaskSurfaceInfo {
     pub ignore_alpha: f32,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Raw GLES composite draw pass binds projection, pyramid handles, damage clip, rounded SDF, and optional alpha mask"
+)]
 unsafe fn draw_blur_composite(
     gl: &ffi::Gles2,
     proj: &Mat3,
@@ -1115,11 +1121,8 @@ unsafe fn draw_blur_composite(
     }
 }
 
-static NEXT_BLUR_ID: AtomicU64 = AtomicU64::new(1);
-
-fn next_blur_element_id(tag: u64) -> Id {
-    let n = NEXT_BLUR_ID.fetch_add(1, Ordering::Relaxed);
-    Id::from_raw(tag ^ n)
+fn next_blur_element_id(_tag: u64) -> Id {
+    Id::new()
 }
 
 /// Cached Xray Wallpaper Blur element (`0` FBO passes/frame, `0` damage expansion).
@@ -1526,6 +1529,10 @@ impl CachedBlurElementIds {
 
 /// Runs explicit `R_phys` damage expansion (`02_WM_SPEC.md` §2.3D / `Smithay#1363`) over any
 /// `LiveBlurElement`s in `elements` BEFORE `OutputDamageTracker::render_output` runs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Generic scene-graph damage expansion callback interface shared across Winit and KMS backends"
+)]
 pub fn expand_live_blur_damage_in_scene<E, FWrap, FInspect, FSetScissor>(
     blur_state: &mut OutputBlurState,
     elements: &mut Vec<E>,
@@ -1688,6 +1695,10 @@ pub fn expand_live_blur_damage_in_scene<E, FWrap, FInspect, FSetScissor>(
 }
 
 /// Same helper specialized for `SmallVec<[E; 64]>` used by TTY KMS backend.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Generic scene-graph damage expansion callback interface for SmallVec in KMS backend"
+)]
 pub fn expand_live_blur_damage_in_smallvec<E, FWrap, FInspect, FSetScissor>(
     blur_state: &mut OutputBlurState,
     elements: &mut SmallVec<[E; 64]>,

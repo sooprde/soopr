@@ -2,7 +2,7 @@ use smithay::{
     backend::renderer::{
         ErasedContextId,
         element::{Element, Id, Kind, RenderElement, UnderlyingStorage},
-        gles::{GlesPixelProgram, GlesRenderer, PixelShaderElement, Uniform},
+        gles::{GlesPixelProgram, GlesRenderer, Uniform, element::PixelShaderElement},
         utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
     utils::{
@@ -30,10 +30,6 @@ pub struct ShadowParams {
 }
 
 impl ShadowParams {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Computes logical-coordinate analytic erf() drop shadow parameters"
-    )]
     #[must_use]
     pub fn compute(
         window_rect_local: LogicalRect,
@@ -101,7 +97,7 @@ impl ShadowParams {
     }
 
     #[must_use]
-    pub fn to_uniforms(&self) -> Vec<Uniform<'static>> {
+    pub fn to_uniforms(self) -> Vec<Uniform<'static>> {
         vec![
             Uniform::new("u_shadow_box_logical", self.shadow_box_logical),
             Uniform::new("u_win_box_logical", self.win_box_logical),
@@ -265,8 +261,10 @@ mod tests {
 
     #[test]
     fn shadow_params_enforce_minimum_sigma_and_4px_aligned_bounds() {
-        let mut cfg = ShadowConfig::default();
-        cfg.radius = 0.0;
+        let cfg = ShadowConfig {
+            radius: 0.0,
+            ..ShadowConfig::default()
+        };
         let win = LogicalRect::new(100.0, 80.0, 600.0, 400.0);
         let p = ShadowParams::compute(win, 10.0, &cfg, [0.04, 0.04, 0.06, 0.45], true, 1.0, 1.5);
         assert!(p.sigma >= 0.5);

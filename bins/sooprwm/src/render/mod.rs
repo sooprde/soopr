@@ -18,7 +18,7 @@ use smithay::{
         renderer::{
             ErasedContextId, Renderer, Texture,
             element::{
-                Element, Kind, RenderElementStates, default_primary_scanout_output_compare,
+                Element, Id, Kind, RenderElementStates, default_primary_scanout_output_compare,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 solid::SolidColorRenderElement,
                 surface::{
@@ -63,7 +63,7 @@ use smithay::{
 };
 use soopr_config::{BlurConfig, ShadowConfig};
 use soopr_core::{
-    animation::{ClockSource, ThemeAnimPalette, WindowAnimTrack},
+    animation::{ThemeAnimPalette, WindowAnimTrack},
     geometry::{LogicalRect, OutputScale, snap_border_width},
     id::{OutputId, WindowId, WorkspaceId},
     layout::{PositionedWindow, WindowPlacement},
@@ -77,6 +77,7 @@ use crate::{
             TrackedLayerSurface, render_element_from_fast_shm_layer,
             surface_has_standard_or_fast_buffer,
         },
+        session::{FAIL_CLOSED_LOCK_BACKDROP, surface_has_committed_buffer},
     },
     render::{
         blur::{
@@ -174,6 +175,22 @@ pub fn pre_repaint_output(state: &mut State, output_id: OutputId, frame_target: 
         root_surfaces.push(icon.clone());
     }
 
+    if let Some(lock_surf) = state
+        .core
+        .outputs
+        .get(output_id)
+        .and_then(|rt| rt.lock_surface.as_ref())
+        && lock_surf.alive()
+    {
+        let ls = lock_surf.wl_surface();
+        root_surfaces.push(ls.clone());
+        for (popup, _) in PopupManager::popups_for_surface(ls) {
+            if popup.alive() {
+                root_surfaces.push(popup.wl_surface().clone());
+            }
+        }
+    }
+
     {
         let map = layer_map_for_output(&output_handle);
         for layer in map.layers() {
@@ -267,7 +284,7 @@ pub fn build_output_render_elements(
 
     let mut sink = VecElementSink(&mut scratch);
     let scene_state =
-        build_output_render_elements_generic(renderer, core, output_id, None, &mut sink);
+        build_output_render_elements_generic(renderer, core, output_id, true, false, None, &mut sink);
 
     let blur_cfg = core.config.decoration.blur.clone();
     let (passes, fbo_depth) =
@@ -323,8 +340,15 @@ where
 {
     out.clear();
     let mut sink = SmallVecElementSink(out);
-    let scene_state =
-        build_output_render_elements_generic(renderer, core, output_id, named_cursor_buffer, &mut sink);
+    let scene_state = build_output_render_elements_generic(
+        renderer,
+        core,
+        output_id,
+        true,
+        false,
+        named_cursor_buffer,
+        &mut sink,
+    );
 
     let has_live_blur = out
         .iter()
@@ -370,6 +394,33 @@ where
     }
 
     scene_state
+}
+
+/// Builds the front-to-back render element list for an offscreen/DMA-BUF screen capture pass
+/// (`wlr-screencopy-v1` / `ext-image-copy-capture-v1`), honoring `include_cursor` and fail-closed
+/// `ext-session-lock-v1` isolation without mutating the hardware output's incremental blur damage tracker.
+pub fn build_output_render_elements_for_capture<R>(
+    renderer: &mut R,
+    core: &mut CoreState,
+    output_id: OutputId,
+    include_cursor: bool,
+    named_cursor_buffer: Option<&MemoryRenderBuffer>,
+    out: &mut Vec<SooprRenderElement<R>>,
+) where
+    R: GlesRenderBackend,
+    R::TextureId: Texture + Clone + Send + 'static,
+{
+    out.clear();
+    let mut sink = VecElementSink(out);
+    let _ = build_output_render_elements_generic(
+        renderer,
+        core,
+        output_id,
+        include_cursor,
+        true,
+        named_cursor_buffer,
+        &mut sink,
+    );
 }
 
 trait ElementSink<E> {
@@ -439,6 +490,8 @@ fn build_output_render_elements_generic<R>(
     renderer: &mut R,
     core: &mut CoreState,
     output_id: OutputId,
+    include_cursor: bool,
+    for_capture: bool,
     named_cursor_buffer: Option<&MemoryRenderBuffer>,
     sink: &mut impl ElementSink<SooprRenderElement<R>>,
 ) -> DirectScanoutSceneState
@@ -523,12 +576,140 @@ where
     let (blur_passes, blur_fbo_depth) =
         clamp_blur_passes(u32::from(blur_cfg.passes), mode_size.w, mode_size.h);
 
+    let _ = core.session_lock.refresh_liveness(&core.loop_handle);
+    let session_is_locked = core.session_lock.is_locked();
+
+    let pointer_loc = core.pointer.current_location();
+    let pointer_on_this_output = core.layout.monitors.get(&output_id).is_some_and(|mon| {
+        pointer_loc.x >= mon.logical_rect.x
+            && pointer_loc.x < mon.logical_rect.x + mon.logical_rect.width
+            && pointer_loc.y >= mon.logical_rect.y
+            && pointer_loc.y < mon.logical_rect.y + mon.logical_rect.height
+    });
+
     let Some(out_rt) = core.outputs.get_mut(output_id) else {
         return DirectScanoutSceneState::default();
     };
 
     if !out_rt.dpms_on {
-        out_rt.has_active_animations = false;
+        if !for_capture {
+            out_rt.has_active_animations = false;
+        }
+        return DirectScanoutSceneState::default();
+    }
+
+    // 1. Frontmost: Hardware cursor element (`Kind::Cursor` -> KMS hardware cursor plane).
+    if include_cursor {
+        match &core.cursor_status {
+            CursorImageStatus::Surface(cursor_surf) => {
+                let hotspot = compositor::with_states(cursor_surf, |states| {
+                    states
+                        .data_map
+                        .get::<Mutex<CursorImageAttributes>>()
+                        .and_then(|m| m.lock().ok())
+                        .map(|attrs| attrs.hotspot)
+                        .unwrap_or_default()
+                });
+                let cursor_phys: Point<i32, Physical> =
+                    (pointer_loc - hotspot.to_f64() - output_loc).to_physical_precise_round(scale);
+                let cursor_elems: Vec<SooprRenderElement<R>> = render_elements_from_surface_tree(
+                    renderer,
+                    cursor_surf,
+                    cursor_phys,
+                    scale,
+                    1.0,
+                    Kind::Cursor,
+                );
+                sink.extend(cursor_elems);
+            }
+            CursorImageStatus::Named(_) if pointer_on_this_output => {
+                if let Some(cursor_buf) = named_cursor_buffer {
+                    let cursor_phys: Point<i32, Physical> =
+                        (pointer_loc - output_loc).to_physical_precise_round(scale);
+                    if let Ok(mem_elem) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        cursor_phys.to_f64(),
+                        cursor_buf,
+                        Some(1.0),
+                        None,
+                        None,
+                        Kind::Cursor,
+                    ) {
+                        sink.push(SooprRenderElement::from(mem_elem));
+                    }
+                }
+            }
+            CursorImageStatus::Named(_) | CursorImageStatus::Hidden => {}
+        }
+    }
+
+    // M5b Fail-Closed `ext-session-lock-v1` Isolation:
+    // While locked (including `PendingConfirmation` and `Defunct` after a lockscreen crash), render
+    // ONLY the active `LockSurface` (if alive and mapped) over a full-output opaque blackout buffer.
+    // Zero normal windows, popups, non-lock layer-shell surfaces, closing snapshots, or scanout!
+    if session_is_locked {
+        if let Some(ref ls) = out_rt.lock_surface
+            && (!ls.alive() || !core.session_lock.matches_lock(ls.ext_session_lock()))
+        {
+            out_rt.lock_surface = None;
+        }
+
+        if let Some(ref lock_surf) = out_rt.lock_surface
+            && surface_has_committed_buffer(lock_surf.wl_surface())
+        {
+            let popups: Vec<_> =
+                PopupManager::popups_for_surface(lock_surf.wl_surface()).collect();
+            for (popup, popup_rel_loc) in popups.into_iter().rev() {
+                if !popup.alive() {
+                    continue;
+                }
+                let pgeo = popup.geometry();
+                let ploc = Point::<f64, Logical>::from((
+                    f64::from(popup_rel_loc.x - pgeo.loc.x),
+                    f64::from(popup_rel_loc.y - pgeo.loc.y),
+                ));
+                let pphys: Point<i32, Physical> = ploc.to_physical_precise_round(scale);
+                let pelems: Vec<SooprRenderElement<R>> = render_elements_from_surface_tree(
+                    renderer,
+                    popup.wl_surface(),
+                    pphys,
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                );
+                sink.extend(pelems);
+            }
+
+            let lock_elems: Vec<SooprRenderElement<R>> = render_elements_from_surface_tree(
+                renderer,
+                lock_surf.wl_surface(),
+                Point::from((0, 0)),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            );
+            sink.extend(lock_elems);
+        }
+
+        let log_sz: Size<i32, Logical> =
+            output_phys_size.to_f64().to_logical(frac_scale).to_i32_ceil();
+        let bg_w = log_sz.w.max(1);
+        let bg_h = log_sz.h.max(1);
+        out_rt
+            .lock_backdrop_buffer
+            .update(Size::from((bg_w, bg_h)), FAIL_CLOSED_LOCK_BACKDROP);
+        let backdrop_elem = SolidColorRenderElement::from_buffer(
+            &out_rt.lock_backdrop_buffer,
+            Point::<i32, Physical>::from((0, 0)),
+            scale,
+            1.0,
+            Kind::Unspecified,
+        );
+        sink.push(SooprRenderElement::from(backdrop_elem));
+
+        if !for_capture {
+            out_rt.has_active_animations = false;
+        }
         return DirectScanoutSceneState::default();
     }
 
@@ -617,57 +798,6 @@ where
         shaders,
         pyramid,
     };
-
-    let pointer_loc = core.pointer.current_location();
-    let pointer_on_this_output = core.layout.monitors.get(&output_id).is_some_and(|mon| {
-        pointer_loc.x >= mon.logical_rect.x
-            && pointer_loc.x < mon.logical_rect.x + mon.logical_rect.width
-            && pointer_loc.y >= mon.logical_rect.y
-            && pointer_loc.y < mon.logical_rect.y + mon.logical_rect.height
-    });
-
-    // 1. Frontmost: Hardware cursor element (`Kind::Cursor` -> KMS hardware cursor plane).
-    match &core.cursor_status {
-        CursorImageStatus::Surface(cursor_surf) => {
-            let hotspot = compositor::with_states(cursor_surf, |states| {
-                states
-                    .data_map
-                    .get::<Mutex<CursorImageAttributes>>()
-                    .and_then(|m| m.lock().ok())
-                    .map(|attrs| attrs.hotspot)
-                    .unwrap_or_default()
-            });
-            let cursor_phys: Point<i32, Physical> =
-                (pointer_loc - hotspot.to_f64() - output_loc).to_physical_precise_round(scale);
-            let cursor_elems: Vec<SooprRenderElement<R>> = render_elements_from_surface_tree(
-                renderer,
-                cursor_surf,
-                cursor_phys,
-                scale,
-                1.0,
-                Kind::Cursor,
-            );
-            sink.extend(cursor_elems);
-        }
-        CursorImageStatus::Named(_) if pointer_on_this_output => {
-            if let Some(cursor_buf) = named_cursor_buffer {
-                let cursor_phys: Point<i32, Physical> =
-                    (pointer_loc - output_loc).to_physical_precise_round(scale);
-                if let Ok(mem_elem) = MemoryRenderBufferRenderElement::from_buffer(
-                    renderer,
-                    cursor_phys.to_f64(),
-                    cursor_buf,
-                    Some(1.0),
-                    None,
-                    None,
-                    Kind::Cursor,
-                ) {
-                    sink.push(SooprRenderElement::from(mem_elem));
-                }
-            }
-        }
-        CursorImageStatus::Named(_) | CursorImageStatus::Hidden => {}
-    }
 
     // 2. Drag-and-drop icon surface (when active — occludes fullscreen direct scanout).
     let mut non_cursor_occluder_above = false;
@@ -901,7 +1031,9 @@ where
         );
     }
 
-    if let Some(rt) = core.outputs.get_mut(output_id) {
+    if !for_capture
+        && let Some(rt) = core.outputs.get_mut(output_id)
+    {
         rt.has_active_animations = any_anim_active;
     }
 
@@ -1119,7 +1251,7 @@ fn push_layer_list_elements<R>(
             (eff_rect_local.x, eff_rect_local.y).into(),
             (eff_rect_local.width.max(1.0), eff_rect_local.height.max(1.0)).into(),
         )
-        .to_physical_precise_round::<i32>(ctx.scale);
+        .to_physical_precise_round::<_, i32>(ctx.scale);
 
         let bg_bounds = Rectangle::new((0, 0).into(), eff_size);
         let corner_radius_phys = (corner_radius * ctx.frac_scale).max(0.0) as f32;
@@ -1143,7 +1275,7 @@ fn push_layer_list_elements<R>(
                 layer_phys_bounds,
                 corner_radius_phys,
                 1.0,
-                mask_info,
+                mask_info.map(MaskInput::from),
                 ctx,
                 out,
             );
@@ -1482,9 +1614,7 @@ where
         final_alpha,
         Kind::Unspecified,
     );
-    let Some(vis) = window_visuals.get_mut(win_id) else {
-        return None;
-    };
+    let vis = window_visuals.get_mut(win_id)?;
 
     let root_el_opt = raw_elems.iter().find(|e| e.id() == &root_id);
     let root_is_opaque = root_el_opt
@@ -1590,7 +1720,7 @@ where
             (local_rect.x, local_rect.y).into(),
             (local_rect.width.max(1.0), local_rect.height.max(1.0)).into(),
         )
-        .to_physical_precise_round::<i32>(ctx.scale);
+        .to_physical_precise_round::<_, i32>(ctx.scale);
         let corner_radius_phys = (scaled_radius * ctx.frac_scale).max(0.0) as f32;
 
         if let Some(req_rects) = blur_regions.get(win_id) {
@@ -1614,7 +1744,7 @@ where
                 win_phys_rect,
                 corner_radius_phys,
                 final_alpha,
-                root_mask_commit.map(|c| c),
+                root_mask_commit.map(MaskInput::from),
                 ctx,
                 out,
             );
@@ -1660,6 +1790,10 @@ fn surface_element_is_fully_opaque<R: GlesRenderBackend>(
     Rectangle::subtract_rects_many_in_place(vec![local_bounds], opaque.iter().copied()).is_empty()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Dispatches Cached Xray vs Live Dual Kawase blur element construction with shared scene context"
+)]
 fn push_full_box_blur<R>(
     mode: BlurMode,
     blur_ids: &mut CachedBlurElementIds,
@@ -1718,9 +1852,9 @@ fn push_full_box_blur<R>(
             }));
         }
         BlurMode::Live => {
-            let mask_commit = mask_input.as_ref().and_then(|m| match m {
-                MaskInput::CommitOnly(c) => Some(*c),
-                MaskInput::WithSurface(_, c) => Some(*c),
+            let mask_commit = mask_input.as_ref().map(|m| match m {
+                MaskInput::CommitOnly(c) => *c,
+                MaskInput::WithSurface(_, c) => *c,
             });
             let mask_surface = mask_input.and_then(|m| match m {
                 MaskInput::CommitOnly(_) => None,
@@ -1805,7 +1939,7 @@ fn push_blur_regions_for_rects<R>(
         let rw = f64::from(r.size.w.max(0)) * scale_xy.0;
         let rh = f64::from(r.size.h.max(0)) * scale_xy.1;
         let rect_phys = Rectangle::<f64, Logical>::new((rx, ry).into(), (rw, rh).into())
-            .to_physical_precise_round::<i32>(ctx.scale);
+            .to_physical_precise_round::<_, i32>(ctx.scale);
 
         let Some(bounded) = rect_phys
             .intersection(surface_phys_bounds)
@@ -1905,7 +2039,7 @@ fn push_closing_windows_for_workspace<R>(
             )
                 .into(),
         )
-        .to_physical_precise_round::<i32>(ctx.scale);
+        .to_physical_precise_round::<_, i32>(ctx.scale);
 
         let buf_log = closing
             .snapshot
@@ -2007,6 +2141,84 @@ pub fn post_render_output(
             Some(Duration::ZERO),
             |_, _| Some(output.clone()),
         );
+    }
+
+    if core.session_lock.is_locked() {
+        if let Some(ref lock_surf) = out_rt.lock_surface
+            && lock_surf.alive()
+        {
+            let ls = lock_surf.wl_surface();
+            with_surfaces_surface_tree(ls, |surf, states| {
+                output.enter(surf);
+                fractional_scale::with_fractional_scale(states, |fs| {
+                    fs.set_preferred_scale(output_frac_scale);
+                });
+                if let Some(rs) = render_states {
+                    update_surface_primary_scanout_output(
+                        surf,
+                        output,
+                        states,
+                        None,
+                        rs,
+                        default_primary_scanout_output_compare,
+                    );
+                }
+                signal_fifo(surf, states, &mut unblocked_clients);
+            });
+            if let Some(fb) = dmabuf_feedback {
+                send_dmabuf_feedback_surface_tree(
+                    ls,
+                    output,
+                    |surf, states| {
+                        surface_primary_scanout_output(surf, states)
+                            .or_else(|| Some(output.clone()))
+                    },
+                    |_, _| &fb.render_feedback,
+                );
+            }
+            if let (Some(pf), Some(rs)) = (&mut presentation_feedback, render_states) {
+                take_presentation_feedback_surface_tree(
+                    ls,
+                    pf,
+                    |surf, states| {
+                        surface_primary_scanout_output(surf, states)
+                            .or_else(|| Some(output.clone()))
+                    },
+                    |surf, _| surface_presentation_feedback_flags_from_states(surf, None, rs),
+                );
+            }
+            send_frames_surface_tree(
+                ls,
+                output,
+                frame_time,
+                Some(Duration::ZERO),
+                |surf, states| {
+                    surface_primary_scanout_output(surf, states).or_else(|| Some(output.clone()))
+                },
+            );
+
+            for (popup, _) in PopupManager::popups_for_surface(ls) {
+                if !popup.alive() {
+                    continue;
+                }
+                let psurf = popup.wl_surface();
+                with_surfaces_surface_tree(psurf, |surf, states| {
+                    output.enter(surf);
+                    fractional_scale::with_fractional_scale(states, |fs| {
+                        fs.set_preferred_scale(output_frac_scale);
+                    });
+                    signal_fifo(surf, states, &mut unblocked_clients);
+                });
+                send_frames_surface_tree(
+                    psurf,
+                    output,
+                    frame_time,
+                    Some(Duration::ZERO),
+                    |_, _| Some(output.clone()),
+                );
+            }
+        }
+        return (presentation_feedback, unblocked_clients);
     }
 
     if let Some(ref dnd_surf) = core.dnd_icon
@@ -2218,6 +2430,20 @@ pub fn drain_current_and_pending_frame_callbacks(core: &CoreState) {
         roots.push(icon.clone());
     }
 
+    for out_rt in core.outputs.values() {
+        if let Some(ref lock_surf) = out_rt.lock_surface
+            && lock_surf.alive()
+        {
+            let ls = lock_surf.wl_surface();
+            roots.push(ls.clone());
+            for (popup, _) in PopupManager::popups_for_surface(ls) {
+                if popup.alive() {
+                    roots.push(popup.wl_surface().clone());
+                }
+            }
+        }
+    }
+
     for tracked in core.tracked_layers.values() {
         let ls = tracked.desktop_layer.wl_surface();
         if ls.alive() {
@@ -2342,6 +2568,14 @@ pub fn window_geometry_rect(wl_surface: &WlSurface) -> Option<Rectangle<i32, Log
             .current()
             .geometry
     })
+}
+
+/// Returns the client-committed `xdg_surface.set_window_geometry` origin offset `(x, y)` (or `(0, 0)`).
+#[must_use]
+pub fn window_geometry_offset(wl_surface: &WlSurface) -> Point<i32, Logical> {
+    window_geometry_rect(wl_surface)
+        .map(|rect| rect.loc)
+        .unwrap_or_default()
 }
 
 /// Helper keeping `OutputRuntime` scratch vectors cleanly initialized.
