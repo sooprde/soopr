@@ -11,6 +11,11 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+libc.workspace = true
+notify-debouncer-full.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 soopr-config.workspace = true
 soopr-ipc.workspace = true
 soopr-theme.workspace = true

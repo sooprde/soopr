@@ -460,11 +460,13 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
 
     event_loop
         .run(None, &mut state, |state| {
+            profiling::scope!("compositor_dispatch_tick");
             state.core.clock.sync_live();
             state.flush_coalesced_ipc_events();
             if let Err(err) = state.core.display_handle.flush_clients() {
                 tracing::error!(error = %err, "Failed to flush Wayland clients");
             }
+            profiling::finish_frame!();
         })
         .map_err(|err| format!("calloop event loop exited with error: {err}"))?;
 
@@ -536,6 +538,11 @@ fn main() -> ExitCode {
     }
 
     install_lock_free_panic_hook();
+
+    #[cfg(feature = "tracy")]
+    let _tracy_client = tracy_client::Client::start();
+    #[cfg(feature = "tracy")]
+    profiling::register_thread!("sooprwm-main");
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();

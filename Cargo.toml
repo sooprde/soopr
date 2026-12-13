@@ -54,16 +54,23 @@ smithay-drm-extras = { git = "https://github.com/Smithay/smithay.git", rev = "84
 
 # Ecosystem crates
 ahash = "0.8"
+blake3 = "1"
 calloop = { version = "0.14.5", features = ["executor", "signals"] }
 clap = { version = "4.5", features = ["derive"] }
+fast_image_resize = "6.0"
 glam = "0.33"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 indexmap = { version = "2.14", features = ["serde"] }
 libc = "0.2"
 mimalloc = { version = "0.1", default-features = false }
+minijinja = { version = "3.1.0", features = ["builtins", "serde"] }
 notify-debouncer-full = { version = "0.8", default-features = false }
+okolors = { version = "0.9.0", default-features = false, features = ["std", "image"] }
+palette = "0.7.6"
+profiling = "1.0"
 proptest = "1.6"
 regex = "1.11"
-rustix = { version = "1.0.7", features = ["fs", "net", "process", "time"] }
+rustix = { version = "1.0.7", features = ["event", "fs", "net", "param", "pipe", "process", "time"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 slotmap = { version = "1.1.1", features = ["serde"] }
@@ -72,5 +79,6 @@ toml = "1.0"
 toml_edit = "0.25"
 tracing = "0.1.37"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracy-client = { version = "0.18.4", default-features = false, features = ["ondemand"] }
 xkbcommon = "0.9"
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }

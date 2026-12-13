@@ -395,9 +395,135 @@ fn resolve_builtin_theme_preset(preset: &str, mode: &str) -> Result<ThemeGpuUnif
             shadow_color_srgb: [0.07, 0.06, 0.10, 0.45],
             backdrop_srgb: [0.10, 0.09, 0.14, 1.0],
         }),
-        other => Err(format!(
-            "unknown built-in theme `{other}` (full `sooprtheme` daemon arrives in Milestone 6)"
-        )),
+        "gruvbox-material" => Ok(ThemeGpuUniforms {
+            theme_name: String::from("gruvbox-material"),
+            is_dark: !force_light,
+            active_border_start_srgb: [0.49, 0.68, 0.64, 1.0],
+            active_border_end_srgb: [0.85, 0.65, 0.34, 1.0],
+            inactive_border_srgb: [0.31, 0.29, 0.27, 1.0],
+            urgent_border_srgb: [0.92, 0.41, 0.38, 1.0],
+            shadow_color_srgb: [0.06, 0.07, 0.07, 0.45],
+            backdrop_srgb: [0.11, 0.13, 0.13, 1.0],
+        }),
+        "catppuccin-latte" => Ok(ThemeGpuUniforms {
+            theme_name: String::from("catppuccin-latte"),
+            is_dark: false,
+            active_border_start_srgb: [0.12, 0.34, 0.77, 1.0],
+            active_border_end_srgb: [0.45, 0.22, 0.72, 1.0],
+            inactive_border_srgb: [0.74, 0.75, 0.80, 1.0],
+            urgent_border_srgb: [0.72, 0.11, 0.23, 1.0],
+            shadow_color_srgb: [0.55, 0.56, 0.63, 0.28],
+            backdrop_srgb: [0.89, 0.90, 0.93, 1.0],
+        }),
+        other => Err(format!("unknown built-in theme `{other}`")),
+    }
+}
+
+fn resolve_sooprtheme_socket() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("SOOPRTHEME_SOCKET")
+        && !explicit.is_empty()
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    let runtime_dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    if let Some(wl) = std::env::var_os("WAYLAND_DISPLAY")
+        && !wl.is_empty()
+    {
+        let candidate = runtime_dir.join(format!("sooprtheme.{}.sock", wl.to_string_lossy()));
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    let fallback = runtime_dir.join("sooprtheme.sock");
+    if fallback.exists() {
+        return Some(fallback);
+    }
+    None
+}
+
+fn try_forward_to_sooprtheme_daemon(
+    preset: &str,
+    wallpaper: Option<&Path>,
+    mode: &str,
+) -> Option<Result<(), String>> {
+    let sock = resolve_sooprtheme_socket()?;
+    let mut stream = UnixStream::connect(&sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto",
+        "dark" => "dark",
+        "light" => "light",
+        other => {
+            return Some(Err(format!(
+                "invalid polarity mode `{other}` (expected auto, dark, or light)"
+            )));
+        }
+    };
+
+    let payload = serde_json::json!({
+        "cmd": "set",
+        "args": {
+            "preset": preset,
+            "wallpaper": wallpaper,
+            "mode": normalized_mode,
+            "sync": true,
+        }
+    });
+    let mut wire = serde_json::to_vec(&payload).ok()?;
+    wire.push(b'\n');
+    if stream.write_all(&wire).is_err() || stream.flush().is_err() {
+        return None;
+    }
+
+    let mut reader = io::BufReader::new(stream);
+    let mut line = String::new();
+    if io::BufRead::read_line(&mut reader, &mut line).is_err() || line.is_empty() {
+        return None;
+    }
+    let parsed: Result<serde_json::Value, String> = match serde_json::from_str(&line) {
+        Ok(val) => val,
+        Err(err) => return Some(Err(format!("invalid reply from sooprtheme daemon: {err}"))),
+    };
+    Some(parsed.map(|_| ()))
+}
+
+fn invoke_sooprtheme_cli_fallback(
+    preset: &str,
+    wallpaper: Option<&Path>,
+    mode: &str,
+    explicit_compositor_socket: Option<&Path>,
+    as_json: bool,
+) -> Result<(), String> {
+    let sibling_bin = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("sooprtheme")))
+        .filter(|p| p.is_file());
+    let program = sibling_bin.unwrap_or_else(|| PathBuf::from("sooprtheme"));
+
+    let mut cmd = std::process::Command::new(&program);
+    if as_json {
+        cmd.arg("--json");
+    }
+    cmd.args(["set", preset, "--mode", mode]);
+    if let Some(wall) = wallpaper {
+        cmd.arg("--wallpaper").arg(wall);
+    }
+    if let Some(comp_sock) = explicit_compositor_socket {
+        cmd.arg("--compositor-socket").arg(comp_sock);
+    }
+
+    let status = cmd.status().map_err(|err| {
+        format!(
+            "failed to invoke `{}` for theme extraction/sync: {err}",
+            program.display()
+        )
+    })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`{}` exited with {status}", program.display()))
     }
 }
 
@@ -652,6 +778,39 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if let Commands::Theme {
+        sub:
+            ThemeSubcommand::Set {
+                preset,
+                wallpaper,
+                mode,
+            },
+    } = &cli.command
+    {
+        if cli.socket.is_none()
+            && let Some(daemon_outcome) =
+                try_forward_to_sooprtheme_daemon(preset, wallpaper.as_deref(), mode)
+        {
+            daemon_outcome?;
+            return print_response(&Response::Handled, cli.json);
+        }
+
+        let needs_full_theme_engine = wallpaper.is_some()
+            || preset.eq_ignore_ascii_case("wallpaper")
+            || preset.eq_ignore_ascii_case("auto")
+            || resolve_builtin_theme_preset(preset, mode).is_err();
+
+        if needs_full_theme_engine {
+            return invoke_sooprtheme_cli_fallback(
+                preset,
+                wallpaper.as_deref(),
+                mode,
+                cli.socket.as_deref(),
+                cli.json,
+            );
+        }
+    }
+
     let socket_path = resolve_socket_path(cli.socket)?;
 
     if matches!(cli.command, Commands::Events) {
@@ -680,17 +839,10 @@ fn run(cli: Cli) -> Result<(), String> {
             sub:
                 ThemeSubcommand::Set {
                     preset,
-                    wallpaper,
+                    wallpaper: _,
                     mode,
                 },
-        } => {
-            if wallpaper.is_some() || preset.eq_ignore_ascii_case("wallpaper") {
-                return Err(String::from(
-                    "dynamic wallpaper color extraction requires `sooprtheme` daemon (Milestone 6); use a built-in preset name in M3a",
-                ));
-            }
-            Request::ApplyTheme(resolve_builtin_theme_preset(&preset, &mode)?)
-        }
+        } => Request::ApplyTheme(resolve_builtin_theme_preset(&preset, &mode)?),
         Commands::Events => return Ok(()),
     };
 

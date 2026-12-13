@@ -13,6 +13,11 @@ workspace = true
 default = []
 mimalloc-alloc = ["dep:mimalloc"]
 mlockall = []
+tracy = [
+    "dep:tracy-client",
+    "profiling/profile-with-tracy",
+    "smithay/tracy_gpu_profiling",
+]
 
 [dependencies]
 ahash.workspace = true
@@ -22,6 +27,7 @@ glam.workspace = true
 indexmap.workspace = true
 libc.workspace = true
 mimalloc = { workspace = true, optional = true }
+profiling.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
 slotmap.workspace = true
@@ -33,4 +39,5 @@ soopr-core.workspace = true
 soopr-ipc.workspace = true
 tracing = { workspace = true, features = ["max_level_trace", "release_max_level_debug"] }
 tracing-subscriber.workspace = true
+tracy-client = { workspace = true, optional = true }
 zbus.workspace = true
