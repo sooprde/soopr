@@ -165,13 +165,7 @@ impl<T: Animatable> AnimTrack<T> {
     }
 
     #[must_use]
-    pub fn start(
-        from: T,
-        to: T,
-        now: Duration,
-        duration: Duration,
-        curve: CubicBezier,
-    ) -> Self {
+    pub fn start(from: T, to: T, now: Duration, duration: Duration, curve: CubicBezier) -> Self {
         if duration.is_zero() || from == to {
             return Self::settled(to);
         }
@@ -462,10 +456,7 @@ impl ClosingAnimTrack {
     }
 
     pub fn tick(&mut self, now: Duration) -> (LogicalRect, f32) {
-        (
-            self.rect.tick(now),
-            self.opacity.tick(now).clamp(0.0, 1.0),
-        )
+        (self.rect.tick(now), self.opacity.tick(now).clamp(0.0, 1.0))
     }
 
     #[inline]
@@ -643,7 +634,8 @@ impl ThemeColorAnim {
             .retarget(target.urgent_border, now, duration, curve);
         self.shadow_color
             .retarget(target.shadow_color, now, duration, curve);
-        self.backdrop.retarget(target.backdrop, now, duration, curve);
+        self.backdrop
+            .retarget(target.backdrop, now, duration, curve);
     }
 
     pub fn snap_to(&mut self, target: ThemeAnimPalette) {

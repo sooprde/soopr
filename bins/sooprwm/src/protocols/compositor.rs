@@ -121,16 +121,17 @@ impl CompositorHandler for State {
 
                 let slot_guard = SyncobjBlockerSlotGuard(client.clone());
                 if let Ok((blocker, source)) = acquire_point.generate_blocker() {
-                    let insert_res = state.core.loop_handle.insert_source(
-                        source,
-                        move |(), &mut (), data| {
-                            let _slot_guard = &slot_guard;
-                            let dh = data.core.display_handle.clone();
-                            data.client_compositor_state(&client)
-                                .blocker_cleared(data, &dh);
-                            Ok(())
-                        },
-                    );
+                    let insert_res =
+                        state
+                            .core
+                            .loop_handle
+                            .insert_source(source, move |(), &mut (), data| {
+                                let _slot_guard = &slot_guard;
+                                let dh = data.core.display_handle.clone();
+                                data.client_compositor_state(&client)
+                                    .blocker_cleared(data, &dh);
+                                Ok(())
+                            });
                     if insert_res.is_ok() {
                         add_blocker(surface, blocker);
                     }
@@ -284,10 +285,7 @@ impl DrmLeaseHandler for State {
         let Backend::Tty(ref tty) = self.backend else {
             return Err(LeaseRejected::default());
         };
-        let dev = tty
-            .devices
-            .get(&node)
-            .ok_or_else(LeaseRejected::default)?;
+        let dev = tty.devices.get(&node).ok_or_else(LeaseRejected::default)?;
         if request.connectors.is_empty() {
             return Err(LeaseRejected::default());
         }
@@ -429,7 +427,10 @@ mod tests {
     fn background_effect_region_evaluates_add_subtract_and_bounds() {
         let region = RegionAttributes {
             rects: vec![
-                (RectangleKind::Add, Rectangle::new((0, 0).into(), (400, 300).into())),
+                (
+                    RectangleKind::Add,
+                    Rectangle::new((0, 0).into(), (400, 300).into()),
+                ),
                 (
                     RectangleKind::Subtract,
                     Rectangle::new((100, 50).into(), (200, 100).into()),
@@ -440,10 +441,10 @@ mod tests {
         let out = evaluate_blur_region_rects(&region, bounds);
         assert!(!out.is_empty());
         // Verify subtracted cutout is absent while surrounding edges remain within bounds.
-        assert!(
-            out.iter()
-                .all(|r| r.loc.x >= 0 && r.loc.y >= 0 && r.loc.x + r.size.w <= 350 && r.loc.y + r.size.h <= 250)
-        );
+        assert!(out.iter().all(|r| r.loc.x >= 0
+            && r.loc.y >= 0
+            && r.loc.x + r.size.w <= 350
+            && r.loc.y + r.size.h <= 250));
         let hole = Rectangle::new((100, 50).into(), (200, 100).into());
         assert!(out.iter().all(|r| r.intersection(hole).is_none()));
     }

@@ -79,11 +79,29 @@ enum Commands {
     /// Subscribe to the live NDJSON `EventStream` (starts with handshake + 4 initial snapshots).
     Events,
 
-    /// Push GPU shader theme uniforms (`sooprtheme` full wallpaper extraction arrives in M6).
+    /// Push GPU shader theme uniforms or extract dynamic perceptual wallpaper themes via `sooprtheme`.
     Theme {
         #[command(subcommand)]
         sub: ThemeSubcommand,
     },
+
+    /// Bootstrap portable default `~/.config/soopr/soopr.toml`, companion configs, and initial theme cache.
+    Init(InitArgs),
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    /// Overwrite soopr.toml and included Waybar, SwayNC and GTK configs.
+    #[arg(long = "force")]
+    force: bool,
+
+    /// Only bootstrap `~/.config/soopr/soopr.toml` and skip companion configs.
+    #[arg(long = "no-companions")]
+    no_companions: bool,
+
+    /// Initial theme preset to pre-render into `~/.cache/soopr/theme/`.
+    #[arg(long = "theme", default_value = "catppuccin-mocha")]
+    theme: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -777,7 +795,40 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
     }
 }
 
+fn run_init(args: &InitArgs, as_json: bool) -> Result<(), String> {
+    let opts = soopr_config::BootstrapOptions {
+        force_soopr_toml: args.force,
+        include_companions: !args.no_companions,
+    };
+    let cfg_root = soopr_config::default_xdg_config_root();
+    let mut report =
+        soopr_config::bootstrap_user_config_dir(&cfg_root, opts).map_err(|e| e.to_string())?;
+    report.theme_cache_rendered =
+        soopr_config::ensure_initial_theme_cache_rendered(&args.theme, true);
+
+    if as_json {
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{json}");
+    } else {
+        println!(
+            "Bootstrapped soopr configuration in `{}` (created={}, preserved_existing={}, theme_cache_rendered={})",
+            cfg_root.display(),
+            report.created_files.len(),
+            report.skipped_existing.len(),
+            report.theme_cache_rendered,
+        );
+        for created in &report.created_files {
+            println!("  + {}", created.display());
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    if let Commands::Init(ref init_args) = cli.command {
+        return run_init(init_args, cli.json);
+    }
+
     if let Commands::Theme {
         sub:
             ThemeSubcommand::Set {
@@ -843,7 +894,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     mode,
                 },
         } => Request::ApplyTheme(resolve_builtin_theme_preset(&preset, &mode)?),
-        Commands::Events => return Ok(()),
+        Commands::Events | Commands::Init(_) => return Ok(()),
     };
 
     let response = send_one_shot(&socket_path, &request)?;

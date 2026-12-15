@@ -96,20 +96,106 @@ pub fn build_osc_escape_payload(palette: &SemanticPalette) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Maximum accepted length for a `dconf` INI theme name.
+const MAX_DCONF_THEME_NAME_LEN: usize = 64;
+
+/// Inclusive bounds for `cursor-size` written into the `dconf` INI payload.
+const CURSOR_SIZE_MIN: u32 = 8;
+const CURSOR_SIZE_MAX: u32 = 256;
+
+/// Strips every character outside `[A-Za-z0-9._+- ]` from a `dconf` INI theme name.
+///
+/// A hostile `gtk-theme` / `icon-theme` / `cursor-theme` value otherwise reaches the payload
+/// verbatim, letting it close the quoted slot with `'`, open a fresh `[section]` with `[`/`]`,
+/// or inject arbitrary `key=value` lines through unfiltered newlines.
+#[must_use]
+pub fn sanitize_dconf_theme_name(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if out.len() >= MAX_DCONF_THEME_NAME_LEN {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | ' ') {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Resolves the effective GTK 3 theme name for `dconf` (`/org/gnome/desktop/interface/gtk-theme`),
+/// mapping default `Adwaita*` / `adw-gtk3*` values atomically to `'adw-gtk3-dark'` (`Dark`) or
+/// `'adw-gtk3'` (`Light`) so GTK 3 apps (`gtk3.css`) stay polarity-aligned with GTK 4 / libadwaita (`gtk4.css`).
+#[must_use]
+pub fn resolve_gtk_theme_for_polarity(configured: &str, polarity: ThemePolarity) -> String {
+    let sanitized = sanitize_dconf_theme_name(configured);
+    let is_default_adwaita_family = sanitized.is_empty()
+        || sanitized.eq_ignore_ascii_case("Adwaita")
+        || sanitized.eq_ignore_ascii_case("Adwaita-dark")
+        || sanitized.eq_ignore_ascii_case("adw-gtk3")
+        || sanitized.eq_ignore_ascii_case("adw-gtk3-dark");
+    if is_default_adwaita_family {
+        match polarity {
+            ThemePolarity::Dark => String::from("adw-gtk3-dark"),
+            ThemePolarity::Light => String::from("adw-gtk3"),
+        }
+    } else {
+        sanitized
+    }
+}
+
+#[must_use]
+fn resolve_icon_theme_for_polarity(configured: &str, polarity: ThemePolarity) -> String {
+    let sanitized = sanitize_dconf_theme_name(configured);
+    let is_default_papirus_family = sanitized.is_empty()
+        || sanitized.eq_ignore_ascii_case("Papirus")
+        || sanitized.eq_ignore_ascii_case("Papirus-Dark")
+        || sanitized.eq_ignore_ascii_case("Papirus-Light");
+    if is_default_papirus_family {
+        match polarity {
+            ThemePolarity::Dark => String::from("Papirus-Dark"),
+            ThemePolarity::Light => String::from("Papirus-Light"),
+        }
+    } else {
+        sanitized
+    }
+}
+
+#[must_use]
+fn resolve_cursor_theme_for_polarity(configured: &str, polarity: ThemePolarity) -> String {
+    let sanitized = sanitize_dconf_theme_name(configured);
+    if sanitized.is_empty() {
+        match polarity {
+            ThemePolarity::Dark => String::from("catppuccin-mocha-light-cursors"),
+            ThemePolarity::Light => String::from("catppuccin-latte-dark-cursors"),
+        }
+    } else {
+        sanitized
+    }
+}
+
 /// Formats the single-transaction `dconf load /org/gnome/desktop/interface/` INI payload
-/// (`03_THEME_SPEC.md` §3.2).
+/// (`03_THEME_SPEC.md` §3.2), pairing `color-scheme` (`'prefer-dark'` / `'prefer-light'` for GTK 4 + `gtk4.css`)
+/// with `gtk-theme` (`'adw-gtk3-dark'` / `'adw-gtk3'` for GTK 3 + `gtk3.css`) atomically.
 #[must_use]
 pub fn build_dconf_interface_payload(palette: &SemanticPalette) -> String {
     let scheme = match palette.polarity {
         ThemePolarity::Dark => "prefer-dark",
         ThemePolarity::Light => "prefer-light",
     };
+    let gtk_theme = resolve_gtk_theme_for_polarity(&palette.gtk.gtk_theme, palette.polarity);
+    let icon_theme = resolve_icon_theme_for_polarity(&palette.gtk.icon_theme, palette.polarity);
+    let cursor_theme =
+        resolve_cursor_theme_for_polarity(&palette.gtk.cursor_theme, palette.polarity);
+    let cursor_size = if palette.gtk.cursor_size == 0 {
+        24
+    } else {
+        palette
+            .gtk
+            .cursor_size
+            .clamp(CURSOR_SIZE_MIN, CURSOR_SIZE_MAX)
+    };
     format!(
-        "[/]\ncolor-scheme='{scheme}'\ngtk-theme='{}'\nicon-theme='{}'\ncursor-theme='{}'\ncursor-size={}\n",
-        palette.gtk.gtk_theme.replace('\'', ""),
-        palette.gtk.icon_theme.replace('\'', ""),
-        palette.gtk.cursor_theme.replace('\'', ""),
-        palette.gtk.cursor_size,
+        "[/]\ncolor-scheme='{scheme}'\ngtk-theme='{gtk_theme}'\nicon-theme='{icon_theme}'\ncursor-theme='{cursor_theme}'\ncursor-size={cursor_size}\n"
     )
 }
 
@@ -197,41 +283,100 @@ pub fn push_theme_to_compositor(
     }
 }
 
-/// Applies wallpaper transition via `awww img <path> --namespace wallpaper --transition-type wave --transition-fps 60`
-/// with up to 5 retry attempts spaced by `100 ms` (`03_THEME_SPEC.md` §3.2).
-#[must_use]
-pub fn sync_wallpaper_awww(wallpaper_path: &Path) -> bool {
-    #[derive(Debug)]
-    enum AwwwOutcome {
-        MissingBinary,
-        Failed,
+/// Builds the `awww img` argv with every flag *before* the `--` separator and the wallpaper
+/// path last, so a hostile path (`-e`, `--namespace`, ...) can never be parsed as a flag.
+pub(crate) fn awww_img_args(wallpaper_path: &Path) -> Vec<std::ffi::OsString> {
+    let mut argv = vec![
+        std::ffi::OsString::from("img"),
+        std::ffi::OsString::from("--namespace"),
+        std::ffi::OsString::from("wallpaper"),
+        std::ffi::OsString::from("--transition-type"),
+        std::ffi::OsString::from("wave"),
+        std::ffi::OsString::from("--transition-fps"),
+        std::ffi::OsString::from("60"),
+        std::ffi::OsString::from("--"),
+    ];
+    argv.push(wallpaper_path.as_os_str().to_os_string());
+    argv
+}
+
+/// Builds the `swww img` fallback argv with the same flag-before-`--` contract.
+pub(crate) fn swww_img_args(wallpaper_path: &Path) -> Vec<std::ffi::OsString> {
+    let mut argv = vec![
+        std::ffi::OsString::from("img"),
+        std::ffi::OsString::from("--transition-type"),
+        std::ffi::OsString::from("wave"),
+        std::ffi::OsString::from("--transition-fps"),
+        std::ffi::OsString::from("60"),
+        std::ffi::OsString::from("--"),
+    ];
+    argv.push(wallpaper_path.as_os_str().to_os_string());
+    argv
+}
+
+// A successful img only acknowledges the request. Confirm that the same
+// daemon reports the selected image on an output before persisting Active.
+fn wallpaper_visible(client: &str, path: &Path) -> bool {
+    let mut query = Command::new(client);
+    query.arg("query");
+    if client == "awww" {
+        query.args(["--namespace", "wallpaper"]);
     }
-
-    let outcome = retry_with_backoff(AWWW_MAX_ATTEMPTS, AWWW_RETRY_DELAY, |_attempt| {
-        let status_res = Command::new("awww")
-            .arg("img")
-            .arg(wallpaper_path)
-            .args([
-                "--namespace",
-                "wallpaper",
-                "--transition-type",
-                "wave",
-                "--transition-fps",
-                "60",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
-        match status_res {
-            Ok(status) if status.success() => Ok(true),
-            Ok(_) => Err(AwwwOutcome::Failed),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(_) => Err(AwwwOutcome::MissingBinary),
+    let expected = path.as_os_str().as_encoded_bytes();
+    // A slow transition may still report the previous image for several frames.
+    retry_with_backoff(20, AWWW_RETRY_DELAY, |_| {
+        let reply = query.output().map_err(|_| ())?;
+        if reply.status.success()
+            && reply.stdout.split(|b| *b == b'\n').any(|line| {
+                line.strip_suffix(expected)
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b" "))
+            })
+        {
+            Ok(())
+        } else {
+            Err(())
         }
-    });
+    })
+    .is_ok()
+}
 
+pub fn sync_wallpaper_awww(wallpaper_path: &Path) -> bool {
+    // A client can be installed without its matching daemon. The legacy
+    // swww pair uses its default socket, awww uses the session namespace.
+    let clients = [
+        ("awww", awww_img_args(wallpaper_path)),
+        ("swww", swww_img_args(wallpaper_path)),
+    ];
+    let outcome = retry_with_backoff(AWWW_MAX_ATTEMPTS, AWWW_RETRY_DELAY, |attempt| {
+        let mut found = false;
+        for (client, args) in &clients {
+            match Command::new(client)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    if wallpaper_visible(client, wallpaper_path) {
+                        return Ok(true);
+                    }
+                    tracing::warn!(client, path = %wallpaper_path.display(),
+                        display = ?std::env::var_os("WAYLAND_DISPLAY"),
+                        runtime = ?std::env::var_os("XDG_RUNTIME_DIR"),
+                        "wallpaper daemon did not confirm image");
+                    return Ok(false);
+                }
+                Ok(out) => tracing::warn!(client, attempt, status = %out.status,
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(), "wallpaper update failed"),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => tracing::warn!(client, %err, "cannot run wallpaper client"),
+            }
+            found = true;
+        }
+        if found { Err(()) } else { Ok(false) }
+    });
+    if matches!(outcome, Ok(false)) {
+        tracing::warn!("no awww or swww wallpaper client installed");
+    }
     matches!(outcome, Ok(true))
 }
 
@@ -258,13 +403,13 @@ fn process_uptime_ms(pid: i32, system_uptime_secs: f64, clk_tck: f64) -> Option<
 
 #[derive(Debug, Default)]
 struct ProcScanResult {
-    waybar_signaled: usize,
+    mature_waybar_pids: Vec<i32>,
     terminals_signaled: usize,
     has_mako: bool,
     has_swaync: bool,
 }
 
-fn signal_owned_processes() -> ProcScanResult {
+fn scan_owned_processes_and_signal_terminals() -> ProcScanResult {
     let mut res = ProcScanResult::default();
     let current_uid = getuid().as_raw();
     let self_pid = std::process::id() as i32;
@@ -307,11 +452,8 @@ fn signal_owned_processes() -> ProcScanResult {
             "waybar" => {
                 let mature = process_uptime_ms(raw_pid, sys_uptime, clk_tck)
                     .is_none_or(|age_ms| age_ms >= WAYBAR_MIN_UPTIME_MS);
-                if mature
-                    && let Some(pid) = Pid::from_raw(raw_pid)
-                    && kill_process(pid, Signal::USR2).is_ok()
-                {
-                    res.waybar_signaled += 1;
+                if mature {
+                    res.mature_waybar_pids.push(raw_pid);
                 }
             }
             "kitty" | "nvim" => {
@@ -393,7 +535,7 @@ fn reload_notification_daemon(has_mako: bool, has_swaync: bool) -> bool {
     }
     if has_swaync {
         match Command::new("swaync-client")
-            .arg("-rs")
+            .args(["-rs", "-sw"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -408,7 +550,21 @@ fn reload_notification_daemon(has_mako: bool, has_swaync: bool) -> bool {
     reloaded
 }
 
-/// Applies GTK 3 / GTK 4 / XDG Desktop Portal settings in a single atomic `dconf load` pipe transaction.
+fn signal_mature_waybar(pids: &[i32]) -> usize {
+    let mut signaled = 0_usize;
+    for &raw_pid in pids {
+        if let Some(pid) = Pid::from_raw(raw_pid)
+            && kill_process(pid, Signal::USR2).is_ok()
+        {
+            signaled += 1;
+        }
+    }
+    signaled
+}
+
+/// Applies GTK 3 (`gtk-theme` -> `'adw-gtk3-dark'` / `'adw-gtk3'`) and GTK 4 / libadwaita / XDG
+/// Desktop Portal (`color-scheme` -> `'prefer-dark'` / `'prefer-light'`) settings in a single
+/// atomic `dconf load /org/gnome/desktop/interface/` pipe transaction.
 #[must_use]
 pub fn sync_gtk_dconf_atomic(palette: &SemanticPalette) -> bool {
     let payload = build_dconf_interface_payload(palette);
@@ -435,7 +591,12 @@ pub fn sync_gtk_dconf_atomic(palette: &SemanticPalette) -> bool {
     child.wait().is_ok_and(|st| st.success())
 }
 
-/// Executes all 6 live sync targets in parallel after atomic template writes complete (`03_THEME_SPEC.md` §3.2).
+/// Executes all 6 live sync targets after atomic template writes (`gtk3.css`, `gtk4.css`,
+/// `waybar.css`, `swaync.css`, `kitty.conf`, `fuzzel.ini`, `rofi.rasi`, `mako.conf`) complete
+/// (`03_THEME_SPEC.md` §3.2).
+///
+/// Commits the atomic `dconf load` polarity transaction before signaling GTK 3 (`waybar` `SIGUSR2`)
+/// and GTK 4 (`swaync-client -rs -sw`) companions so neither reloads CSS against stale polarity state.
 #[must_use]
 pub fn orchestrate_live_sync(
     palette: &SemanticPalette,
@@ -453,19 +614,21 @@ pub fn orchestrate_live_sync(
 
         let dconf_handle = scope.spawn(|| sync_gtk_dconf_atomic(palette));
 
-        let proc_scan = signal_owned_processes();
+        let proc_scan = scan_owned_processes_and_signal_terminals();
         let ptys_updated = broadcast_osc_to_user_ptys(&osc_payload);
+
+        let gtk_dconf_loaded = dconf_handle.join().unwrap_or(false);
+        let waybar_signaled = signal_mature_waybar(&proc_scan.mature_waybar_pids);
         let notification_reloaded =
             reload_notification_daemon(proc_scan.has_mako, proc_scan.has_swaync);
 
         let compositor_updated = comp_handle.join().unwrap_or(false);
         let wallpaper_applied = wall_handle.join().unwrap_or(false);
-        let gtk_dconf_loaded = dconf_handle.join().unwrap_or(false);
 
         SyncReport {
             compositor_updated,
             wallpaper_applied,
-            waybar_signaled: proc_scan.waybar_signaled,
+            waybar_signaled,
             terminals_signaled: proc_scan.terminals_signaled,
             ptys_updated,
             notification_reloaded,

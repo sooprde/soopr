@@ -14,7 +14,8 @@ use smithay::{
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            ImportDma, ImportEgl, ImportMemWl, damage::OutputDamageTracker,
+            ImportDma, ImportEgl, ImportMemWl,
+            damage::OutputDamageTracker,
             multigpu::{GpuManager, gbm::GbmGlesBackend},
         },
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
@@ -42,11 +43,7 @@ use self::{
     },
     sleep::SleepMonitor,
 };
-use crate::{
-    backend::Backend,
-    render::drain_current_and_pending_frame_callbacks,
-    state::State,
-};
+use crate::{backend::Backend, render::drain_current_and_pending_frame_callbacks, state::State};
 
 /// Period (`1 Hz`) of the background texture-cache garbage collector (`01_ARCHITECTURE.md` §4.1 item 6).
 const TEXTURE_CACHE_GC_PERIOD: Duration = Duration::from_secs(1);
@@ -156,8 +153,9 @@ pub fn init_tty(
     let seat_name = session.seat();
     let session_active = session.is_active();
 
-    let udev_backend = UdevBackend::new(&seat_name)
-        .map_err(|err| format!("failed to initialize udev DRM monitor on seat `{seat_name}`: {err}"))?;
+    let udev_backend = UdevBackend::new(&seat_name).map_err(|err| {
+        format!("failed to initialize udev DRM monitor on seat `{seat_name}`: {err}")
+    })?;
 
     let initial_devices: Vec<(DrmNode, PathBuf)> = udev_backend
         .device_list()
@@ -176,17 +174,14 @@ pub fn init_tty(
         primary_gpu_path.as_deref(),
         &enumerated_nodes,
     )
-    .ok_or_else(|| {
-        format!("no usable DRM/KMS GPU device found on seat `{seat_name}`")
-    })?;
+    .ok_or_else(|| format!("no usable DRM/KMS GPU device found on seat `{seat_name}`"))?;
 
     let gpus = GpuManager::new(GbmGlesBackend::with_context_priority(ContextPriority::High))
         .map_err(|err| format!("failed to initialize GpuManager<GbmGlesBackend>: {err}"))?;
 
-    let mut libinput_context =
-        input::Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(
-            session.clone().into(),
-        );
+    let mut libinput_context = input::Libinput::new_with_udev::<
+        LibinputSessionInterface<LibSeatSession>,
+    >(session.clone().into());
     libinput_context
         .udev_assign_seat(&seat_name)
         .map_err(|()| format!("failed to assign udev seat `{seat_name}` to libinput"))?;
@@ -323,17 +318,21 @@ pub fn initialize_tty_gpus_and_globals(
     }
 
     if !opened_any {
-        return Err(format!("failed to initialize any DRM/KMS GPU device: {last_err}"));
+        return Err(format!(
+            "failed to initialize any DRM/KMS GPU device: {last_err}"
+        ));
     }
 
     let (shm_formats, dmabuf_formats, render_dev_id, syncobj_import_fd) = {
         let Backend::Tty(ref mut tty) = state.backend else {
             return Ok(());
         };
-        let mut renderer = tty
-            .gpus
-            .single_renderer(&tty.render_gpu)
-            .map_err(|err| format!("failed to acquire primary GLES renderer ({:?}): {err}", tty.render_gpu))?;
+        let mut renderer = tty.gpus.single_renderer(&tty.render_gpu).map_err(|err| {
+            format!(
+                "failed to acquire primary GLES renderer ({:?}): {err}",
+                tty.render_gpu
+            )
+        })?;
 
         if let Err(err) = renderer.bind_wl_display(&state.core.display_handle) {
             tracing::debug!(error = ?err, "Optional EGL wl_drm binding skipped; using linux-dmabuf");
@@ -379,9 +378,13 @@ pub fn initialize_tty_gpus_and_globals(
         if supports_syncobj_eventfd(&import_fd) {
             let syncobj = DrmSyncobjState::new::<State>(&state.core.display_handle, import_fd);
             state.core.protocols.drm_syncobj_state = Some(syncobj);
-            tracing::info!("Enabled `linux-drm-syncobj-v1` explicit synchronization (`supports_syncobj_eventfd = true`)");
+            tracing::info!(
+                "Enabled `linux-drm-syncobj-v1` explicit synchronization (`supports_syncobj_eventfd = true`)"
+            );
         } else {
-            tracing::info!("Kernel/DRM driver does not support `syncobj_eventfd`; keeping `linux-drm-syncobj-v1` unexposed");
+            tracing::info!(
+                "Kernel/DRM driver does not support `syncobj_eventfd`; keeping `linux-drm-syncobj-v1` unexposed"
+            );
         }
     }
 
@@ -412,9 +415,7 @@ pub fn apply_tty_dpms_state(state: &mut State) {
                     .is_some_and(|rt| rt.dpms_on);
                 if !is_on {
                     if let Some(out_rt) = state.core.outputs.get_mut(surf.output_id) {
-                        out_rt
-                            .redraw_state
-                            .reset_to_idle(&state.core.loop_handle);
+                        out_rt.redraw_state.reset_to_idle(&state.core.loop_handle);
                     }
                     surf.direct_scanout_active = false;
                     if tty.session_active && !tty.is_suspending {

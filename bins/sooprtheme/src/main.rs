@@ -26,13 +26,16 @@ use rustix::{
     pipe::{PipeFlags, pipe_with},
 };
 use serde::{Deserialize, Serialize};
+use soopr_config::BarPolarityPolicy;
 use soopr_ipc::{MAX_REQUEST_LINE_BYTES, encode_ndjson_line};
 use soopr_theme::{
-    PolarityPolicy, SemanticPalette, ThemeApplySummary, ThemeDaemonReply, ThemeDaemonRequest,
-    ThemeError, apca_contrast_lc, atomic_write_file, default_daemon_socket_path,
-    default_palette_cache_dir, default_preset_search_dirs, default_template_search_dirs,
-    default_theme_output_dir, default_user_config_root, extract_palette_cached,
+    BarPolarity, PolarityPolicy, SemanticPalette, ThemeApplySummary, ThemeDaemonReply,
+    ThemeDaemonRequest, ThemeError, apca_contrast_lc, atomic_write_file,
+    default_daemon_socket_path, default_palette_cache_dir, default_preset_search_dirs,
+    default_template_search_dirs, default_theme_output_dir, default_user_config_root,
+    default_wallpaper_search_dirs, discover_bundled_wallpapers, extract_palette_cached,
     extract_palette_uncached, orchestrate_live_sync, render_templates_to_cache,
+    resolve_default_bundled_wallpaper, resolve_wallpaper_reference, sample_wallpaper_bar_alpha_for,
     wcag_contrast_ratio,
 };
 use tracing_subscriber::EnvFilter;
@@ -80,6 +83,12 @@ enum Commands {
     Status(StatusArgs),
     /// List available curated theme presets (built-in and `~/.config/soopr/themes/*.toml`).
     Presets,
+    /// List discovered bundled and user wallpapers (`assets/wallpaper/`, `/usr/local/share/soopr/wallpapers/`, `~/.config/soopr/wallpapers/`).
+    Wallpapers,
+    /// Change only the image, or restore the saved image and preset at login.
+    Wallpaper { path: Option<PathBuf> },
+    /// Cycle to the next curated theme preset or bundled wallpaper (`--wallpaper`) and synchronize all active desktop clients.
+    Cycle(CycleArgs),
 }
 
 #[derive(Debug, Args)]
@@ -103,7 +112,7 @@ struct DaemonArgs {
 
 #[derive(Debug, Args)]
 struct SetArgs {
-    /// Preset name (`tokyo-night`, `catppuccin-mocha`, `rose-pine`, `gruvbox-material`, `catppuccin-latte`), `wallpaper`, or an image path.
+    /// Preset name (`rose-pine`, `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `gruvbox-material`), `wallpaper`, or an image path.
     preset: String,
 
     /// Path to wallpaper image for dynamic Oklab extraction or `awww` transition.
@@ -113,6 +122,10 @@ struct SetArgs {
     /// Polarity selection policy (`auto`, `dark`, or `light`).
     #[arg(long = "mode", short = 'm', default_value = "auto")]
     mode: String,
+
+    /// Top-bar polarity policy (`theme` or `dark`); overrides `[theme].bar_polarity` in `soopr.toml`.
+    #[arg(long = "bar-polarity")]
+    bar_polarity: Option<String>,
 
     /// Render templates to `~/.cache/soopr/theme/` without signaling active desktop apps.
     #[arg(long = "no-sync")]
@@ -136,6 +149,10 @@ struct ExtractArgs {
     #[arg(long = "mode", short = 'm', default_value = "auto")]
     mode: String,
 
+    /// Top-bar polarity policy (`theme` or `dark`).
+    #[arg(long = "bar-polarity")]
+    bar_polarity: Option<String>,
+
     /// Bypass `~/.cache/soopr/palettes/` and force fresh SIMD Lanczos3 + Oklab quantization.
     #[arg(long = "no-cache")]
     no_cache: bool,
@@ -148,21 +165,89 @@ struct StatusArgs {
     daemon_socket: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+struct CycleArgs {
+    /// Cycle images while retaining the active preset and polarity policies.
+    #[arg(long = "wallpaper", short = 'w')]
+    wallpaper: bool,
+
+    /// Cycle backwards to the previous wallpaper or curated preset.
+    #[arg(long = "prev")]
+    prev: bool,
+
+    /// Render templates without signaling active desktop apps.
+    #[arg(long = "no-sync")]
+    no_sync: bool,
+
+    /// Override `sooprtheme` daemon socket.
+    #[arg(long = "daemon-socket")]
+    daemon_socket: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedThemeState {
     preset: String,
     wallpaper: Option<PathBuf>,
     mode: PolarityPolicy,
+    #[serde(default)]
+    bar_polarity: Option<BarPolarity>,
 }
 
 impl Default for PersistedThemeState {
     fn default() -> Self {
         Self {
-            preset: String::from("tokyo-night"),
+            preset: String::from("rose-pine"),
             wallpaper: None,
             mode: PolarityPolicy::Auto,
+            bar_polarity: None,
         }
     }
+}
+
+fn default_cycle_presets() -> Vec<String> {
+    SemanticPalette::curated_cycle_preset_names()
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn load_wm_theme_settings() -> (Vec<String>, BarPolarity) {
+    let cfg_path = soopr_config::default_config_path();
+    if cfg_path.is_file()
+        && let Ok(validated) = soopr_config::load_and_validate_config(&cfg_path)
+    {
+        let bp = match validated.config.theme.bar_polarity {
+            BarPolarityPolicy::Theme => BarPolarity::Theme,
+            BarPolarityPolicy::Dark => BarPolarity::Dark,
+        };
+        let presets: Vec<String> = validated
+            .config
+            .theme
+            .presets
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !presets.is_empty() {
+            return (presets, bp);
+        }
+        return (default_cycle_presets(), bp);
+    }
+    (default_cycle_presets(), BarPolarity::Theme)
+}
+
+const fn resolve_effective_bar_polarity(
+    explicit: Option<BarPolarity>,
+    preset_bp: BarPolarity,
+    configured_bp: BarPolarity,
+) -> BarPolarity {
+    if let Some(bp) = explicit {
+        return bp;
+    }
+    if matches!(preset_bp, BarPolarity::Dark) {
+        return BarPolarity::Dark;
+    }
+    configured_bp
 }
 
 #[derive(Debug, Clone)]
@@ -194,15 +279,46 @@ fn canonicalize_if_exists(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn normalize_set_target(preset_arg: &str, explicit_wallpaper: Option<PathBuf>) -> (String, Option<PathBuf>) {
+fn normalize_set_target(
+    preset_arg: &str,
+    explicit_wallpaper: Option<PathBuf>,
+    state_file: &Path,
+) -> (String, Option<PathBuf>) {
+    let wall_dirs = default_wallpaper_search_dirs();
     if let Some(wall) = explicit_wallpaper {
-        return (preset_arg.to_owned(), Some(canonicalize_if_exists(&wall)));
+        let resolved = if wall.is_file() {
+            wall
+        } else {
+            resolve_wallpaper_reference(&wall, &wall_dirs).unwrap_or(wall)
+        };
+        return (
+            preset_arg.to_owned(),
+            Some(canonicalize_if_exists(&resolved)),
+        );
+    }
+    if preset_arg.eq_ignore_ascii_case("wallpaper") || preset_arg.eq_ignore_ascii_case("auto") {
+        let persisted_wall = read_state(state_file)
+            .and_then(|st| st.wallpaper)
+            .and_then(|saved| resolve_wallpaper_reference(&saved, &wall_dirs));
+        let chosen = persisted_wall.or_else(resolve_default_bundled_wallpaper);
+        return (
+            String::from("wallpaper"),
+            chosen.map(|p| canonicalize_if_exists(&p)),
+        );
     }
     let candidate_path = Path::new(preset_arg);
     if candidate_path.is_file() {
         return (
             String::from("wallpaper"),
             Some(canonicalize_if_exists(candidate_path)),
+        );
+    }
+    if candidate_path.extension().is_some()
+        && let Some(resolved) = resolve_wallpaper_reference(candidate_path, &wall_dirs)
+    {
+        return (
+            String::from("wallpaper"),
+            Some(canonicalize_if_exists(&resolved)),
         );
     }
     (preset_arg.to_owned(), None)
@@ -213,33 +329,66 @@ fn execute_theme_application(
     preset: &str,
     wallpaper: Option<&Path>,
     mode: PolarityPolicy,
+    explicit_bar_polarity: Option<BarPolarity>,
     do_sync: bool,
 ) -> Result<(SemanticPalette, ThemeApplySummary), ThemeError> {
     let started = Instant::now();
+    let (_, configured_bar_polarity) = load_wm_theme_settings();
 
-    let (palette, cache_hit, effective_wallpaper) =
-        if preset.eq_ignore_ascii_case("wallpaper") || preset.eq_ignore_ascii_case("auto") {
-            let wall = wallpaper.ok_or_else(|| {
-                ThemeError::Io(String::from(
-                    "dynamic `wallpaper` mode requires `--wallpaper <image_path>`",
-                ))
-            })?;
-            let (pal, hit) = extract_palette_cached(wall, mode, &paths.palette_cache_dir)?;
-            (pal, hit, Some(wall.to_path_buf()))
-        } else if let Some(wall) = wallpaper {
-            // Preset explicitly paired with an external wallpaper override: load preset colors and transition wallpaper.
-            let mut pal = SemanticPalette::load_preset(preset, &paths.preset_dirs, mode)?;
-            pal.wallpapers = vec![wall.to_string_lossy().into_owned()];
-            (pal, true, Some(wall.to_path_buf()))
+    let (palette, cache_hit, effective_wallpaper) = if preset.eq_ignore_ascii_case("wallpaper")
+        || preset.eq_ignore_ascii_case("auto")
+    {
+        let bundled_fallback;
+        let wall = if let Some(explicit) = wallpaper {
+            explicit
+        } else if let Some(default_wall) = resolve_default_bundled_wallpaper() {
+            bundled_fallback = canonicalize_if_exists(&default_wall);
+            &bundled_fallback
         } else {
-            let pal = SemanticPalette::load_preset(preset, &paths.preset_dirs, mode)?;
-            let bound_wall = pal
-                .wallpapers
-                .first()
-                .map(PathBuf::from)
-                .filter(|p| p.is_file());
-            (pal, true, bound_wall)
+            return Err(ThemeError::Io(String::from(
+                "dynamic `wallpaper` mode requires `--wallpaper <image_path>` or bundled wallpapers",
+            )));
         };
+        let (mut pal, hit) = extract_palette_cached(wall, mode, &paths.palette_cache_dir)?;
+        let bp = explicit_bar_polarity.unwrap_or(configured_bar_polarity);
+        pal.set_bar_polarity(bp, Some(pal.top_luminance_y));
+        (pal, hit, Some(wall.to_path_buf()))
+    } else {
+        let mut pal = SemanticPalette::load_preset(preset, &paths.preset_dirs, mode)?;
+        let bp = resolve_effective_bar_polarity(
+            explicit_bar_polarity,
+            pal.bar_polarity,
+            configured_bar_polarity,
+        );
+        pal.bar_polarity = bp;
+        // A plain preset change keeps the visible image when the preset has no binding.
+        let bound_wall = wallpaper
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                pal.wallpapers
+                    .first()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                read_state(&paths.state_file_path())
+                    .and_then(|st| st.wallpaper)
+                    .filter(|p| p.is_file())
+            });
+        let sampled_top_y = if let Some(wall) = bound_wall.as_deref() {
+            let (top_y, _) = sample_wallpaper_bar_alpha_for(
+                wall,
+                pal.effective_bar_polarity(),
+                pal.effective_bar_bg_rgb(),
+            )?;
+            pal.wallpapers = vec![wall.to_string_lossy().into_owned()];
+            Some(top_y)
+        } else {
+            None
+        };
+        pal.set_bar_polarity(bp, sampled_top_y);
+        (pal, true, bound_wall)
+    };
 
     let rendered = render_templates_to_cache(
         &palette,
@@ -248,34 +397,48 @@ fn execute_theme_application(
         &paths.output_dir,
     )?;
 
-    let persisted = PersistedThemeState {
-        preset: preset.to_owned(),
-        wallpaper: effective_wallpaper.clone(),
-        mode,
-    };
-    if let Ok(state_bytes) = serde_json::to_vec_pretty(&persisted) {
-        let _ = atomic_write_file(&paths.state_file_path(), &state_bytes);
-    }
-
-    let compositor_updated = if do_sync {
+    // Palette cache hits only save extraction work. Every live Set must reach img.
+    let (compositor_updated, wallpaper_applied) = if do_sync {
         let report = orchestrate_live_sync(
             &palette,
             effective_wallpaper.as_deref(),
             paths.compositor_socket.as_deref(),
         );
-        report.compositor_updated
+        (
+            report.compositor_updated,
+            effective_wallpaper
+                .as_ref()
+                .map(|_| report.wallpaper_applied),
+        )
     } else {
-        false
+        (false, None)
     };
+
+    // A failed daemon transition must not mark the requested image as active.
+    let persisted = PersistedThemeState {
+        preset: preset.to_owned(),
+        wallpaper: if wallpaper_applied == Some(false) {
+            read_state(&paths.state_file_path()).and_then(|st| st.wallpaper)
+        } else {
+            effective_wallpaper
+        },
+        mode,
+        bar_polarity: explicit_bar_polarity,
+    };
+    let state_bytes =
+        serde_json::to_vec_pretty(&persisted).map_err(|err| ThemeError::Io(err.to_string()))?;
+    atomic_write_file(&paths.state_file_path(), &state_bytes)?;
 
     let elapsed_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
     let summary = ThemeApplySummary {
         theme_name: palette.name.clone(),
         polarity: palette.polarity,
+        bar_polarity: palette.bar_polarity,
         cache_hit,
         elapsed_us,
         rendered_files: rendered.len(),
         compositor_updated,
+        wallpaper_applied,
         uniforms: palette.to_gpu_uniforms(),
     };
 
@@ -286,13 +449,25 @@ fn send_daemon_request(
     socket_path: &Path,
     request: &ThemeDaemonRequest,
 ) -> Result<ThemeApplySummary, ThemeError> {
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+    let stream = UnixStream::connect(socket_path).map_err(|e| {
         ThemeError::Ipc(format!(
             "could not connect to sooprtheme daemon `{}`: {e}",
             socket_path.display()
         ))
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    exchange_daemon_request(stream, request)
+}
+
+fn exchange_daemon_request(
+    mut stream: UnixStream,
+    request: &ThemeDaemonRequest,
+) -> Result<ThemeApplySummary, ThemeError> {
+    let timeout = if matches!(request, ThemeDaemonRequest::Set { .. }) {
+        45
+    } else {
+        5
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let encoded =
@@ -338,16 +513,25 @@ fn install_signal_wakeup(write_fd: i32) {
     for sig in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: Registering an async-signal-safe `extern "C"` handler via `libc::signal`.
         unsafe {
-            let _ = libc::signal(sig as c_int, handle_termination_signal as *const () as libc::sighandler_t);
+            let _ = libc::signal(
+                sig as c_int,
+                handle_termination_signal as *const () as libc::sighandler_t,
+            );
         }
     }
 }
 
-fn load_persisted_state(path: &Path) -> PersistedThemeState {
+fn read_state(path: &Path) -> Option<PersistedThemeState> {
     fs::read(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<PersistedThemeState>(&bytes).ok())
-        .unwrap_or_default()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+fn load_persisted_state(path: &Path) -> PersistedThemeState {
+    read_state(path).unwrap_or_else(|| PersistedThemeState {
+        wallpaper: resolve_default_bundled_wallpaper().map(|p| canonicalize_if_exists(&p)),
+        ..Default::default()
+    })
 }
 
 fn prepare_control_listener(socket_path: &Path) -> Result<UnixListener, String> {
@@ -433,13 +617,14 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         &active_state.preset,
         active_state.wallpaper.as_deref(),
         active_state.mode,
+        active_state.bar_polarity,
         !args.no_initial_sync,
     ) {
         Ok((_, summary)) => summary,
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                "initial persisted theme failed; falling back to built-in `tokyo-night`"
+                "initial persisted theme failed; falling back to built-in `rose-pine`"
             );
             active_state = PersistedThemeState::default();
             let (_, summary) = execute_theme_application(
@@ -447,6 +632,7 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
                 &active_state.preset,
                 None,
                 active_state.mode,
+                active_state.bar_polarity,
                 !args.no_initial_sync,
             )
             .map_err(|e| format!("built-in fallback failed: {e}"))?;
@@ -479,17 +665,13 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
             }
         }
 
-        let sig_ready = poll_fds
-            .get(1)
-            .is_some_and(|pfd| !pfd.revents().is_empty());
+        let sig_ready = poll_fds.get(1).is_some_and(|pfd| !pfd.revents().is_empty());
         if sig_ready || SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             drain_nonblocking_pipe(&sig_rx);
             break;
         }
 
-        let watch_ready = poll_fds
-            .get(2)
-            .is_some_and(|pfd| !pfd.revents().is_empty());
+        let watch_ready = poll_fds.get(2).is_some_and(|pfd| !pfd.revents().is_empty());
         if watch_ready {
             drain_nonblocking_pipe(&watch_rx);
             match execute_theme_application(
@@ -497,6 +679,7 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
                 &active_state.preset,
                 active_state.wallpaper.as_deref(),
                 active_state.mode,
+                active_state.bar_polarity,
                 true,
             ) {
                 Ok((_, summary)) => {
@@ -586,16 +769,28 @@ fn handle_client_connection(
             preset,
             wallpaper,
             mode,
+            bar_polarity,
             sync,
         }) => {
-            let (norm_preset, norm_wall) = normalize_set_target(&preset, wallpaper);
-            match execute_theme_application(paths, &norm_preset, norm_wall.as_deref(), mode, sync) {
+            let (norm_preset, norm_wall) =
+                normalize_set_target(&preset, wallpaper, &paths.state_file_path());
+            match execute_theme_application(
+                paths,
+                &norm_preset,
+                norm_wall.as_deref(),
+                mode,
+                bar_polarity,
+                sync,
+            ) {
+                Ok((_, summary))
+                    if sync && norm_wall.is_some() && summary.wallpaper_applied != Some(true) =>
+                {
+                    Err(String::from(
+                        "wallpaper update failed, check awww --namespace wallpaper or swww",
+                    ))
+                }
                 Ok((_, summary)) => {
-                    *active_state = PersistedThemeState {
-                        preset: norm_preset,
-                        wallpaper: norm_wall,
-                        mode,
-                    };
+                    *active_state = load_persisted_state(&paths.state_file_path());
                     *last_summary = summary.clone();
                     Ok(summary)
                 }
@@ -607,6 +802,7 @@ fn handle_client_connection(
             &active_state.preset,
             active_state.wallpaper.as_deref(),
             active_state.mode,
+            active_state.bar_polarity,
             true,
         ) {
             Ok((_, summary)) => {
@@ -631,70 +827,115 @@ fn handle_client_connection(
     should_shutdown
 }
 
+fn write_stdout_line(text: &str) -> Result<(), String> {
+    match writeln!(io::stdout(), "{text}") {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 fn print_summary(summary: &ThemeApplySummary, as_json: bool) -> Result<(), String> {
     if as_json {
         let json = serde_json::to_string_pretty(summary).map_err(|e| e.to_string())?;
-        println!("{json}");
+        write_stdout_line(&json)?;
     } else {
         let elapsed_ms = (summary.elapsed_us as f64) / 1000.0;
-        println!(
-            "Applied theme `{}` ({:?}, cache_hit={}, rendered_files={}, compositor_ipc={}, {:.2} ms)",
+        write_stdout_line(&format!(
+            "Applied theme `{}` ({:?}, bar_polarity={}, cache_hit={}, rendered_files={}, compositor_ipc={}, {:.2} ms)",
             summary.theme_name,
             summary.polarity,
+            summary.bar_polarity.as_str(),
             summary.cache_hit,
             summary.rendered_files,
             summary.compositor_updated,
             elapsed_ms,
-        );
+        ))?;
     }
     Ok(())
 }
 
+fn parse_optional_bar_polarity(raw: Option<&str>) -> Result<Option<BarPolarity>, String> {
+    match raw {
+        Some(val) => BarPolarity::from_str(val)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
 fn run_set(args: SetArgs, as_json: bool) -> Result<(), String> {
     let policy = PolarityPolicy::from_str(&args.mode).map_err(|e| e.to_string())?;
-    let (preset, wallpaper) = normalize_set_target(&args.preset, args.wallpaper);
-    let daemon_sock = args.daemon_socket.unwrap_or_else(default_daemon_socket_path);
+    let explicit_bar_pol = parse_optional_bar_polarity(args.bar_polarity.as_deref())?;
+    let requested_wallpaper = args.wallpaper.is_some() && !args.no_sync;
+    let finish = |summary: &ThemeApplySummary| {
+        if requested_wallpaper && summary.wallpaper_applied != Some(true) {
+            return Err(String::from(
+                "wallpaper update failed, check the wallpaper daemon and namespace",
+            ));
+        }
+        print_summary(summary, as_json)
+    };
+    let mut paths = EnginePaths::from_defaults();
+    let (preset, wallpaper) =
+        normalize_set_target(&args.preset, args.wallpaper, &paths.state_file_path());
+    let daemon_sock = args
+        .daemon_socket
+        .unwrap_or_else(default_daemon_socket_path);
 
-    if args.compositor_socket.is_none() && daemon_sock.exists() {
+    if args.compositor_socket.is_none()
+        && let Ok(stream) = UnixStream::connect(&daemon_sock)
+    {
         let req = ThemeDaemonRequest::Set {
-            preset: preset.clone(),
-            wallpaper: wallpaper.clone(),
+            preset,
+            wallpaper,
             mode: policy,
+            bar_polarity: explicit_bar_pol,
             sync: !args.no_sync,
         };
-        if let Ok(summary) = send_daemon_request(&daemon_sock, &req) {
-            return print_summary(&summary, as_json);
-        }
+        // Once connected, replaying a timed-out Set locally can race the daemon.
+        let summary = exchange_daemon_request(stream, &req).map_err(|err| err.to_string())?;
+        return finish(&summary);
     }
 
-    let mut paths = EnginePaths::from_defaults();
     paths.compositor_socket = args.compositor_socket;
 
-    let (_, summary) =
-        execute_theme_application(&paths, &preset, wallpaper.as_deref(), policy, !args.no_sync)
-            .map_err(|e| e.to_string())?;
-    print_summary(&summary, as_json)
+    let (_, summary) = execute_theme_application(
+        &paths,
+        &preset,
+        wallpaper.as_deref(),
+        policy,
+        explicit_bar_pol,
+        !args.no_sync,
+    )
+    .map_err(|e| e.to_string())?;
+    finish(&summary)
 }
 
 fn run_extract(args: ExtractArgs, as_json: bool) -> Result<(), String> {
     let policy = PolarityPolicy::from_str(&args.mode).map_err(|e| e.to_string())?;
-    let started = Instant::now();
+    let explicit_bar_pol = parse_optional_bar_polarity(args.bar_polarity.as_deref())?;
+    let (_, configured_bar_pol) = load_wm_theme_settings();
+    let effective_bar_pol = explicit_bar_pol.unwrap_or(configured_bar_pol);
 
-    let (palette, cache_hit) = if args.no_cache {
-        let pal =
-            extract_palette_uncached(&args.wallpaper, policy).map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let wall_path = resolve_wallpaper_reference(&args.wallpaper, &default_wallpaper_search_dirs())
+        .unwrap_or_else(|| args.wallpaper.clone());
+
+    let (mut palette, cache_hit) = if args.no_cache {
+        let pal = extract_palette_uncached(&wall_path, policy).map_err(|e| e.to_string())?;
         (pal, false)
     } else {
-        extract_palette_cached(&args.wallpaper, policy, &default_palette_cache_dir())
+        extract_palette_cached(&wall_path, policy, &default_palette_cache_dir())
             .map_err(|e| e.to_string())?
     };
+    palette.set_bar_polarity(effective_bar_pol, Some(palette.top_luminance_y));
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     if as_json {
         let json = serde_json::to_string_pretty(&palette).map_err(|e| e.to_string())?;
-        println!("{json}");
-        return Ok(());
+        return write_stdout_line(&json);
     }
 
     let cr_body = wcag_contrast_ratio(palette.colors.fg_primary, palette.colors.bg_base);
@@ -702,32 +943,37 @@ fn run_extract(args: ExtractArgs, as_json: bool) -> Result<(), String> {
     let cr_acc = wcag_contrast_ratio(palette.colors.accent_primary, palette.colors.bg_surface0);
     let lc_acc = apca_contrast_lc(palette.colors.accent_primary, palette.colors.bg_surface0);
 
-    println!(
-        "Wallpaper : {}\nPolarity  : {:?} (mean linear Y = {:.4}, cache_hit = {}, {:.2} ms)\nContrast  : fg_primary/bg_base WCAG = {:.2}:1, APCA Lc = {:+.1} | accent/surface0 WCAG = {:.2}:1, APCA Lc = {:+.1}\n",
-        args.wallpaper.display(),
+    write_stdout_line(&format!(
+        "Wallpaper : {}\nPolarity  : {:?} (bar_polarity = `{}`, mean linear Y = {:.4}, top P90 Y = {:.4}, bar_bg_alpha = {:.3}, cache_hit = {}, {:.2} ms)\nContrast  : fg_primary/bg_base WCAG = {:.2}:1, APCA Lc = {:+.1} | accent/surface0 WCAG = {:.2}:1, APCA Lc = {:+.1}\n",
+        wall_path.display(),
         palette.polarity,
+        palette.bar_polarity.as_str(),
         palette.mean_luminance_y,
+        palette.top_luminance_y,
+        palette.bar_bg_alpha,
         cache_hit,
         elapsed_ms,
         cr_body,
         lc_body,
         cr_acc,
         lc_acc,
-    );
+    ))?;
 
-    println!("Semantic Tokens (24):");
+    write_stdout_line("Semantic Tokens (24):")?;
     for (name, color) in palette.colors.named_tokens() {
-        println!("  {name:<17} = {}", color.hex());
+        write_stdout_line(&format!("  {name:<17} = {}", color.hex()))?;
     }
-    println!("\nHarmonized Terminal ANSI (16):");
+    write_stdout_line("\nHarmonized Terminal ANSI (16):")?;
     for (name, color) in palette.ansi.named_tokens() {
-        println!("  {name:<17} = {}", color.hex());
+        write_stdout_line(&format!("  {name:<17} = {}", color.hex()))?;
     }
     Ok(())
 }
 
 fn run_status(args: StatusArgs, as_json: bool) -> Result<(), String> {
-    let daemon_sock = args.daemon_socket.unwrap_or_else(default_daemon_socket_path);
+    let daemon_sock = args
+        .daemon_socket
+        .unwrap_or_else(default_daemon_socket_path);
     if daemon_sock.exists()
         && let Ok(summary) = send_daemon_request(&daemon_sock, &ThemeDaemonRequest::Status)
     {
@@ -738,14 +984,14 @@ fn run_status(args: StatusArgs, as_json: bool) -> Result<(), String> {
     let state = load_persisted_state(&paths.state_file_path());
     if as_json {
         let json = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-        println!("{json}");
+        write_stdout_line(&json)?;
     } else {
-        println!(
+        write_stdout_line(&format!(
             "sooprtheme daemon: inactive (last preset = `{}`, wallpaper = {:?}, mode = `{}`)",
             state.preset,
             state.wallpaper,
             state.mode.as_str()
-        );
+        ))?;
     }
     Ok(())
 }
@@ -777,13 +1023,150 @@ fn run_presets(as_json: bool) -> Result<(), String> {
     let presets = collect_available_presets();
     if as_json {
         let json = serde_json::to_string_pretty(&presets).map_err(|e| e.to_string())?;
-        println!("{json}");
+        write_stdout_line(&json)?;
     } else {
         for name in presets {
-            println!("{name}");
+            write_stdout_line(&name)?;
         }
     }
     Ok(())
+}
+
+fn run_wallpapers(as_json: bool) -> Result<(), String> {
+    let wallpapers = discover_bundled_wallpapers();
+    if as_json {
+        let json = serde_json::to_string_pretty(&wallpapers).map_err(|e| e.to_string())?;
+        write_stdout_line(&json)?;
+    } else {
+        for wall in wallpapers {
+            write_stdout_line(&wall.to_string_lossy())?;
+        }
+    }
+    Ok(())
+}
+
+fn select_next_cycle_preset(
+    cycle_list: &[String],
+    current_name: &str,
+    prev: bool,
+) -> Option<String> {
+    if cycle_list.is_empty() {
+        return None;
+    }
+    let current_idx = cycle_list
+        .iter()
+        .position(|p| p.eq_ignore_ascii_case(current_name));
+    let next_idx = match current_idx {
+        Some(idx) if prev => {
+            if idx == 0 {
+                cycle_list.len().saturating_sub(1)
+            } else {
+                idx.saturating_sub(1)
+            }
+        }
+        Some(idx) => (idx + 1) % cycle_list.len(),
+        None if prev => cycle_list.len().saturating_sub(1),
+        None => 0,
+    };
+    cycle_list.get(next_idx).cloned()
+}
+
+fn wallpaper_selection(state: PersistedThemeState, path: PathBuf) -> SetArgs {
+    SetArgs {
+        preset: state.preset,
+        wallpaper: Some(path),
+        mode: state.mode.as_str().to_owned(),
+        bar_polarity: state.bar_polarity.map(|bp| bp.as_str().to_owned()),
+        no_sync: false,
+        compositor_socket: None,
+        daemon_socket: None,
+    }
+}
+
+fn run_wallpaper(path: Option<PathBuf>, as_json: bool) -> Result<(), String> {
+    let state = load_persisted_state(&EnginePaths::from_defaults().state_file_path());
+    let image = path
+        .or_else(|| state.wallpaper.clone().filter(|p| p.is_file()))
+        .or_else(resolve_default_bundled_wallpaper)
+        .ok_or_else(|| String::from("no wallpaper available"))?;
+    run_set(wallpaper_selection(state, image), as_json)
+}
+
+fn run_cycle(args: CycleArgs, as_json: bool) -> Result<(), String> {
+    let paths = EnginePaths::from_defaults();
+    let persisted = load_persisted_state(&paths.state_file_path());
+
+    if args.wallpaper {
+        let wallpapers = discover_bundled_wallpapers();
+        if wallpapers.is_empty() {
+            return Err(String::from("no bundled or user wallpapers available"));
+        }
+
+        let current_idx = persisted.wallpaper.as_ref().and_then(|curr| {
+            let curr_canon = canonicalize_if_exists(curr);
+            wallpapers.iter().position(|candidate| {
+                canonicalize_if_exists(candidate) == curr_canon
+                    || (candidate.file_name().is_some()
+                        && candidate.file_name() == curr.file_name())
+            })
+        });
+
+        let next_idx = match current_idx {
+            Some(idx) if args.prev => {
+                if idx == 0 {
+                    wallpapers.len().saturating_sub(1)
+                } else {
+                    idx.saturating_sub(1)
+                }
+            }
+            Some(idx) => (idx + 1) % wallpapers.len(),
+            None => 0,
+        };
+
+        let next_wallpaper = wallpapers
+            .get(next_idx)
+            .cloned()
+            .ok_or_else(|| String::from("failed to select next wallpaper"))?;
+
+        let mut selection = wallpaper_selection(persisted, next_wallpaper);
+        selection.no_sync = args.no_sync;
+        selection.daemon_socket = args.daemon_socket;
+        return run_set(selection, as_json);
+    }
+
+    let (cycle_presets, _) = load_wm_theme_settings();
+    if cycle_presets.is_empty() {
+        return Err(String::from("no curated theme presets available"));
+    }
+
+    let daemon_sock = args
+        .daemon_socket
+        .clone()
+        .unwrap_or_else(default_daemon_socket_path);
+
+    let current_name = if daemon_sock.exists()
+        && let Ok(summary) = send_daemon_request(&daemon_sock, &ThemeDaemonRequest::Status)
+    {
+        summary.theme_name
+    } else {
+        persisted.preset
+    };
+
+    let next_preset = select_next_cycle_preset(&cycle_presets, &current_name, args.prev)
+        .unwrap_or_else(|| String::from("rose-pine"));
+
+    run_set(
+        SetArgs {
+            preset: next_preset,
+            wallpaper: None,
+            mode: String::from("auto"),
+            bar_polarity: None,
+            no_sync: args.no_sync,
+            compositor_socket: None,
+            daemon_socket: args.daemon_socket,
+        },
+        as_json,
+    )
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -795,13 +1178,24 @@ fn run(cli: Cli) -> Result<(), String> {
         Some(Commands::Extract(args)) => run_extract(args, cli.json),
         Some(Commands::Status(args)) => run_status(args, cli.json),
         Some(Commands::Presets) => run_presets(cli.json),
-        None => run_status(StatusArgs { daemon_socket: None }, cli.json),
+        Some(Commands::Wallpaper { path }) => run_wallpaper(path, cli.json),
+        Some(Commands::Wallpapers) => run_wallpapers(cli.json),
+        Some(Commands::Cycle(args)) => run_cycle(args, cli.json),
+        None => run_status(
+            StatusArgs {
+                daemon_socket: None,
+            },
+            cli.json,
+        ),
     }
 }
 
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(filter)
+        .init();
 
     let cli = Cli::parse();
     match run(cli) {
@@ -823,9 +1217,12 @@ mod tests {
     };
 
     use clap::Parser;
-    use soopr_theme::{PolarityPolicy, ThemeDaemonRequest};
+    use soopr_theme::{BarPolarity, PolarityPolicy, ThemeDaemonRequest, ThemePolarity};
 
-    use super::{Cli, Commands, DaemonArgs, run_daemon, send_daemon_request};
+    use super::{
+        Cli, Commands, DaemonArgs, collect_available_presets, default_cycle_presets, run_daemon,
+        select_next_cycle_preset, send_daemon_request,
+    };
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -841,40 +1238,135 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_daemon_set_extract_and_presets() -> Result<(), clap::Error> {
+    fn cli_parses_daemon_set_extract_presets_and_wallpapers() -> Result<(), clap::Error> {
         let c1 = Cli::try_parse_from(["sooprtheme", "daemon"])?;
         assert!(matches!(c1.command, Some(Commands::Daemon(_))));
 
         let c2 = Cli::try_parse_from([
             "sooprtheme",
             "set",
-            "wallpaper",
-            "--wallpaper",
-            "/tmp/sample.png",
-            "--mode",
-            "auto",
+            "catppuccin-latte",
+            "--bar-polarity",
+            "dark",
         ])?;
-        assert!(matches!(c2.command, Some(Commands::Set(_))));
+        assert!(matches!(
+            c2.command,
+            Some(Commands::Set(ref args)) if args.bar_polarity.as_deref() == Some("dark")
+        ));
 
         let c3 = Cli::try_parse_from(["sooprtheme", "--json", "presets"])?;
         assert!(c3.json);
         assert!(matches!(c3.command, Some(Commands::Presets)));
+
+        let c4 = Cli::try_parse_from(["sooprtheme", "cycle", "--wallpaper"])?;
+        assert!(matches!(
+            c4.command,
+            Some(Commands::Cycle(ref args)) if args.wallpaper
+        ));
+
+        let c5 = Cli::try_parse_from(["sooprtheme", "wallpapers"])?;
+        assert!(matches!(c5.command, Some(Commands::Wallpapers)));
         Ok(())
     }
 
     #[test]
-    fn daemon_roundtrips_wallpaper_extraction_cache_and_clean_shutdown() -> Result<(), String> {
+    fn wallpaper_selection_preserves_preset_and_resamples_bar()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_temp_dir("wallpaper-selection");
+        fs::create_dir_all(&dir)?;
+        let paths = super::EnginePaths {
+            output_dir: dir.join("theme"),
+            ..super::EnginePaths::from_defaults()
+        };
+        for preset in ["catppuccin-mocha", "rose-pine", "catppuccin-latte"] {
+            let mut alphas = Vec::new();
+            for tone in [0_u8, 255] {
+                let path = dir.join(format!("-{tone}.png"));
+                image::RgbImage::from_pixel(80, 80, image::Rgb([tone; 3])).save(&path)?;
+                let args = super::wallpaper_selection(
+                    super::PersistedThemeState {
+                        preset: preset.into(),
+                        bar_polarity: Some(BarPolarity::Theme),
+                        ..Default::default()
+                    },
+                    path.clone(),
+                );
+                let (palette, _) = super::execute_theme_application(
+                    &paths,
+                    &args.preset,
+                    args.wallpaper.as_deref(),
+                    args.mode.parse()?,
+                    super::parse_optional_bar_polarity(args.bar_polarity.as_deref())?,
+                    false,
+                )?;
+                let saved = super::load_persisted_state(&paths.state_file_path());
+                assert_eq!(saved.preset, preset);
+                assert_eq!(saved.wallpaper, Some(path));
+                assert_eq!(saved.bar_polarity, Some(BarPolarity::Theme));
+                alphas.push(palette.bar_bg_alpha);
+            }
+            assert_ne!(alphas.first(), alphas.last());
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn primary_cycle_list_rotates_three_curated_presets_while_retaining_legacy_presets() {
+        let cycle = default_cycle_presets();
+        assert_eq!(
+            cycle,
+            vec![
+                String::from("rose-pine"),
+                String::from("catppuccin-mocha"),
+                String::from("catppuccin-latte"),
+            ]
+        );
+
+        assert_eq!(
+            select_next_cycle_preset(&cycle, "rose-pine", false).as_deref(),
+            Some("catppuccin-mocha")
+        );
+        assert_eq!(
+            select_next_cycle_preset(&cycle, "catppuccin-mocha", false).as_deref(),
+            Some("catppuccin-latte")
+        );
+        assert_eq!(
+            select_next_cycle_preset(&cycle, "catppuccin-latte", false).as_deref(),
+            Some("rose-pine")
+        );
+        assert_eq!(
+            select_next_cycle_preset(&cycle, "rose-pine", true).as_deref(),
+            Some("catppuccin-latte")
+        );
+        assert_eq!(
+            select_next_cycle_preset(&cycle, "wallpaper", false).as_deref(),
+            Some("rose-pine")
+        );
+
+        let all = collect_available_presets();
+        for expected in [
+            "rose-pine",
+            "catppuccin-mocha",
+            "catppuccin-latte",
+            "tokyo-night",
+            "gruvbox-material",
+        ] {
+            assert!(
+                all.iter().any(|p| p == expected),
+                "missing available preset `{expected}`"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_roundtrips_presets_gtk34_split_bar_polarity_and_clean_shutdown() -> Result<(), String>
+    {
         let tmp = unique_temp_dir("daemon-ipc");
         let sock_path = tmp.join("sooprtheme.test.sock");
         let cache_dir = tmp.join("palettes");
         let out_dir = tmp.join("theme");
-        let wall_path = tmp.join("wall.png");
 
-        // Write a valid 16x16 PNG test image via `soopr-theme`'s transitive format or raw PNG bytes:
-        // Use a minimal valid 1x1 RGB PNG so `bins/sooprtheme` doesn't need direct `image` dev-dep!
-        //Wait: `bins/sooprtheme` uses `image::open` in `run_extract`! Let's check Cargo.toml.
-        // We can test preset + custom TOML preset in `bins/sooprtheme` without needing `image` directly,
-        // or add `image.workspace = true` to `bins/sooprtheme/Cargo.toml` since `run_extract` calls `image::open`!
         let daemon_sock = sock_path.clone();
         let daemon_cache = cache_dir.clone();
         let daemon_out = out_dir.clone();
@@ -903,16 +1395,58 @@ mod tests {
                 preset: String::from("catppuccin-mocha"),
                 wallpaper: None,
                 mode: PolarityPolicy::Auto,
+                bar_polarity: None,
                 sync: false,
             },
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(set_summary.theme_name, "catppuccin-mocha");
-        assert_eq!(set_summary.rendered_files, 6);
+        assert_eq!(set_summary.polarity, ThemePolarity::Dark);
+        assert_eq!(set_summary.rendered_files, 8);
         assert!(out_dir.join("waybar.css").is_file());
+        assert!(out_dir.join("swaync.css").is_file());
         assert!(out_dir.join("kitty.conf").is_file());
+        assert!(out_dir.join("gtk3.css").is_file());
+        assert!(out_dir.join("gtk4.css").is_file());
+        assert!(!out_dir.join("gtk.css").exists());
 
-        let _ = wall_path;
+        // Test `catppuccin-latte` with `bar_polarity = Some(BarPolarity::Dark)` override.
+        let latte_dark_bar = send_daemon_request(
+            &sock_path,
+            &ThemeDaemonRequest::Set {
+                preset: String::from("catppuccin-latte"),
+                wallpaper: None,
+                mode: PolarityPolicy::Auto,
+                bar_polarity: Some(BarPolarity::Dark),
+                sync: false,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(latte_dark_bar.theme_name, "catppuccin-latte");
+        assert_eq!(latte_dark_bar.polarity, ThemePolarity::Light);
+        assert_eq!(latte_dark_bar.bar_polarity, BarPolarity::Dark);
+        assert_eq!(latte_dark_bar.rendered_files, 8);
+        let waybar_css =
+            fs::read_to_string(out_dir.join("waybar.css")).map_err(|e| e.to_string())?;
+        assert!(waybar_css.contains("@define-color bar_fg #f5f6fa;"));
+
+        // Verify `tokyo-night` & `gruvbox-material` remain parseable and applicable via daemon IPC.
+        for legacy in ["tokyo-night", "gruvbox-material"] {
+            let summary = send_daemon_request(
+                &sock_path,
+                &ThemeDaemonRequest::Set {
+                    preset: String::from(legacy),
+                    wallpaper: None,
+                    mode: PolarityPolicy::Auto,
+                    bar_polarity: None,
+                    sync: false,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            assert_eq!(summary.theme_name, legacy);
+            assert_eq!(summary.rendered_files, 8);
+        }
+
         let _ = send_daemon_request(&sock_path, &ThemeDaemonRequest::Shutdown)
             .map_err(|e| e.to_string())?;
 

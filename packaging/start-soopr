@@ -1,0 +1,77 @@
+#!/usr/bin/env sh
+# ==============================================================================
+# start-soopr — Wayland Session Launcher for sooprwm
+# ==============================================================================
+set -eu
+
+export XDG_CURRENT_DESKTOP=soopr
+export XDG_SESSION_DESKTOP=soopr
+export XDG_SESSION_TYPE=wayland
+export XCURSOR_THEME="${XCURSOR_THEME:-catppuccin-mocha-light-cursors}"
+export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+export MOZ_ENABLE_WAYLAND=1
+export QT_QPA_PLATFORM="wayland;xcb"
+export QT_AUTO_SCREEN_SCALE_FACTOR=1
+export SDL_VIDEODRIVER=wayland
+export CLUTTER_BACKEND=wayland
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    uid="$(id -u)"
+    if [ -d "/run/user/${uid}" ]; then
+        export XDG_RUNTIME_DIR="/run/user/${uid}"
+    else
+        export XDG_RUNTIME_DIR="/tmp/soopr-runtime-${uid}"
+        mkdir -p "${XDG_RUNTIME_DIR}"
+        chmod 0700 "${XDG_RUNTIME_DIR}"
+    fi
+fi
+
+# Support running directly out of a built repository (`<repo>/packaging/start-soopr`
+# -> `<repo>/target/release/sooprwm`) in a clean QEMU VM without prior installation.
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_RELEASE_DIR="$(CDPATH= cd -- "${SCRIPT_DIR}/.." 2>/dev/null && pwd)/target/release"
+if [ -x "${REPO_RELEASE_DIR}/sooprwm" ]; then
+    case ":${PATH}:" in
+        *":${REPO_RELEASE_DIR}:"*) ;;
+        *) export PATH="${REPO_RELEASE_DIR}:${PATH}" ;;
+    esac
+    export PATH="$PATH:$SCRIPT_DIR"
+    SOOPRWM_BIN="${REPO_RELEASE_DIR}/sooprwm"
+elif [ -x "${SCRIPT_DIR}/sooprwm" ]; then
+    case ":${PATH}:" in
+        *":${SCRIPT_DIR}:"*) ;;
+        *) export PATH="${SCRIPT_DIR}:${PATH}" ;;
+    esac
+    SOOPRWM_BIN="${SCRIPT_DIR}/sooprwm"
+else
+    SOOPRWM_BIN="sooprwm"
+fi
+
+# If launched from a bare TTY without an active D-Bus user bus, wrap in `dbus-run-session`
+# so Waybar, Mako, portals, and dconf work reliably out of the box.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- "$0" "$@"
+fi
+
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --systemd \
+        XDG_CURRENT_DESKTOP \
+        XDG_SESSION_DESKTOP \
+        XDG_SESSION_TYPE \
+        MOZ_ENABLE_WAYLAND \
+        QT_QPA_PLATFORM \
+        SDL_VIDEODRIVER \
+        ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true
+elif command -v systemctl >/dev/null 2>&1; then
+    systemctl --user import-environment \
+        XDG_CURRENT_DESKTOP \
+        XDG_SESSION_DESKTOP \
+        XDG_SESSION_TYPE \
+        MOZ_ENABLE_WAYLAND \
+        QT_QPA_PLATFORM \
+        SDL_VIDEODRIVER \
+        ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true
+fi
+
+exec "${SOOPRWM_BIN}" --backend tty "$@"

@@ -13,9 +13,8 @@ use smithay::{
         GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent as _,
         GestureSwipeUpdateEvent as _, InputBackend, InputEvent, InputTime, KeyState,
         KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
-        ProximityState, TabletToolButtonEvent, TabletToolDescriptor,
-        TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState,
-        TouchEvent,
+        ProximityState, TabletToolButtonEvent, TabletToolDescriptor, TabletToolEvent,
+        TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState, TouchEvent,
     },
     desktop::{
         LayerSurface as DesktopLayerSurface, PopupKind, PopupManager, WindowSurfaceType,
@@ -608,6 +607,16 @@ enum InterceptedKeyAction {
     VtSwitch(i32),
 }
 
+fn axis_delta(source: AxisSource, amount: Option<f64>, v120: Option<f64>) -> (f64, Option<i32>) {
+    // A wheel can report both representations of the same motion.
+    if source == AxisSource::Wheel
+        && let Some(units) = v120.map(|v| v.round() as i32).filter(|v| *v != 0)
+    {
+        return (f64::from(units) * 15.0 / 120.0, Some(units));
+    }
+    (amount.unwrap_or_default(), None)
+}
+
 impl State {
     /// Processes bare-metal `libinput` (and virtual input) events across all seat capabilities:
     /// keyboard, relative/absolute pointer, touchpad 3/4-finger gestures, touchscreen, and tablet.
@@ -1013,6 +1022,22 @@ impl State {
         if let Some(display) = self.core.xwayland_satellite.display_env() {
             cmd.env("DISPLAY", display);
         }
+        // Ensure sibling binaries (`sooprtheme`, `sooprctl`) are always in child `PATH` even when
+        // running uninstalled directly from `/mnt/soopr/target/release/sooprwm` inside a clean VM.
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            let current_path = std::env::var_os("PATH").unwrap_or_default();
+            let already_listed = std::env::split_paths(&current_path).any(|p| p == exe_dir);
+            if !already_listed {
+                let mut paths = Vec::with_capacity(16);
+                paths.push(exe_dir.to_path_buf());
+                paths.extend(std::env::split_paths(&current_path));
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
         crate::xwayland::reset_child_signal_mask(cmd);
     }
 
@@ -1022,7 +1047,17 @@ impl State {
             return;
         };
 
-        let mut cmd = Command::new(program);
+        let resolved_program = if !program.contains('/')
+            && let Ok(exe) = std::env::current_exe()
+            && let Some(sibling) = exe.parent().map(|d| d.join(program))
+            && sibling.is_file()
+        {
+            sibling
+        } else {
+            std::path::PathBuf::from(program)
+        };
+
+        let mut cmd = Command::new(&resolved_program);
         cmd.args(args);
         self.apply_session_env(&mut cmd);
         match cmd.spawn() {
@@ -1234,8 +1269,8 @@ impl State {
             .to_logical(scale)
             .to_i32_round();
         let raw_size = transform.invert().transform_size(logical_size);
-        let pt_in_output = transform
-            .transform_point_in(evt.position_transformed(raw_size), &raw_size.to_f64());
+        let pt_in_output =
+            transform.transform_point_in(evt.position_transformed(raw_size), &raw_size.to_f64());
         Some(pt_in_output + out_rt.output.current_location().to_f64())
     }
 
@@ -1251,10 +1286,7 @@ impl State {
             clamp_point_to_monitors(&monitors, prev_pos + delta)
         else {
             // 0 outputs connected (e.g. headless/unplugged dock): forward relative motion safely.
-            if delta.x != 0.0
-                || delta.y != 0.0
-                || delta_unaccel.x != 0.0
-                || delta_unaccel.y != 0.0
+            if delta.x != 0.0 || delta.y != 0.0 || delta_unaccel.x != 0.0 || delta_unaccel.y != 0.0
             {
                 pointer.relative_motion(
                     self,
@@ -1281,8 +1313,7 @@ impl State {
             return;
         };
 
-        let output_id = clamp_point_to_monitors(&monitors, pos)
-            .map_or(cand_output, |(id, _)| id);
+        let output_id = clamp_point_to_monitors(&monitors, pos).map_or(cand_output, |(id, _)| id);
         let serial = SERIAL_COUNTER.next_serial();
         let scene_hit = self.hit_test_scene_on_output(output_id, pos);
 
@@ -1323,11 +1354,7 @@ impl State {
                 time: evt.time(),
             },
         );
-        if delta.x != 0.0
-            || delta.y != 0.0
-            || delta_unaccel.x != 0.0
-            || delta_unaccel.y != 0.0
-        {
+        if delta.x != 0.0 || delta.y != 0.0 || delta_unaccel.x != 0.0 || delta_unaccel.y != 0.0 {
             pointer.relative_motion(
                 self,
                 under,
@@ -1841,38 +1868,20 @@ impl State {
     }
 
     fn on_pointer_axis<B: InputBackend>(&mut self, evt: B::PointerAxisEvent) {
-        let horizontal_amount = evt
-            .amount(Axis::Horizontal)
-            .unwrap_or_else(|| evt.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0);
-        let vertical_amount = evt
-            .amount(Axis::Vertical)
-            .unwrap_or_else(|| evt.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0);
-        let horizontal_discrete = evt.amount_v120(Axis::Horizontal);
-        let vertical_discrete = evt.amount_v120(Axis::Vertical);
-
-        let mut frame = AxisFrame::new(evt.time()).source(evt.source());
-        if horizontal_amount != 0.0 {
-            frame = frame
-                .relative_direction(Axis::Horizontal, evt.relative_direction(Axis::Horizontal));
-            frame = frame.value(Axis::Horizontal, horizontal_amount);
-            if let Some(discrete) = horizontal_discrete {
-                frame = frame.v120(Axis::Horizontal, discrete as i32);
-            }
-        }
-        if vertical_amount != 0.0 {
-            frame =
-                frame.relative_direction(Axis::Vertical, evt.relative_direction(Axis::Vertical));
-            frame = frame.value(Axis::Vertical, vertical_amount);
-            if let Some(discrete) = vertical_discrete {
-                frame = frame.v120(Axis::Vertical, discrete as i32);
-            }
-        }
-        if evt.source() == AxisSource::Finger {
-            if evt.amount(Axis::Horizontal) == Some(0.0) {
-                frame = frame.stop(Axis::Horizontal);
-            }
-            if evt.amount(Axis::Vertical) == Some(0.0) {
-                frame = frame.stop(Axis::Vertical);
+        let source = evt.source();
+        let mut frame = AxisFrame::new(evt.time()).source(source);
+        for axis in [Axis::Horizontal, Axis::Vertical] {
+            let amount = evt.amount(axis);
+            let (value, units) = axis_delta(source, amount, evt.amount_v120(axis));
+            if value != 0.0 {
+                frame = frame
+                    .relative_direction(axis, evt.relative_direction(axis))
+                    .value(axis, value);
+                if let Some(units) = units {
+                    frame = frame.v120(axis, units);
+                }
+            } else if source == AxisSource::Finger && amount == Some(0.0) {
+                frame = frame.stop(axis);
             }
         }
 
@@ -2188,6 +2197,27 @@ mod tests {
     use super::{clamp_point_to_monitors, extract_vt_switch_target};
 
     #[test]
+    fn wheel_axis_uses_one_delta_per_detent() {
+        use super::{AxisSource, axis_delta};
+        assert_eq!(
+            axis_delta(AxisSource::Wheel, Some(120.0), Some(120.0)),
+            (15.0, Some(120))
+        );
+        assert_eq!(
+            axis_delta(AxisSource::Wheel, None, Some(-30.0)),
+            (-3.75, Some(-30))
+        );
+        assert_eq!(
+            axis_delta(AxisSource::Finger, Some(2.5), Some(120.0)),
+            (2.5, None)
+        );
+        assert_eq!(
+            axis_delta(AxisSource::Continuous, Some(4.0), None),
+            (4.0, None)
+        );
+    }
+
+    #[test]
     fn vt_switch_extraction_handles_xf86_and_ctrl_alt_fn() {
         let plain = ModifiersState::default();
         assert_eq!(
@@ -2236,7 +2266,10 @@ mod tests {
 
     #[test]
     fn clamp_point_to_monitors_handles_zero_and_multi_monitor_layouts() {
-        assert_eq!(clamp_point_to_monitors(&[], Point::from((50.0, 50.0))), None);
+        assert_eq!(
+            clamp_point_to_monitors(&[], Point::from((50.0, 50.0))),
+            None
+        );
 
         let mut sm: SlotMap<OutputId, ()> = SlotMap::with_key();
         let left = sm.insert(());

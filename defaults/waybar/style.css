@@ -1,0 +1,136 @@
+/* Default soopr minimalist Waybar stylesheet — imports adaptive bar tokens from sooprtheme */
+@import "../../.cache/soopr/theme/waybar.css";
+
+* {
+    font-family: "Inter", "Noto Sans", "JetBrainsMono Nerd Font", sans-serif;
+    font-size: 12px;
+    font-weight: 500;
+    min-height: 0;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+window#waybar {
+    background-color: @bar_bg;
+    color: @bar_fg;
+}
+
+window#waybar > box {
+    padding: 0 12px;
+}
+
+/* Left compact telemetry strip: `3.4GHz  2%  46°C  1.4/11.8` */
+#cpu,
+#temperature,
+#memory {
+    background-color: transparent;
+    color: @bar_fg;
+    padding: 0;
+    margin: 0 10px 0 0;
+}
+
+#temperature.critical {
+    color: @status_error;
+}
+
+/* Center dynamic workspace indicator: `. . 3 .` */
+#workspaces {
+    margin: 0;
+    padding: 0;
+    background-color: transparent;
+}
+
+#workspaces button {
+    min-width: 0;
+    font-size: 14px;
+    padding: 0 3px;
+    margin: 0 1px;
+    background: transparent;
+    background-image: none;
+    color: @bar_fg_dim;
+    opacity: 0.78;
+    font-weight: 700;
+    transition: all 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+#workspaces button label {
+    font-size: inherit;
+    font-weight: inherit;
+}
+
+#workspaces button:hover {
+    background: transparent;
+    background-image: none;
+    color: @bar_fg;
+    opacity: 1.0;
+}
+
+#workspaces button.active {
+    font-size: 12px;
+    min-width: 0;
+    padding: 0 4px;
+    margin: 0 1px;
+    background: transparent;
+    background-image: none;
+    color: @bar_fg;
+    opacity: 1.0;
+    font-weight: 700;
+}
+
+#workspaces button.urgent {
+    color: @status_error;
+    opacity: 1.0;
+}
+
+/* Right clean status area: tray, macOS Control Center toggle, uppercase clock, battery */
+#tray {
+    background-color: transparent;
+    padding: 0;
+    margin: 0 10px 0 0;
+}
+
+#tray.empty {
+    margin: 0;
+    padding: 0;
+}
+
+#tray menu {
+    background-color: @bg_surface0;
+    color: @fg_primary;
+    border: 1px solid @border_inactive;
+    border-radius: 10px;
+    padding: 4px;
+}
+
+#custom-control-center {
+    background-color: transparent;
+    color: @bar_fg;
+    font-size: 13px;
+    padding: 2px 6px;
+    margin: 2px 6px 2px 0;
+    border-radius: 6px;
+    transition: background-color 150ms ease;
+}
+
+#custom-control-center:hover {
+    background-color: @bar_hover;
+}
+
+#custom-clock,
+#clock,
+#battery {
+    background-color: transparent;
+    color: @bar_fg;
+    padding: 0;
+    margin: 0 0 0 8px;
+}
+
+#battery.warning {
+    color: @status_warn;
+}
+
+#battery.critical:not(.charging) {
+    color: @status_error;
+}

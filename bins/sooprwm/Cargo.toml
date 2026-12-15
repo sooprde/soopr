@@ -40,4 +40,5 @@ soopr-ipc.workspace = true
 tracing = { workspace = true, features = ["max_level_trace", "release_max_level_debug"] }
 tracing-subscriber.workspace = true
 tracy-client = { workspace = true, optional = true }
+xcursor = "0.3.11"
 zbus.workspace = true

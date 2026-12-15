@@ -22,6 +22,54 @@ use crate::keybind::{
 /// Maximum permitted `include = [...]` nesting depth (`02_WM_SPEC.md` §4.3 & Hard Rule #4).
 pub const MAX_INCLUDE_DEPTH: usize = 4;
 
+/// Upper bound (px) for unbounded-but-finite geometry that survives `SooprConfig::sanitize()`:
+/// `corner_radius`, `shadow.radius`, `shadow.spread`, `shadow.offset`, window-rule `size`/`rounding`
+/// and layer-rule `geometry_corner_radius`. Beyond this the `as i64`/`as u32` casts in the geometry
+/// path saturate to `i64::MAX` instead of producing a usable layout.
+pub const MAX_GEOMETRY_PX: f64 = 4096.0;
+
+/// Upper bound (px) for gaps and border widths.
+pub const MAX_BORDER_GAP_PX: f64 = 64.0;
+
+/// Upper bound for `output.scale`; mirrors `soopr_core::geometry::OutputScale::MIN_SCALE` on the low side.
+pub const MAX_OUTPUT_SCALE: f64 = 8.0;
+
+/// Upper bound on the number of `window_rule` entries retained by `SooprConfig::sanitize()`.
+/// A client-controlled window title is matched against every rule on every title change, so the
+/// rule count bounds the per-event cost of `RuleEngine::evaluate_dynamic`.
+pub const MAX_WINDOW_RULES: usize = 256;
+
+/// Byte bound on a client-supplied `app_id` / layer `namespace` kept for window-rule matching.
+/// Titles are exempt: they are rendered verbatim by the decoration/IPC path and are only truncated
+/// on the way into the matcher.
+pub const MAX_MATCH_SUBJECT_BYTES: usize = 4 * 1024;
+
+/// Byte bound on a client-supplied window title kept for window-rule matching.
+pub const MAX_MATCH_TITLE_BYTES: usize = 4 * 1024;
+
+/// Truncates `raw` to at most `limit` bytes on a UTF-8 char boundary.
+/// Returns `raw` unchanged (no allocation) when it already fits.
+pub fn truncate_subject_to(raw: &str, limit: usize) -> &str {
+    if raw.len() <= limit {
+        return raw;
+    }
+    let mut end = limit;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw.get(..end).unwrap_or(raw)
+}
+
+/// Truncates `raw` to at most [`MAX_MATCH_SUBJECT_BYTES`] bytes on a UTF-8 char boundary.
+pub fn truncate_match_subject(raw: &str) -> &str {
+    truncate_subject_to(raw, MAX_MATCH_SUBJECT_BYTES)
+}
+
+/// Truncates a window title to at most [`MAX_MATCH_TITLE_BYTES`] bytes.
+pub fn truncate_match_title(raw: &str) -> &str {
+    truncate_subject_to(raw, MAX_MATCH_TITLE_BYTES)
+}
+
 /// Structured configuration error preserving file path and 1-indexed `(line, column)` diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
@@ -375,6 +423,46 @@ pub struct AutostartConfig {
     pub commands: Vec<Vec<String>>,
 }
 
+/// Top-bar polarity selection policy (`"theme"` follows active theme polarity; `"dark"` forces a dark scrim).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarPolarityPolicy {
+    #[default]
+    Theme,
+    Dark,
+}
+
+impl BarPolarityPolicy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Theme => "theme",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+/// Curated theme cycle list & adaptive top-bar polarity configuration (`[theme]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeConfig {
+    pub presets: Vec<String>,
+    pub bar_polarity: BarPolarityPolicy,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            presets: vec![
+                String::from("rose-pine"),
+                String::from("catppuccin-mocha"),
+                String::from("catppuccin-latte"),
+            ],
+            bar_polarity: BarPolarityPolicy::Theme,
+        }
+    }
+}
+
 /// Declarative output rotation/reflection transform (`[[output]].transform`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum OutputTransformSpec {
@@ -669,6 +757,7 @@ pub struct SooprConfig {
     pub decoration: DecorationConfig,
     pub animations: AnimationsConfig,
     pub input: InputConfig,
+    pub theme: ThemeConfig,
     pub autostart: AutostartConfig,
     pub output: Vec<OutputConfigEntry>,
     pub window_rule: Vec<WindowRuleConfigEntry>,
@@ -690,6 +779,7 @@ impl Default for SooprConfig {
             decoration: DecorationConfig::default(),
             animations: AnimationsConfig::default(),
             input: InputConfig::default(),
+            theme: ThemeConfig::default(),
             autostart: AutostartConfig::default(),
             output: Vec::new(),
             window_rule: Vec::new(),
@@ -706,15 +796,25 @@ impl Default for SooprConfig {
 impl SooprConfig {
     /// Clamps numerical fields into safe architectural bounds (`passes` in `1..=8`, non-negative gaps,
     /// valid XKB repeat rate/delay, clamped `dim_special`).
+    ///
+    /// Every finite-but-absurd value (`1e308`, `9.223372036854776e+18`, `4294967295.0`, …) is bounded
+    /// here, because the geometry path casts these `f64` values with `as i64`/`as u32`, which saturates
+    /// to `i64::MAX`/`u32::MAX` and yields garbage window placement.
     pub fn sanitize(&mut self) {
         if !self.general.gaps_in.is_finite() || self.general.gaps_in < 0.0 {
             self.general.gaps_in = 0.0;
+        } else {
+            self.general.gaps_in = self.general.gaps_in.clamp(0.0, MAX_BORDER_GAP_PX);
         }
         if !self.general.gaps_out.is_finite() || self.general.gaps_out < 0.0 {
             self.general.gaps_out = 0.0;
+        } else {
+            self.general.gaps_out = self.general.gaps_out.clamp(0.0, MAX_BORDER_GAP_PX);
         }
         if !self.general.border_width.is_finite() || self.general.border_width < 0.0 {
             self.general.border_width = 0.0;
+        } else {
+            self.general.border_width = self.general.border_width.clamp(0.0, MAX_BORDER_GAP_PX);
         }
         if !self.general.border_angle_deg.is_finite() {
             self.general.border_angle_deg = 45.0;
@@ -723,6 +823,8 @@ impl SooprConfig {
             && (!bw.is_finite() || *bw < 0.0)
         {
             *bw = 0.0;
+        } else if let Some(ref mut bw) = self.decoration.border_width {
+            *bw = bw.clamp(0.0, MAX_BORDER_GAP_PX);
         }
         if let Some(ref mut angle) = self.decoration.border_angle_deg
             && !angle.is_finite()
@@ -731,16 +833,27 @@ impl SooprConfig {
         }
         if !self.decoration.corner_radius.is_finite() || self.decoration.corner_radius < 0.0 {
             self.decoration.corner_radius = 0.0;
+        } else {
+            self.decoration.corner_radius =
+                self.decoration.corner_radius.clamp(0.0, MAX_GEOMETRY_PX);
         }
         if !self.decoration.shadow.radius.is_finite() || self.decoration.shadow.radius < 0.0 {
             self.decoration.shadow.radius = 0.0;
+        } else {
+            self.decoration.shadow.radius =
+                self.decoration.shadow.radius.clamp(0.0, MAX_GEOMETRY_PX);
         }
         if !self.decoration.shadow.spread.is_finite() {
             self.decoration.shadow.spread = 0.0;
+        } else {
+            self.decoration.shadow.spread =
+                self.decoration.shadow.spread.clamp(0.0, MAX_GEOMETRY_PX);
         }
         for v in &mut self.decoration.shadow.offset {
             if !v.is_finite() {
                 *v = 0.0;
+            } else {
+                *v = v.clamp(-MAX_GEOMETRY_PX, MAX_GEOMETRY_PX);
             }
         }
         if !self.decoration.shadow.opacity_active.is_finite() {
@@ -783,6 +896,41 @@ impl SooprConfig {
         }
         self.input.repeat_delay_ms = self.input.repeat_delay_ms.clamp(50, 5_000);
         self.input.repeat_rate_hz = self.input.repeat_rate_hz.clamp(1, 200);
+        for output in &mut self.output {
+            if !output.scale.is_finite() {
+                output.scale = 1.0;
+            } else {
+                output.scale = output.scale.clamp(0.25, MAX_OUTPUT_SCALE);
+            }
+        }
+        self.window_rule.truncate(MAX_WINDOW_RULES);
+        for rule in &mut self.window_rule {
+            if let Some(ref mut size) = rule.size {
+                for v in size {
+                    if !v.is_finite() || *v < 0.0 {
+                        *v = 0.0;
+                    } else {
+                        *v = v.clamp(0.0, MAX_GEOMETRY_PX);
+                    }
+                }
+            }
+            if let Some(ref mut rounding) = rule.rounding
+                && (!rounding.is_finite() || *rounding < 0.0)
+            {
+                *rounding = 0.0;
+            } else if let Some(ref mut rounding) = rule.rounding {
+                *rounding = rounding.clamp(0.0, MAX_GEOMETRY_PX);
+            }
+        }
+        for rule in &mut self.layer_rule {
+            if let Some(ref mut radius) = rule.geometry_corner_radius
+                && (!radius.is_finite() || *radius < 0.0)
+            {
+                *radius = 0.0;
+            } else if let Some(ref mut radius) = rule.geometry_corner_radius {
+                *radius = radius.clamp(0.0, MAX_GEOMETRY_PX);
+            }
+        }
     }
 
     /// Returns effective border width (`decoration.border_width` overrides `general.border_width`).
@@ -1175,5 +1323,203 @@ fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: &Path) {
     let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if !dirs.contains(&resolved) {
         dirs.push(resolved);
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::{
+        MAX_BORDER_GAP_PX, MAX_GEOMETRY_PX, MAX_MATCH_SUBJECT_BYTES, MAX_WINDOW_RULES, SooprConfig,
+        WindowRuleConfigEntry, truncate_match_subject, truncate_match_title, truncate_subject_to,
+    };
+
+    fn sanitized(toml_src: &str) -> SooprConfig {
+        let parsed: Result<SooprConfig, toml::de::Error> = toml::from_str(toml_src);
+        let mut cfg = parsed.unwrap_or_default();
+        cfg.sanitize();
+        cfg
+    }
+
+    #[test]
+    fn rt05_absurd_geometry_is_clamped() {
+        let cfg = sanitized(
+            r#"
+[general]
+gaps_in = 1e308
+gaps_out = 1e308
+border_width = 1e18
+
+[decoration]
+border_width = 4294967295.0
+corner_radius = 9.223372036854776e18
+
+[decoration.shadow]
+radius = 1e308
+spread = 1e308
+offset = [1e308, -1e308]
+"#,
+        );
+        assert_eq!(cfg.general.gaps_in, MAX_BORDER_GAP_PX);
+        assert_eq!(cfg.general.gaps_out, MAX_BORDER_GAP_PX);
+        assert_eq!(cfg.general.border_width, MAX_BORDER_GAP_PX);
+        assert_eq!(cfg.decoration.border_width, Some(MAX_BORDER_GAP_PX));
+        assert_eq!(cfg.decoration.corner_radius, MAX_GEOMETRY_PX);
+        assert_eq!(cfg.decoration.shadow.radius, MAX_GEOMETRY_PX);
+        assert_eq!(cfg.decoration.shadow.spread, MAX_GEOMETRY_PX);
+        assert_eq!(
+            cfg.decoration.shadow.offset,
+            [MAX_GEOMETRY_PX, -MAX_GEOMETRY_PX]
+        );
+    }
+
+    #[test]
+    fn rt05_downstream_i64_casts_no_longer_saturate() {
+        let cfg = sanitized(
+            r#"
+[general]
+gaps_in = 1e308
+gaps_out = 1e308
+border_width = 1e308
+"#,
+        );
+        let gaps_in = cfg.general.gaps_in as i64;
+        let border = cfg.general.border_width as i64;
+        assert!(gaps_in < i64::MAX);
+        assert_eq!(gaps_in, 64);
+        assert_eq!(gaps_in * 2 + border, 192);
+        assert_eq!(cfg.general.gaps_out as u32, 64);
+    }
+
+    #[test]
+    fn rt05_output_scale_is_bounded() {
+        let cfg = sanitized(
+            r#"
+[[output]]
+match_name = "eDP-1"
+scale = 1e308
+
+[[output]]
+match_name = "DP-1"
+scale = 0.0
+"#,
+        );
+        assert_eq!(cfg.output.len(), 2);
+        assert_eq!(cfg.output.first().map(|o| o.scale), Some(8.0));
+        assert_eq!(cfg.output.get(1).map(|o| o.scale), Some(0.25));
+    }
+
+    #[test]
+    fn rt05_rule_geometry_is_clamped() {
+        let cfg = sanitized(
+            r#"
+[[window_rule]]
+match_app_id = "firefox"
+size = [1e308, -5.0]
+rounding = 1e308
+
+[[layer_rule]]
+match_namespace = "waybar"
+geometry_corner_radius = 1e308
+"#,
+        );
+        assert_eq!(cfg.window_rule.len(), 1);
+        assert_eq!(
+            cfg.window_rule.first().and_then(|r| r.size),
+            Some([MAX_GEOMETRY_PX, 0.0])
+        );
+        assert_eq!(
+            cfg.window_rule.first().and_then(|r| r.rounding),
+            Some(MAX_GEOMETRY_PX)
+        );
+        assert_eq!(cfg.layer_rule.len(), 1);
+        assert_eq!(
+            cfg.layer_rule
+                .first()
+                .and_then(|r| r.geometry_corner_radius),
+            Some(MAX_GEOMETRY_PX)
+        );
+    }
+
+    #[test]
+    fn rt05_remaining_scalars_are_bounded() {
+        let cfg = sanitized(
+            r#"
+[general]
+border_angle_deg = 1e308
+
+[dwindle]
+default_split_ratio = 1e308
+
+[decoration]
+dim_special = 1e308
+
+[decoration.shadow]
+opacity_active = 1e308
+opacity_inactive = -1e308
+
+[decoration.blur]
+passes = 4294967295
+offset = 1e308
+noise = 1e308
+saturation = 1e308
+
+[input]
+repeat_delay_ms = 4294967295.0
+"#,
+        );
+        assert!(cfg.general.border_angle_deg.is_finite());
+        assert!(cfg.general.border_angle_deg <= 360.0);
+        assert!((0.10..=0.90).contains(&cfg.dwindle.default_split_ratio));
+        assert!(cfg.decoration.dim_special <= 0.95);
+        assert!(cfg.decoration.shadow.opacity_active <= 1.0);
+        assert!(cfg.decoration.shadow.opacity_inactive >= 0.0);
+        assert!((1..=8).contains(&cfg.decoration.blur.passes));
+        assert!(cfg.decoration.blur.offset <= 16.0);
+        assert!(cfg.decoration.blur.noise <= 0.5);
+        assert!(cfg.decoration.blur.saturation <= 3.0);
+        assert!((50..=5_000).contains(&cfg.input.repeat_delay_ms));
+    }
+
+    #[test]
+    fn rt06_window_rule_count_is_capped() {
+        let mut rules = String::new();
+        for idx in 0..(MAX_WINDOW_RULES + 64) {
+            rules.push_str(&format!(
+                "\n[[window_rule]]\nmatch_app_id = \"app-{idx}\"\nfloat = true\n"
+            ));
+        }
+        let cfg = sanitized(&rules);
+        assert_eq!(cfg.window_rule.len(), MAX_WINDOW_RULES);
+        let last = cfg
+            .window_rule
+            .last()
+            .and_then(|rule| rule.match_app_id.as_deref())
+            .map(str::to_owned);
+        assert_eq!(last, Some(format!("app-{}", MAX_WINDOW_RULES - 1)));
+    }
+
+    #[test]
+    fn rt06_match_subjects_are_truncated_on_char_boundary() {
+        let wide = "窗".repeat(3000);
+        let subject = truncate_match_subject(&wide);
+        assert!(subject.len() <= MAX_MATCH_SUBJECT_BYTES);
+        assert!(subject.is_char_boundary(subject.len()));
+
+        let title = "a".repeat(5000);
+        assert_eq!(truncate_match_title(&title).len(), MAX_MATCH_SUBJECT_BYTES);
+        assert_eq!(truncate_subject_to("héllo", 3), "hé");
+        assert_eq!(truncate_subject_to("short", 1024), "short");
+    }
+
+    #[test]
+    fn rt06_short_subject_still_matches_after_truncation() {
+        let mut cfg = SooprConfig::default();
+        cfg.window_rule.push(WindowRuleConfigEntry {
+            match_app_id: Some(String::from("firefox")),
+            ..WindowRuleConfigEntry::default()
+        });
+        cfg.sanitize();
+        let binding = String::from("firefox");
+        assert_eq!(truncate_match_subject(&binding), "firefox");
     }
 }

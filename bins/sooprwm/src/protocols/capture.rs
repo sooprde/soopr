@@ -17,11 +17,7 @@
 //!   ONLY the locked scene (`LockSurface` or fail-closed dark backdrop), and toplevel window
 //!   capture renders solid opaque blackout (`FAIL_CLOSED_LOCK_BACKDROP`) with zero pixel leakage.
 
-use std::{
-    ptr,
-    sync::Mutex,
-    time::Duration,
-};
+use std::{ptr, sync::Mutex, time::Duration};
 
 use indexmap::IndexMap;
 use smithay::{
@@ -34,8 +30,7 @@ use smithay::{
             Offscreen, Renderer, Texture, buffer_type,
             damage::OutputDamageTracker,
             element::{
-                Kind,
-                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+                Kind, memory::MemoryRenderBufferRenderElement,
                 surface::render_elements_from_surface_tree,
             },
             gles::{GlesRenderer, GlesTexture},
@@ -54,9 +49,7 @@ use smithay::{
         wayland_server::{
             Client, DataInit, DisplayHandle, New, Resource,
             backend::{ClientId, GlobalId},
-            protocol::{
-                wl_buffer::WlBuffer, wl_output::WlOutput, wl_pointer::WlPointer, wl_shm,
-            },
+            protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_pointer::WlPointer, wl_shm},
         },
     },
     utils::{
@@ -86,8 +79,8 @@ use crate::{
     backend::Backend,
     protocols::{sandbox::client_is_trusted, session::FAIL_CLOSED_LOCK_BACKDROP},
     render::{
-        SooprRenderElement, build_output_render_elements_for_capture, create_default_cursor_buffer,
-        shaders::GlesRenderBackend, window_geometry_offset, window_geometry_rect,
+        SooprRenderElement, build_output_render_elements_for_capture, shaders::GlesRenderBackend,
+        window_geometry_offset, window_geometry_rect,
     },
     state::{CoreState, State},
 };
@@ -143,13 +136,12 @@ pub struct TrackedExtCursorSession {
 /// Compositor-wide runtime capture session & reusable offscreen SHM staging pool.
 #[derive(Default)]
 pub struct CaptureRuntimeState {
+    pub cursors: crate::render::CursorCache,
     pub ext_sessions: Vec<TrackedExtCaptureSession>,
     pub ext_cursor_sessions: Vec<TrackedExtCursorSession>,
     /// Reusable offscreen `Fourcc::Abgr8888` (`GL_RGBA8`) staging texture avoiding per-frame
     /// `glGenTextures` allocations during 60/120 FPS SHM capture (`Architectural Invariant #7`).
     staging_texture: Option<(ErasedContextId, Size<i32, BufferCoord>, GlesTexture)>,
-    /// Cached software pointer buffer used when `overlay_cursor` / `PaintCursors` is requested on Winit.
-    cached_cursor: Option<(u32, MemoryRenderBuffer)>,
 }
 
 impl std::fmt::Debug for CaptureRuntimeState {
@@ -158,24 +150,6 @@ impl std::fmt::Debug for CaptureRuntimeState {
             .field("ext_sessions", &self.ext_sessions.len())
             .field("ext_cursor_sessions", &self.ext_cursor_sessions.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl CaptureRuntimeState {
-    fn ensure_cursor_buffer(&mut self, scale: f64) -> &MemoryRenderBuffer {
-        let scale_milli = (scale.clamp(0.5, 4.0) * 1_000.0).round() as u32;
-        let needs_rebuild = self
-            .cached_cursor
-            .as_ref()
-            .is_none_or(|(cached_milli, _)| *cached_milli != scale_milli);
-        if needs_rebuild {
-            self.cached_cursor = Some((scale_milli, create_default_cursor_buffer(scale)));
-        }
-        // Guaranteed `Some` due to assignment above; fallback avoids `.unwrap()`.
-        match self.cached_cursor.as_ref() {
-            Some((_, buf)) => buf,
-            None => unreachable!("cached_cursor initialized immediately above"),
-        }
     }
 }
 
@@ -348,12 +322,7 @@ impl Dispatch2<ZwlrScreencopyFrameV1, State> for WlrScreencopyFrameUserData {
         }
     }
 
-    fn destroyed(
-        &self,
-        state: &mut State,
-        _client: ClientId,
-        resource: &ZwlrScreencopyFrameV1,
-    ) {
+    fn destroyed(&self, state: &mut State, _client: ClientId, resource: &ZwlrScreencopyFrameV1) {
         state
             .core
             .protocols
@@ -412,19 +381,15 @@ impl ToplevelCaptureSourceHandler for State {
         source: ImageCaptureSource,
         toplevel: ForeignToplevelHandle,
     ) {
-        let maybe_win_id = toplevel
-            .user_data()
-            .get::<WindowId>()
-            .copied()
-            .or_else(|| {
-                let target_ident = toplevel.identifier();
-                self.core.windows.iter().find_map(|(id, w)| {
-                    w.foreign_toplevel_handle
-                        .as_ref()
-                        .is_some_and(|h| h.identifier() == target_ident)
-                        .then_some(id)
-                })
-            });
+        let maybe_win_id = toplevel.user_data().get::<WindowId>().copied().or_else(|| {
+            let target_ident = toplevel.identifier();
+            self.core.windows.iter().find_map(|(id, w)| {
+                w.foreign_toplevel_handle
+                    .as_ref()
+                    .is_some_and(|h| h.identifier() == target_ident)
+                    .then_some(id)
+            })
+        });
 
         if let Some(window_id) = maybe_win_id {
             let weak_tl = toplevel.downgrade();
@@ -491,14 +456,17 @@ impl ImageCopyCaptureHandler for State {
         let last_size = session
             .current_constraints()
             .map_or_else(|| Size::from((1, 1)), |c| c.size);
-        self.core.capture.ext_sessions.push(TrackedExtCaptureSession {
-            session,
-            target,
-            last_size,
-            first_frame_sent: false,
-            dirty: true,
-            parked_frame: None,
-        });
+        self.core
+            .capture
+            .ext_sessions
+            .push(TrackedExtCaptureSession {
+                session,
+                target,
+                last_size,
+                first_frame_sent: false,
+                dirty: true,
+                parked_frame: None,
+            });
     }
 
     fn new_cursor_session(&mut self, session: CursorSession) {
@@ -689,33 +657,31 @@ fn validate_wlr_client_buffer(
         return Err("invalid capture target dimensions");
     }
     match buffer_type(buffer) {
-        Some(BufferType::Shm) => {
-            with_buffer_contents(buffer, |_, pool_len, data| {
-                if data.width != expected_size.w || data.height != expected_size.h {
-                    return Err("wl_shm buffer width/height mismatch");
-                }
-                if !SUPPORTED_CAPTURE_SHM_FORMATS.contains(&data.format) {
-                    return Err("unsupported wl_shm pixel format");
-                }
-                let min_stride = expected_size.w.checked_mul(4).ok_or("stride overflow")?;
-                if data.stride < min_stride || data.offset < 0 {
-                    return Err("invalid wl_shm stride or negative offset");
-                }
-                let offset = usize::try_from(data.offset).map_err(|_| "invalid offset")?;
-                let stride = usize::try_from(data.stride).map_err(|_| "invalid stride")?;
-                let h_minus_1 = usize::try_from(expected_size.h - 1).unwrap_or(0);
-                let row_bytes = usize::try_from(min_stride).map_err(|_| "invalid row bytes")?;
-                let needed = offset
-                    .checked_add(h_minus_1.checked_mul(stride).ok_or("pool size overflow")?)
-                    .and_then(|v| v.checked_add(row_bytes))
-                    .ok_or("pool size overflow")?;
-                if needed > pool_len {
-                    return Err("wl_shm pool smaller than required capture footprint");
-                }
-                Ok(())
-            })
-            .map_err(|_| "failed to inspect wl_shm buffer")?
-        }
+        Some(BufferType::Shm) => with_buffer_contents(buffer, |_, pool_len, data| {
+            if data.width != expected_size.w || data.height != expected_size.h {
+                return Err("wl_shm buffer width/height mismatch");
+            }
+            if !SUPPORTED_CAPTURE_SHM_FORMATS.contains(&data.format) {
+                return Err("unsupported wl_shm pixel format");
+            }
+            let min_stride = expected_size.w.checked_mul(4).ok_or("stride overflow")?;
+            if data.stride < min_stride || data.offset < 0 {
+                return Err("invalid wl_shm stride or negative offset");
+            }
+            let offset = usize::try_from(data.offset).map_err(|_| "invalid offset")?;
+            let stride = usize::try_from(data.stride).map_err(|_| "invalid stride")?;
+            let h_minus_1 = usize::try_from(expected_size.h - 1).unwrap_or(0);
+            let row_bytes = usize::try_from(min_stride).map_err(|_| "invalid row bytes")?;
+            let needed = offset
+                .checked_add(h_minus_1.checked_mul(stride).ok_or("pool size overflow")?)
+                .and_then(|v| v.checked_add(row_bytes))
+                .ok_or("pool size overflow")?;
+            if needed > pool_len {
+                return Err("wl_shm pool smaller than required capture footprint");
+            }
+            Ok(())
+        })
+        .map_err(|_| "failed to inspect wl_shm buffer")?,
         Some(BufferType::Dma) => {
             let dmabuf = get_dmabuf(buffer).map_err(|_| "failed to extract dmabuf")?;
             let sz = dmabuf.size();
@@ -752,7 +718,9 @@ pub unsafe fn copy_abgr8888_to_shm_raw(
     dst_format: wl_shm::Format,
 ) -> Result<(), String> {
     if width <= 0 || height <= 0 || offset < 0 || pool_ptr.is_null() {
-        return Err(String::from("invalid shm destination dimensions or null pointer"));
+        return Err(String::from(
+            "invalid shm destination dimensions or null pointer",
+        ));
     }
     let w = usize::try_from(width).map_err(|_| String::from("invalid width"))?;
     let h = usize::try_from(height).map_err(|_| String::from("invalid height"))?;
@@ -913,15 +881,11 @@ impl State {
         let scale = win
             .workspace
             .and_then(|ws_id| {
-                self.core
-                    .layout
-                    .monitors
-                    .iter()
-                    .find_map(|(out_id, mon)| {
-                        (mon.active_workspace == ws_id
-                            || self.core.layout.active_special_workspace == Some(ws_id))
-                        .then_some(*out_id)
-                    })
+                self.core.layout.monitors.iter().find_map(|(out_id, mon)| {
+                    (mon.active_workspace == ws_id
+                        || self.core.layout.active_special_workspace == Some(ws_id))
+                    .then_some(*out_id)
+                })
             })
             .and_then(|out_id| self.core.outputs.get(out_id))
             .map_or(1.0, |rt| rt.output.current_scale().fractional_scale());
@@ -933,7 +897,10 @@ impl State {
         {
             (f64::from(geo.size.w), f64::from(geo.size.h))
         } else {
-            (win.render_rect.width.max(1.0), win.render_rect.height.max(1.0))
+            (
+                win.render_rect.width.max(1.0),
+                win.render_rect.height.max(1.0),
+            )
         };
 
         let phys_w = ((log_w * scale).round() as i32).max(1);
@@ -1113,14 +1080,12 @@ impl State {
     }
 
     fn execute_ext_session_frame_by_index(&mut self, idx: usize, frame: ExtCaptureFrame) {
-        let Some((target, draw_cursor, last_size)) =
-            self.core.capture.ext_sessions.get(idx).map(|s| {
-                (
-                    s.target.clone(),
-                    s.session.draw_cursor(),
-                    s.last_size,
-                )
-            })
+        let Some((target, draw_cursor, last_size)) = self
+            .core
+            .capture
+            .ext_sessions
+            .get(idx)
+            .map(|s| (s.target.clone(), s.session.draw_cursor(), s.last_size))
         else {
             frame.fail(CaptureFailureReason::Stopped);
             return;
@@ -1212,12 +1177,12 @@ impl State {
                 };
 
                 if cur_size != last_size {
-                    if let Some(new_constraints) = self.compute_ext_capture_constraints(
-                        &CaptureSourceKind::Toplevel {
+                    if let Some(new_constraints) =
+                        self.compute_ext_capture_constraints(&CaptureSourceKind::Toplevel {
                             window_id,
                             toplevel,
-                        },
-                    ) && let Some(entry) = self.core.capture.ext_sessions.get_mut(idx)
+                        })
+                        && let Some(entry) = self.core.capture.ext_sessions.get_mut(idx)
                     {
                         entry.session.update_constraints(new_constraints);
                         entry.last_size = cur_size;
@@ -1305,6 +1270,21 @@ impl State {
                         .unwrap_or_else(|| Point::from((0, 0)))
                 })
             }
+            CursorImageStatus::Named(_) => {
+                let hot = self
+                    .core
+                    .capture
+                    .cursors
+                    .resolve(
+                        &self.core.cursor_status,
+                        1.0,
+                        self.core.active_theme.is_dark,
+                        None,
+                    )
+                    .map(|buf| buf.hotspot)
+                    .unwrap_or_default();
+                Point::from((hot.x, hot.y))
+            }
             _ => Point::from((0, 0)),
         };
         cursor_session.set_cursor_hotspot(hotspot);
@@ -1334,7 +1314,8 @@ impl State {
                         if !win.is_mapped || !win.render_rect.contains_point(ptr.x, ptr.y) {
                             return None;
                         }
-                        let (_, scale) = self.compute_toplevel_capture_size_and_scale(*window_id)?;
+                        let (_, scale) =
+                            self.compute_toplevel_capture_size_and_scale(*window_id)?;
                         let bx = ((ptr.x - win.render_rect.x) * scale).round() as i32;
                         let by = ((ptr.y - win.render_rect.y) * scale).round() as i32;
                         Some(Point::from((bx, by)))
@@ -1354,16 +1335,28 @@ impl State {
     ) -> Result<Transform, String> {
         let core = &mut self.core;
         match &mut self.backend {
-            Backend::Winit(wb) => {
-                render_output_capture_generic(wb.graphics.renderer(), core, output_id, buf_rect, include_cursor, dst_buffer)
-            }
+            Backend::Winit(wb) => render_output_capture_generic(
+                wb.graphics.renderer(),
+                core,
+                output_id,
+                buf_rect,
+                include_cursor,
+                dst_buffer,
+            ),
             Backend::Tty(tty) => {
                 let render_gpu = tty.render_gpu;
                 let mut renderer = tty
                     .gpus
                     .single_renderer(&render_gpu)
                     .map_err(|e| format!("failed to acquire TTY MultiRenderer for capture: {e}"))?;
-                render_output_capture_generic(&mut renderer, core, output_id, buf_rect, include_cursor, dst_buffer)
+                render_output_capture_generic(
+                    &mut renderer,
+                    core,
+                    output_id,
+                    buf_rect,
+                    include_cursor,
+                    dst_buffer,
+                )
             }
             #[cfg(test)]
             Backend::Headless => Err(String::from("headless test backend has no GPU renderer")),
@@ -1391,10 +1384,9 @@ impl State {
             ),
             Backend::Tty(tty) => {
                 let render_gpu = tty.render_gpu;
-                let mut renderer = tty
-                    .gpus
-                    .single_renderer(&render_gpu)
-                    .map_err(|e| format!("failed to acquire TTY MultiRenderer for toplevel capture: {e}"))?;
+                let mut renderer = tty.gpus.single_renderer(&render_gpu).map_err(|e| {
+                    format!("failed to acquire TTY MultiRenderer for toplevel capture: {e}")
+                })?;
                 render_toplevel_capture_generic(
                     &mut renderer,
                     core,
@@ -1422,10 +1414,9 @@ impl State {
             }
             Backend::Tty(tty) => {
                 let render_gpu = tty.render_gpu;
-                let mut renderer = tty
-                    .gpus
-                    .single_renderer(&render_gpu)
-                    .map_err(|e| format!("failed to acquire TTY MultiRenderer for cursor capture: {e}"))?;
+                let mut renderer = tty.gpus.single_renderer(&render_gpu).map_err(|e| {
+                    format!("failed to acquire TTY MultiRenderer for cursor capture: {e}")
+                })?;
                 render_cursor_capture_generic(&mut renderer, core, target_size, dst_buffer)
             }
             #[cfg(test)]
@@ -1802,14 +1793,23 @@ where
         return Err(String::from("output unavailable or missing active mode"));
     };
 
-    let cursor_buf_clone = include_cursor.then(|| core.capture.ensure_cursor_buffer(frac_scale).clone());
     let mut elements: Vec<SooprRenderElement<R>> = Vec::with_capacity(64);
+    let cursor = if include_cursor {
+        core.capture.cursors.resolve(
+            &core.cursor_status,
+            frac_scale,
+            core.active_theme.is_dark,
+            None,
+        )
+    } else {
+        None
+    };
     build_output_render_elements_for_capture(
         renderer,
         core,
         output_id,
         include_cursor,
-        cursor_buf_clone.as_ref(),
+        cursor.as_ref(),
         &mut elements,
     );
 
@@ -1822,9 +1822,8 @@ where
     };
 
     let full_buf_size = Size::<i32, BufferCoord>::from((mode_size.w, mode_size.h));
-    let is_full_output = buf_rect.loc.x == 0
-        && buf_rect.loc.y == 0
-        && buf_rect.size == full_buf_size;
+    let is_full_output =
+        buf_rect.loc.x == 0 && buf_rect.loc.y == 0 && buf_rect.size == full_buf_size;
 
     render_elements_into_client_buffer(
         renderer,
@@ -1901,24 +1900,29 @@ where
                     });
                     let cursor_phys: Point<i32, Physical> =
                         (local_ptr - hotspot.to_f64()).to_physical_precise_round(scale_vec);
-                    let cursor_elems: Vec<SooprRenderElement<R>> = render_elements_from_surface_tree(
-                        renderer,
-                        cursor_surf,
-                        cursor_phys,
-                        scale_vec,
-                        1.0,
-                        Kind::Cursor,
-                    );
+                    let cursor_elems: Vec<SooprRenderElement<R>> =
+                        render_elements_from_surface_tree(
+                            renderer,
+                            cursor_surf,
+                            cursor_phys,
+                            scale_vec,
+                            1.0,
+                            Kind::Cursor,
+                        );
                     elements.extend(cursor_elems);
                 }
                 CursorImageStatus::Named(_) => {
-                    let cursor_buf = core.capture.ensure_cursor_buffer(scale).clone();
+                    let cursor_buf = core
+                        .capture
+                        .cursors
+                        .resolve(&core.cursor_status, scale, core.active_theme.is_dark, None)
+                        .ok_or("missing named cursor")?;
                     let cursor_phys: Point<i32, Physical> =
                         local_ptr.to_physical_precise_round(scale_vec);
                     if let Ok(mem_elem) = MemoryRenderBufferRenderElement::from_buffer(
                         renderer,
-                        cursor_phys.to_f64(),
-                        &cursor_buf,
+                        (cursor_phys - cursor_buf.hotspot).to_f64(),
+                        &cursor_buf.buffer,
                         Some(1.0),
                         None,
                         None,
@@ -2009,11 +2013,15 @@ where
             elements.extend(cursor_elems);
         }
         CursorImageStatus::Named(_) => {
-            let cursor_buf = core.capture.ensure_cursor_buffer(1.0).clone();
+            let cursor_buf = core
+                .capture
+                .cursors
+                .resolve(&core.cursor_status, 1.0, core.active_theme.is_dark, None)
+                .ok_or("missing named cursor")?;
             if let Ok(mem_elem) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 Point::from((0.0, 0.0)),
-                &cursor_buf,
+                &cursor_buf.buffer,
                 Some(1.0),
                 None,
                 None,
@@ -2170,7 +2178,9 @@ where
             })
             .map_err(|e| format!("failed to access mutable client wl_shm buffer: {e}"))?
         }
-        _ => Err(String::from("unsupported client wl_buffer type for capture")),
+        _ => Err(String::from(
+            "unsupported client wl_buffer type for capture",
+        )),
     }
 }
 
@@ -2207,7 +2217,10 @@ mod tests {
             mode_size,
             Transform::_90,
             1.0,
-            Some(Rectangle::<i32, Logical>::new((0, 0).into(), (300, 200).into())),
+            Some(Rectangle::<i32, Logical>::new(
+                (0, 0).into(),
+                (300, 200).into(),
+            )),
         );
         assert_eq!(
             crop_90,
@@ -2221,10 +2234,7 @@ mod tests {
                 (buf_r.size.w, buf_r.size.h).into(),
             );
             let upright = Transform::_90.transform_rect_in(as_phys, &mode_size);
-            assert_eq!(
-                upright,
-                Rectangle::new((0, 0).into(), (300, 200).into())
-            );
+            assert_eq!(upright, Rectangle::new((0, 0).into(), (300, 200).into()));
         }
 
         // 3. Winit `Transform::Flipped180` (`1280x720`): logical `(10, 20, 300, 200)` maps to `(10, 500, 300, 200)`.
@@ -2233,7 +2243,10 @@ mod tests {
             winit_mode,
             Transform::Flipped180,
             1.0,
-            Some(Rectangle::<i32, Logical>::new((10, 20).into(), (300, 200).into())),
+            Some(Rectangle::<i32, Logical>::new(
+                (10, 20).into(),
+                (300, 200).into(),
+            )),
         );
         assert_eq!(
             crop_winit,
@@ -2246,7 +2259,10 @@ mod tests {
                 mode_size,
                 Transform::Normal,
                 1.5,
-                Some(Rectangle::<i32, Logical>::new((5000, 5000).into(), (100, 100).into()))
+                Some(Rectangle::<i32, Logical>::new(
+                    (5000, 5000).into(),
+                    (100, 100).into()
+                ))
             ),
             None
         );
@@ -2255,7 +2271,10 @@ mod tests {
                 mode_size,
                 Transform::Normal,
                 1.0,
-                Some(Rectangle::<i32, Logical>::new((0, 0).into(), (0, 100).into()))
+                Some(Rectangle::<i32, Logical>::new(
+                    (0, 0).into(),
+                    (0, 100).into()
+                ))
             ),
             None
         );
@@ -2445,14 +2464,21 @@ mod tests {
         let has_global = |list: &[(String, u32)], name: &str, ver: u32| -> bool {
             list.iter().any(|(n, v)| n == name && *v == ver)
         };
-        let has_any_ver = |list: &[(String, u32)], name: &str| -> bool {
-            list.iter().any(|(n, _)| n == name)
-        };
+        let has_any_ver =
+            |list: &[(String, u32)], name: &str| -> bool { list.iter().any(|(n, _)| n == name) };
 
         // Trusted client sees all M5b globals at exact protocol versions:
-        assert!(has_global(&trusted_globals, "ext_session_lock_manager_v1", 1));
+        assert!(has_global(
+            &trusted_globals,
+            "ext_session_lock_manager_v1",
+            1
+        ));
         assert!(has_global(&trusted_globals, "ext_idle_notifier_v1", 2));
-        assert!(has_global(&trusted_globals, "zwp_idle_inhibit_manager_v1", 1));
+        assert!(has_global(
+            &trusted_globals,
+            "zwp_idle_inhibit_manager_v1",
+            1
+        ));
         assert!(has_global(
             &trusted_globals,
             "ext_output_image_capture_source_manager_v1",
@@ -2463,11 +2489,22 @@ mod tests {
             "ext_foreign_toplevel_image_capture_source_manager_v1",
             1
         ));
-        assert!(has_global(&trusted_globals, "ext_image_copy_capture_manager_v1", 1));
-        assert!(has_global(&trusted_globals, "zwlr_screencopy_manager_v1", 3));
+        assert!(has_global(
+            &trusted_globals,
+            "ext_image_copy_capture_manager_v1",
+            1
+        ));
+        assert!(has_global(
+            &trusted_globals,
+            "zwlr_screencopy_manager_v1",
+            3
+        ));
 
         // Sandboxed (`wp-security-context-v1`) client is 100% blocked from all 5 privileged lock & capture globals:
-        assert!(!has_any_ver(&sandbox_globals, "ext_session_lock_manager_v1"));
+        assert!(!has_any_ver(
+            &sandbox_globals,
+            "ext_session_lock_manager_v1"
+        ));
         assert!(!has_any_ver(
             &sandbox_globals,
             "ext_output_image_capture_source_manager_v1"
@@ -2476,12 +2513,19 @@ mod tests {
             &sandbox_globals,
             "ext_foreign_toplevel_image_capture_source_manager_v1"
         ));
-        assert!(!has_any_ver(&sandbox_globals, "ext_image_copy_capture_manager_v1"));
+        assert!(!has_any_ver(
+            &sandbox_globals,
+            "ext_image_copy_capture_manager_v1"
+        ));
         assert!(!has_any_ver(&sandbox_globals, "zwlr_screencopy_manager_v1"));
 
         // While unprivileged idle-notify / idle-inhibit remain accessible to regular apps:
         assert!(has_global(&sandbox_globals, "ext_idle_notifier_v1", 2));
-        assert!(has_global(&sandbox_globals, "zwp_idle_inhibit_manager_v1", 1));
+        assert!(has_global(
+            &sandbox_globals,
+            "zwp_idle_inhibit_manager_v1",
+            1
+        ));
         Ok(())
     }
 

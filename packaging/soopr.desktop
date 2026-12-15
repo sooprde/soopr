@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=soopr
+Comment=Clean-room Smithay Wayland compositor with perceptual Oklab theming
+Exec=start-soopr
+Type=Application
+DesktopNames=soopr
+Keywords=wayland;compositor;tiling;sooprwm;

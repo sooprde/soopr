@@ -455,14 +455,14 @@ void main() {
     gl_Position = vec4(clip_pos, 1.0);
     v_screen_uv = clip_pos.xy * 0.5 + 0.5;
     v_local_phys = phys_pos - u_clip_origin_phys;
-    vec2 local_in_quad = phys_pos - u_quad_phys.xy;
-    v_mask_uv = (u_mask_tex_mat * vec3(local_in_quad, 1.0)).xy;
+    v_mask_uv = (u_mask_tex_mat * vec3(v_local_phys, 1.0)).xy;
 }
 "#;
 
 const RAW_BLUR_COMPOSITE_FRAG: &str = r#"#version 100
 precision highp float;
 uniform sampler2D u_blur_tex;
+uniform vec4 u_blur_uv;
 uniform sampler2D u_mask_tex;
 uniform vec2 u_clip_size_phys;
 uniform float u_corner_radius_phys;
@@ -498,7 +498,7 @@ void main() {
         }
     }
 
-    vec4 blur_col = texture2D(u_blur_tex, clamp(v_screen_uv, vec2(0.0), vec2(1.0)));
+    vec4 blur_col = texture2D(u_blur_tex, clamp(v_screen_uv * u_blur_uv.xy + u_blur_uv.zw, vec2(0.0), vec2(1.0)));
     float a = clip_mask * mask_factor * u_alpha;
     gl_FragColor = vec4(blur_col.rgb * a, a);
 }
@@ -681,6 +681,7 @@ pub struct RawCompositeProgram {
     pub u_clip_size_phys: ffi::types::GLint,
     pub u_corner_radius_phys: ffi::types::GLint,
     pub u_alpha: ffi::types::GLint,
+    pub u_blur_uv: ffi::types::GLint,
     pub u_blur_tex: ffi::types::GLint,
     pub u_mask_tex: ffi::types::GLint,
     pub u_mask_tex_mat: ffi::types::GLint,
@@ -713,8 +714,7 @@ impl KawaseRawPrograms {
         unsafe {
             let down_prog = link_raw_program(gl, RAW_QUAD_VERT, RAW_KAWASE_DOWN_FRAG)?;
             let up_prog = link_raw_program(gl, RAW_QUAD_VERT, RAW_KAWASE_UP_FRAG)?;
-            let comp_prog =
-                link_raw_program(gl, RAW_BLUR_COMPOSITE_VERT, RAW_BLUR_COMPOSITE_FRAG)?;
+            let comp_prog = link_raw_program(gl, RAW_BLUR_COMPOSITE_VERT, RAW_BLUR_COMPOSITE_FRAG)?;
             let blit_2d_prog = link_raw_program(gl, RAW_TEX_BLIT_VERT, RAW_TEX_BLIT_FRAG)?;
             let blit_external_prog =
                 link_raw_program(gl, RAW_TEX_BLIT_VERT, RAW_TEX_BLIT_EXTERNAL_FRAG).ok();
@@ -753,6 +753,7 @@ impl KawaseRawPrograms {
                 u_corner_radius_phys: gl
                     .GetUniformLocation(comp_prog, c"u_corner_radius_phys".as_ptr()),
                 u_alpha: gl.GetUniformLocation(comp_prog, c"u_alpha".as_ptr()),
+                u_blur_uv: gl.GetUniformLocation(comp_prog, c"u_blur_uv".as_ptr()),
                 u_blur_tex: gl.GetUniformLocation(comp_prog, c"u_blur_tex".as_ptr()),
                 u_mask_tex: gl.GetUniformLocation(comp_prog, c"u_mask_tex".as_ptr()),
                 u_mask_tex_mat: gl.GetUniformLocation(comp_prog, c"u_mask_tex_mat".as_ptr()),

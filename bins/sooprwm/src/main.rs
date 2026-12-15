@@ -47,7 +47,8 @@ use smithay::{
     wayland::socket::ListeningSocketSource,
 };
 use soopr_config::{
-    ConfigWatchEvent, ConfigWatcher, ValidatedConfig, default_config_path, load_and_validate_config,
+    BootstrapOptions, ConfigWatchEvent, ConfigWatcher, ValidatedConfig, bootstrap_for_config_path,
+    default_config_path, ensure_initial_theme_cache_rendered, load_and_validate_config,
 };
 use soopr_core::{animation::ThemeColorAnim, layout::Layout};
 use soopr_ipc::ThemeGpuUniforms;
@@ -192,7 +193,29 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     let has_x11_env = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
     let resolved_backend = resolve_backend_choice(cli.backend, has_wayland_env, has_x11_env);
 
+    let explicit_custom_config = cli.config.is_some();
     let config_path = cli.config.unwrap_or_else(default_config_path);
+    if !explicit_custom_config && !config_path.exists() {
+        match bootstrap_for_config_path(&config_path, BootstrapOptions::default()) {
+            Ok(report) => {
+                tracing::info!(
+                    config = %config_path.display(),
+                    created_count = report.created_files.len(),
+                    defaults_dir = ?report.defaults_source_dir,
+                    "First-run bootstrap seeded portable default configuration"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    config = %config_path.display(),
+                    error = %err,
+                    "First-run config bootstrap failed; falling back to in-memory defaults"
+                );
+            }
+        }
+    }
+    let _ = ensure_initial_theme_cache_rendered("catppuccin-mocha", false);
+
     let initial_validated = match load_and_validate_config(&config_path) {
         Ok(validated) => {
             tracing::info!(
@@ -350,8 +373,11 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     // Keep the binding explicit so the `mut` above documents that `register` mutated it.
     let _ = &mut xwayland_satellite;
 
-    let (mut protocols, initialized_seat) =
-        WaylandProtocolStates::new(&display_handle, &loop_handle, &initial_validated.config.input)?;
+    let (mut protocols, initialized_seat) = WaylandProtocolStates::new(
+        &display_handle,
+        &loop_handle,
+        &initial_validated.config.input,
+    )?;
     let ipc_socket_path = compute_ipc_socket_path(&wayland_socket_name);
     let ipc = IpcServerState::bind_and_register(ipc_socket_path, &loop_handle)?;
     let mut outputs = SlotMap::with_key();

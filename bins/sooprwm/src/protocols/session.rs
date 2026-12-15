@@ -45,9 +45,7 @@ use smithay::{
 use soopr_core::{id::OutputId, layout::WindowPlacement};
 
 use crate::{
-    backend::Backend,
-    protocols::layer::surface_has_standard_or_fast_buffer,
-    state::State,
+    backend::Backend, protocols::layer::surface_has_standard_or_fast_buffer, state::State,
 };
 
 /// Opaque dark fallback backdrop rendered behind `LockSurface`s and whenever an output lacks a
@@ -72,9 +70,7 @@ pub enum SessionLockPhase {
         failsafe_timer: Option<RegistrationToken>,
     },
     /// Confirmed active session lock owned by `lock_obj`.
-    Locked {
-        lock_obj: ExtSessionLockV1,
-    },
+    Locked { lock_obj: ExtSessionLockV1 },
     /// Fail-closed state entered when the owning lock client disconnects/crashes without sending
     /// `unlock_and_destroy`. Desktop remains completely hidden & input-blocked until a new
     /// trusted lock client acquires and unlocks the session.
@@ -323,8 +319,10 @@ impl SessionLockHandler for State {
     fn unlock(&mut self) {
         if let SessionLockPhase::PendingConfirmation {
             mut failsafe_timer, ..
-        } = std::mem::replace(&mut self.core.session_lock.phase, SessionLockPhase::Unlocked)
-            && let Some(tok) = failsafe_timer.take()
+        } = std::mem::replace(
+            &mut self.core.session_lock.phase,
+            SessionLockPhase::Unlocked,
+        ) && let Some(tok) = failsafe_timer.take()
         {
             self.core.loop_handle.remove(tok);
         }
@@ -521,7 +519,9 @@ impl State {
                 let lock_obj = locker.ext_session_lock().clone();
                 locker.lock();
                 self.core.session_lock.phase = SessionLockPhase::Locked { lock_obj };
-                tracing::info!("Confirmed ext_session_lock_v1.locked() after locked frame presentation");
+                tracing::info!(
+                    "Confirmed ext_session_lock_v1.locked() after locked frame presentation"
+                );
             } else {
                 self.core.session_lock.phase = SessionLockPhase::Defunct;
             }
@@ -581,8 +581,7 @@ impl State {
         // Prune any dead lock surfaces first.
         for (_, rt) in &mut self.core.outputs {
             if let Some(ref ls) = rt.lock_surface
-                && (!ls.alive()
-                    || !self.core.session_lock.matches_lock(ls.ext_session_lock()))
+                && (!ls.alive() || !self.core.session_lock.matches_lock(ls.ext_session_lock()))
             {
                 rt.lock_surface = None;
             }
@@ -822,9 +821,7 @@ mod tests {
         ]
         .concat();
         peer.write_all(&get_reg).map_err(|e| e.to_string())?;
-        display
-            .dispatch_clients(state)
-            .map_err(|e| e.to_string())?;
+        display.dispatch_clients(state).map_err(|e| e.to_string())?;
         display.flush_clients().map_err(|e| e.to_string())?;
 
         let mut reg_buf = vec![0_u8; 16_384];
@@ -848,9 +845,7 @@ mod tests {
         pkt.extend_from_slice(&4_u32.to_ne_bytes());
 
         peer.write_all(&pkt).map_err(|e| e.to_string())?;
-        display
-            .dispatch_clients(state)
-            .map_err(|e| e.to_string())?;
+        display.dispatch_clients(state).map_err(|e| e.to_string())?;
 
         let surf = client
             .object_from_protocol_id::<WlSurface>(&display.handle(), 4)
@@ -908,7 +903,8 @@ mod tests {
     }
 
     #[test]
-    fn surface_inhibitor_refcount_handles_duplicate_inhibitors_on_same_surface() -> Result<(), String> {
+    fn surface_inhibitor_refcount_handles_duplicate_inhibitors_on_same_surface()
+    -> Result<(), String> {
         let (_evt_loop, mut display, mut state) = State::new_headless_for_test()?;
         let (_peer, surf) = spawn_test_client_surface(&mut display, &mut state)?;
 
@@ -1214,7 +1210,8 @@ mod tests {
     }
 
     #[test]
-    fn keybinds_and_hotplugged_output_isolate_strictly_while_session_locked() -> Result<(), String> {
+    fn keybinds_and_hotplugged_output_isolate_strictly_while_session_locked() -> Result<(), String>
+    {
         use smithay::{
             backend::renderer::{damage::OutputDamageTracker, element::solid::SolidColorBuffer},
             input::keyboard::keysyms as xkb,
@@ -1250,9 +1247,8 @@ mods = ["SUPER"]
 button = "left"
 action = "move_window"
 "#;
-        let validated =
-            parse_and_validate_str(custom_toml, std::path::Path::new("test.toml"))
-                .map_err(|e| e.to_string())?;
+        let validated = parse_and_validate_str(custom_toml, std::path::Path::new("test.toml"))
+            .map_err(|e| e.to_string())?;
         state.apply_validated_config(validated);
 
         let super_mask = ModifiersMask {

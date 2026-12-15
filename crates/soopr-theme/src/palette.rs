@@ -7,24 +7,41 @@ use soopr_ipc::ThemeGpuUniforms;
 use crate::{
     ThemeError, ThemePolarity,
     contrast::{
-        ContrastGate, PolarityPolicy, RgbColor, gamut_map_oklch_to_rgb, solve_dual_contrast,
+        BarPolarity, ContrastGate, ContrastTier, PolarityPolicy, RgbColor, cie_relative_luminance,
+        effective_polarity_for_bg, gamut_map_oklch_to_rgb, solve_contrast_tier,
+        solve_contrast_tier_rgb, solve_dual_contrast,
     },
-    extract::WeightedOklchCluster,
+    extract::{
+        BAR_BG_ALPHA_LIGHT_MAX, BAR_BG_ALPHA_LIGHT_MIN, BAR_BG_ALPHA_MAX, BAR_BG_ALPHA_MIN,
+        WeightedOklchCluster, compute_bar_bg_alpha,
+    },
 };
 
-const BUILTIN_CATPPUCCIN_MOCHA: &str = include_str!("../../../assets/themes/catppuccin-mocha.toml");
-const BUILTIN_TOKYO_NIGHT: &str = include_str!("../../../assets/themes/tokyo-night.toml");
 const BUILTIN_ROSE_PINE: &str = include_str!("../../../assets/themes/rose-pine.toml");
-const BUILTIN_GRUVBOX_MATERIAL: &str = include_str!("../../../assets/themes/gruvbox-material.toml");
+const BUILTIN_CATPPUCCIN_MOCHA: &str = include_str!("../../../assets/themes/catppuccin-mocha.toml");
 const BUILTIN_CATPPUCCIN_LATTE: &str = include_str!("../../../assets/themes/catppuccin-latte.toml");
+const BUILTIN_TOKYO_NIGHT: &str = include_str!("../../../assets/themes/tokyo-night.toml");
+const BUILTIN_GRUVBOX_MATERIAL: &str = include_str!("../../../assets/themes/gruvbox-material.toml");
 
 const BUILTIN_PRESETS: &[(&str, &str)] = &[
-    ("catppuccin-mocha", BUILTIN_CATPPUCCIN_MOCHA),
-    ("tokyo-night", BUILTIN_TOKYO_NIGHT),
     ("rose-pine", BUILTIN_ROSE_PINE),
-    ("gruvbox-material", BUILTIN_GRUVBOX_MATERIAL),
+    ("catppuccin-mocha", BUILTIN_CATPPUCCIN_MOCHA),
     ("catppuccin-latte", BUILTIN_CATPPUCCIN_LATTE),
+    ("tokyo-night", BUILTIN_TOKYO_NIGHT),
+    ("gruvbox-material", BUILTIN_GRUVBOX_MATERIAL),
 ];
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_border_angle_deg() -> f32 {
+    45.0
+}
+
+const fn default_inactive_border_alpha() -> f32 {
+    0.70
+}
 
 /// Atomic `dconf` GTK / XDG Desktop Portal settings paired with a theme palette.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,13 +59,13 @@ impl GtkThemeSettings {
             ThemePolarity::Dark => Self {
                 gtk_theme: String::from("Adwaita-dark"),
                 icon_theme: String::from("Papirus-Dark"),
-                cursor_theme: String::from("Bibata-Modern-Ice"),
+                cursor_theme: String::from("catppuccin-mocha-light-cursors"),
                 cursor_size: 24,
             },
             ThemePolarity::Light => Self {
                 gtk_theme: String::from("Adwaita"),
                 icon_theme: String::from("Papirus-Light"),
-                cursor_theme: String::from("Bibata-Modern-Classic"),
+                cursor_theme: String::from("catppuccin-latte-dark-cursors"),
                 cursor_size: 24,
             },
         }
@@ -61,9 +78,212 @@ impl Default for GtkThemeSettings {
     }
 }
 
-/// 24 validated perceptual semantic role tokens (`03_THEME_SPEC.md` §2.2).
+/// GPU window border gradient specification (`45 deg` active & alpha-blended inactive borders).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GpuBorderTokens {
+    pub active_start: RgbColor,
+    pub active_end: RgbColor,
+    pub inactive_start: RgbColor,
+    pub inactive_end: RgbColor,
+    #[serde(default = "default_inactive_border_alpha")]
+    pub inactive_alpha: f32,
+    #[serde(default = "default_border_angle_deg")]
+    pub angle_deg: f32,
+}
+
+impl GpuBorderTokens {
+    #[must_use]
+    pub const fn from_semantic(colors: &SemanticColors, polarity: ThemePolarity) -> Self {
+        let inactive_alpha = match polarity {
+            ThemePolarity::Dark => 0.70,
+            ThemePolarity::Light => 0.65,
+        };
+        Self {
+            active_start: colors.border_active,
+            active_end: colors.accent_secondary,
+            inactive_start: colors.border_inactive,
+            inactive_end: colors.border_inactive,
+            inactive_alpha,
+            angle_deg: 45.0,
+        }
+    }
+}
+
+impl Default for GpuBorderTokens {
+    fn default() -> Self {
+        Self {
+            active_start: RgbColor::new(0xcb, 0xa6, 0xf7),
+            active_end: RgbColor::new(0xf5, 0xe0, 0xdc),
+            inactive_start: RgbColor::new(0xb4, 0xbe, 0xfe),
+            inactive_end: RgbColor::new(0x6c, 0x70, 0x86),
+            inactive_alpha: 0.70,
+            angle_deg: 45.0,
+        }
+    }
+}
+
+/// Frosted glass tokens for the adaptive top bar (Waybar) and Control Center (SwayNC).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GlassTokens {
+    pub bar_bg: RgbColor,
+    pub bar_fg: RgbColor,
+    pub bar_bg_alpha: f32,
+    pub cc_bg: RgbColor,
+    pub cc_bg_alpha: f32,
+    pub cc_card_bg: RgbColor,
+    pub cc_card_bg_alpha: f32,
+}
+
+impl GlassTokens {
+    #[must_use]
+    pub fn from_semantic(
+        colors: &SemanticColors,
+        polarity: ThemePolarity,
+        bar_bg_alpha: f32,
+    ) -> Self {
+        match polarity {
+            ThemePolarity::Dark => {
+                let bar_bg = if cie_relative_luminance(colors.bg_crust) <= 0.03 {
+                    colors.bg_crust
+                } else if cie_relative_luminance(colors.bg_mantle) <= 0.03 {
+                    colors.bg_mantle
+                } else {
+                    let base_lch = colors.bg_base.to_oklch();
+                    gamut_map_oklch_to_rgb(Oklch::new(
+                        0.16,
+                        base_lch.chroma.min(0.022),
+                        base_lch.hue,
+                    ))
+                };
+                Self {
+                    bar_bg,
+                    bar_fg: SemanticPalette::CANONICAL_DARK_BAR_FG,
+                    bar_bg_alpha,
+                    cc_bg: colors.bg_mantle,
+                    cc_bg_alpha: 0.82,
+                    cc_card_bg: colors.bg_surface0,
+                    cc_card_bg_alpha: 0.86,
+                }
+            }
+            ThemePolarity::Light => Self {
+                bar_bg: SemanticPalette::CANONICAL_LIGHT_BAR_BG,
+                bar_fg: SemanticPalette::CANONICAL_LIGHT_BAR_FG,
+                bar_bg_alpha,
+                cc_bg: colors.bg_mantle,
+                cc_bg_alpha: 0.88,
+                cc_card_bg: RgbColor::new(0xff, 0xff, 0xff),
+                cc_card_bg_alpha: 0.84,
+            },
+        }
+    }
+}
+
+impl Default for GlassTokens {
+    fn default() -> Self {
+        Self {
+            bar_bg: SemanticPalette::CANONICAL_DARK_BAR_SCRIM,
+            bar_fg: SemanticPalette::CANONICAL_DARK_BAR_FG,
+            bar_bg_alpha: SemanticPalette::DEFAULT_DARK_BAR_BG_ALPHA,
+            cc_bg: RgbColor::new(0x18, 0x18, 0x25),
+            cc_bg_alpha: 0.82,
+            cc_card_bg: RgbColor::new(0x31, 0x32, 0x44),
+            cc_card_bg_alpha: 0.86,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSemanticColors {
+    #[serde(default)]
+    bg_crust: Option<RgbColor>,
+    bg_mantle: RgbColor,
+    bg_base: RgbColor,
+    bg_surface0: RgbColor,
+    bg_surface1: RgbColor,
+    bg_surface2: RgbColor,
+    overlay0: RgbColor,
+    overlay1: RgbColor,
+    backdrop: RgbColor,
+    shadow: RgbColor,
+    fg_primary: RgbColor,
+    fg_secondary: RgbColor,
+    fg_muted: RgbColor,
+    accent_primary: RgbColor,
+    #[serde(default)]
+    on_accent: Option<RgbColor>,
+    accent_secondary: RgbColor,
+    #[serde(default)]
+    on_accent_secondary: Option<RgbColor>,
+    border_active: RgbColor,
+    border_inactive: RgbColor,
+    border_urgent: RgbColor,
+    cursor: RgbColor,
+    selection_bg: RgbColor,
+    selection_fg: RgbColor,
+    status_ok: RgbColor,
+    status_warn: RgbColor,
+    status_error: RgbColor,
+    #[serde(default)]
+    error_text: Option<RgbColor>,
+    status_info: RgbColor,
+}
+
+impl From<RawSemanticColors> for SemanticColors {
+    fn from(raw: RawSemanticColors) -> Self {
+        let bg_crust = raw.bg_crust.unwrap_or(raw.backdrop);
+        let on_accent = raw.on_accent.unwrap_or_else(|| {
+            if effective_polarity_for_bg(raw.accent_primary) == ThemePolarity::Dark {
+                RgbColor::new(0xff, 0xff, 0xff)
+            } else {
+                bg_crust
+            }
+        });
+        let on_accent_secondary = raw.on_accent_secondary.unwrap_or_else(|| {
+            if effective_polarity_for_bg(raw.accent_secondary) == ThemePolarity::Dark {
+                RgbColor::new(0xff, 0xff, 0xff)
+            } else {
+                bg_crust
+            }
+        });
+        let error_text = raw.error_text.unwrap_or(raw.status_error);
+        Self {
+            bg_crust,
+            bg_mantle: raw.bg_mantle,
+            bg_base: raw.bg_base,
+            bg_surface0: raw.bg_surface0,
+            bg_surface1: raw.bg_surface1,
+            bg_surface2: raw.bg_surface2,
+            overlay0: raw.overlay0,
+            overlay1: raw.overlay1,
+            backdrop: raw.backdrop,
+            shadow: raw.shadow,
+            fg_primary: raw.fg_primary,
+            fg_secondary: raw.fg_secondary,
+            fg_muted: raw.fg_muted,
+            accent_primary: raw.accent_primary,
+            on_accent,
+            accent_secondary: raw.accent_secondary,
+            on_accent_secondary,
+            border_active: raw.border_active,
+            border_inactive: raw.border_inactive,
+            border_urgent: raw.border_urgent,
+            cursor: raw.cursor,
+            selection_bg: raw.selection_bg,
+            selection_fg: raw.selection_fg,
+            status_ok: raw.status_ok,
+            status_warn: raw.status_warn,
+            status_error: raw.status_error,
+            error_text,
+            status_info: raw.status_info,
+        }
+    }
+}
+
+/// Validated perceptual semantic role tokens (`03_THEME_SPEC.md` §2.2 + role-tiered OKLCH extensions).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawSemanticColors")]
 pub struct SemanticColors {
+    pub bg_crust: RgbColor,
     pub bg_mantle: RgbColor,
     pub bg_base: RgbColor,
     pub bg_surface0: RgbColor,
@@ -77,7 +297,9 @@ pub struct SemanticColors {
     pub fg_secondary: RgbColor,
     pub fg_muted: RgbColor,
     pub accent_primary: RgbColor,
+    pub on_accent: RgbColor,
     pub accent_secondary: RgbColor,
+    pub on_accent_secondary: RgbColor,
     pub border_active: RgbColor,
     pub border_inactive: RgbColor,
     pub border_urgent: RgbColor,
@@ -87,10 +309,12 @@ pub struct SemanticColors {
     pub status_ok: RgbColor,
     pub status_warn: RgbColor,
     pub status_error: RgbColor,
+    pub error_text: RgbColor,
     pub status_info: RgbColor,
 }
 
 impl SemanticColors {
+    /// Core 24 semantic tokens (`03_THEME_SPEC.md` §2.2).
     #[must_use]
     pub const fn named_tokens(&self) -> [(&'static str, RgbColor); 24] {
         [
@@ -120,9 +344,44 @@ impl SemanticColors {
             ("status_info", self.status_info),
         ]
     }
+
+    /// Extended 28 role-tiered tokens including `bg_crust`, `on_accent`, `on_accent_secondary`, and `error_text`.
+    #[must_use]
+    pub const fn extended_named_tokens(&self) -> [(&'static str, RgbColor); 28] {
+        [
+            ("bg_crust", self.bg_crust),
+            ("bg_mantle", self.bg_mantle),
+            ("bg_base", self.bg_base),
+            ("bg_surface0", self.bg_surface0),
+            ("bg_surface1", self.bg_surface1),
+            ("bg_surface2", self.bg_surface2),
+            ("overlay0", self.overlay0),
+            ("overlay1", self.overlay1),
+            ("backdrop", self.backdrop),
+            ("shadow", self.shadow),
+            ("fg_primary", self.fg_primary),
+            ("fg_secondary", self.fg_secondary),
+            ("fg_muted", self.fg_muted),
+            ("accent_primary", self.accent_primary),
+            ("on_accent", self.on_accent),
+            ("accent_secondary", self.accent_secondary),
+            ("on_accent_secondary", self.on_accent_secondary),
+            ("border_active", self.border_active),
+            ("border_inactive", self.border_inactive),
+            ("border_urgent", self.border_urgent),
+            ("cursor", self.cursor),
+            ("selection_bg", self.selection_bg),
+            ("selection_fg", self.selection_fg),
+            ("status_ok", self.status_ok),
+            ("status_warn", self.status_warn),
+            ("status_error", self.status_error),
+            ("error_text", self.error_text),
+            ("status_info", self.status_info),
+        ]
+    }
 }
 
-/// 16 harmonized terminal ANSI colors (`ansi0..ansi15`).
+/// 16 terminal ANSI colors (`ansi0..ansi15`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnsiColors {
     pub ansi0: RgbColor,
@@ -189,18 +448,30 @@ impl AnsiColors {
     }
 }
 
-/// Complete perceptual palette containing 24 semantic tokens, 16 harmonized ANSI terminal colors,
-/// polarity metadata, and GTK sync settings.
+/// Complete perceptual palette containing role-tiered semantic tokens, 16 terminal ANSI colors,
+/// GPU border gradients, glassmorphic scrim tokens, bidirectional `bar_bg_alpha`, and GTK sync settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemanticPalette {
     pub name: String,
     pub polarity: ThemePolarity,
     #[serde(default)]
+    pub bar_polarity: BarPolarity,
+    #[serde(default)]
+    pub preserve_ansi: bool,
+    #[serde(default)]
     pub mean_luminance_y: f32,
+    #[serde(default)]
+    pub top_luminance_y: f32,
+    #[serde(default)]
+    pub bar_bg_alpha: f32,
     #[serde(default)]
     pub wallpapers: Vec<String>,
     #[serde(default)]
     pub gtk: GtkThemeSettings,
+    #[serde(default)]
+    pub borders: GpuBorderTokens,
+    #[serde(default)]
+    pub glass: GlassTokens,
     pub colors: SemanticColors,
     pub ansi: AnsiColors,
 }
@@ -209,10 +480,20 @@ pub struct SemanticPalette {
 struct RawPresetToml {
     name: String,
     polarity: String,
+    #[serde(default = "default_true")]
+    preserve_ansi: bool,
+    #[serde(default)]
+    bar_polarity: BarPolarity,
+    #[serde(default)]
+    bar_bg_alpha: Option<f32>,
     #[serde(default)]
     wallpapers: Vec<String>,
     #[serde(default)]
     gtk: Option<GtkThemeSettings>,
+    #[serde(default)]
+    borders: Option<GpuBorderTokens>,
+    #[serde(default)]
+    glass: Option<GlassTokens>,
     colors: SemanticColors,
     ansi: AnsiColors,
 }
@@ -229,24 +510,126 @@ fn pull_hue_towards(base_deg: f32, target_deg: f32, factor: f32) -> f32 {
     (base_deg + shortest * factor).rem_euclid(360.0)
 }
 
+#[must_use]
+fn clamp_bar_alpha_for_polarity(alpha: f32, bar_polarity: ThemePolarity) -> f32 {
+    match bar_polarity {
+        ThemePolarity::Dark => alpha.clamp(BAR_BG_ALPHA_MIN, BAR_BG_ALPHA_MAX),
+        ThemePolarity::Light => alpha.clamp(BAR_BG_ALPHA_LIGHT_MIN, BAR_BG_ALPHA_LIGHT_MAX),
+    }
+}
+
 impl SemanticPalette {
     pub const SEMANTIC_TOKEN_COUNT: usize = 24;
     pub const ANSI_COLOR_COUNT: usize = 16;
+    pub const DEFAULT_DARK_BAR_BG_ALPHA: f32 = 0.24;
+    pub const DEFAULT_LIGHT_BAR_BG_ALPHA: f32 = 0.82;
 
-    /// Returns the list of embedded curated preset names.
+    pub const CANONICAL_DARK_BAR_SCRIM: RgbColor = RgbColor::new(0x11, 0x11, 0x1b);
+    pub const CANONICAL_DARK_BAR_FG: RgbColor = RgbColor::new(0xf5, 0xf6, 0xfa);
+    pub const CANONICAL_LIGHT_BAR_BG: RgbColor = RgbColor::new(0xf7, 0xf8, 0xfc);
+    pub const CANONICAL_LIGHT_BAR_FG: RgbColor = RgbColor::new(0x4c, 0x4f, 0x69);
+
+    /// Default top-bar alpha for static TOML presets without a sampled wallpaper image
+    /// (`0.24` Dark, `0.82` Light on `#f7f8fc` guaranteeing `|Lc| >= 60` even over `Y = 0.02`).
+    #[must_use]
+    pub const fn default_bar_bg_alpha_for_polarity(polarity: ThemePolarity) -> f32 {
+        match polarity {
+            ThemePolarity::Dark => Self::DEFAULT_DARK_BAR_BG_ALPHA,
+            ThemePolarity::Light => Self::DEFAULT_LIGHT_BAR_BG_ALPHA,
+        }
+    }
+
+    /// Resolves the effective top-bar polarity under [`Self::bar_polarity`].
+    #[must_use]
+    pub const fn effective_bar_polarity(&self) -> ThemePolarity {
+        self.bar_polarity.resolve(self.polarity)
+    }
+
+    /// Hue-harmonized dark scrim color (`Y <= 0.03`) used when top-bar polarity is Dark.
+    #[must_use]
+    pub fn dark_bar_scrim_rgb(&self) -> RgbColor {
+        if self.polarity == ThemePolarity::Dark {
+            if cie_relative_luminance(self.glass.bar_bg) <= 0.03 {
+                return self.glass.bar_bg;
+            }
+            if cie_relative_luminance(self.colors.bg_crust) <= 0.03 {
+                return self.colors.bg_crust;
+            }
+            if cie_relative_luminance(self.colors.bg_mantle) <= 0.03 {
+                return self.colors.bg_mantle;
+            }
+        }
+        Self::CANONICAL_DARK_BAR_SCRIM
+    }
+
+    /// Crisp high-contrast light foreground (`#f5f6fa`) paired with [`Self::dark_bar_scrim_rgb`].
+    #[must_use]
+    pub const fn crisp_bar_fg_rgb(&self) -> RgbColor {
+        Self::CANONICAL_DARK_BAR_FG
+    }
+
+    /// Effective top-bar background color honoring `bar_polarity = "theme" | "dark"`.
+    #[must_use]
+    pub fn effective_bar_bg_rgb(&self) -> RgbColor {
+        match self.effective_bar_polarity() {
+            ThemePolarity::Dark if self.polarity == ThemePolarity::Light => {
+                Self::CANONICAL_DARK_BAR_SCRIM
+            }
+            ThemePolarity::Dark => self.dark_bar_scrim_rgb(),
+            ThemePolarity::Light => self.glass.bar_bg,
+        }
+    }
+
+    /// Effective top-bar foreground color honoring `bar_polarity = "theme" | "dark"`.
+    #[must_use]
+    pub fn effective_bar_fg_rgb(&self) -> RgbColor {
+        match self.effective_bar_polarity() {
+            ThemePolarity::Dark if self.polarity == ThemePolarity::Light => {
+                Self::CANONICAL_DARK_BAR_FG
+            }
+            ThemePolarity::Dark => self.glass.bar_fg,
+            ThemePolarity::Light => self.glass.bar_fg,
+        }
+    }
+
+    /// Updates `bar_polarity` and recalculates `bar_bg_alpha` (either from `sampled_top_y` or static default).
+    pub fn set_bar_polarity(&mut self, bar_polarity: BarPolarity, sampled_top_y: Option<f32>) {
+        self.bar_polarity = bar_polarity;
+        let eff_pol = self.effective_bar_polarity();
+        let eff_bg = self.effective_bar_bg_rgb();
+        if let Some(top_y) = sampled_top_y {
+            self.top_luminance_y = top_y;
+            self.bar_bg_alpha = compute_bar_bg_alpha(top_y, eff_pol, eff_bg);
+        } else if bar_polarity == BarPolarity::Theme
+            && self.glass.bar_bg_alpha.is_finite()
+            && self.glass.bar_bg_alpha > 0.0
+        {
+            self.bar_bg_alpha = clamp_bar_alpha_for_polarity(self.glass.bar_bg_alpha, eff_pol);
+        } else {
+            self.bar_bg_alpha = Self::default_bar_bg_alpha_for_polarity(eff_pol);
+        }
+    }
+
+    /// Returns the 3 primary curated clean-room presets cycled by `sooprtheme cycle`.
+    #[must_use]
+    pub const fn curated_cycle_preset_names() -> &'static [&'static str] {
+        &["rose-pine", "catppuccin-mocha", "catppuccin-latte"]
+    }
+
+    /// Returns all embedded preset names (primary 3 curated themes followed by additional valid presets).
     #[must_use]
     pub const fn builtin_preset_names() -> &'static [&'static str] {
         &[
-            "catppuccin-mocha",
-            "tokyo-night",
             "rose-pine",
-            "gruvbox-material",
+            "catppuccin-mocha",
             "catppuccin-latte",
+            "tokyo-night",
+            "gruvbox-material",
         ]
     }
 
-    /// Derives all 24 semantic tokens + 16 harmonized ANSI colors in `palette::Oklch` from
-    /// frequency-sorted Oklab clusters, then enforces the dual WCAG 2.2 AA + APCA contrast gate.
+    /// Derives all role-tiered semantic tokens + 16 harmonized ANSI colors in `palette::Oklch`
+    /// from frequency-sorted Oklab clusters, then enforces the Role-Tiered Dual Contrast Gate.
     #[must_use]
     pub fn derive_from_clusters(
         name: &str,
@@ -254,8 +637,7 @@ impl SemanticPalette {
         polarity: ThemePolarity,
         mean_luminance_y: f32,
     ) -> Self {
-        let is_monochrome = clusters.is_empty()
-            || clusters.iter().all(|c| c.color.chroma < 0.015);
+        let is_monochrome = clusters.is_empty() || clusters.iter().all(|c| c.color.chroma < 0.015);
 
         let base_cluster = clusters
             .iter()
@@ -317,6 +699,7 @@ impl SemanticPalette {
         let hue_acc2 = OklabHue::from_degrees(h_acc2);
 
         let (
+            bg_crust,
             bg_mantle,
             bg_base,
             bg_surface0,
@@ -336,6 +719,7 @@ impl SemanticPalette {
             ThemePolarity::Dark => {
                 let c_surf = c_base_raw.min(0.022);
                 (
+                    gamut_map_oklch_to_rgb(Oklch::new(0.11, c_surf * 0.8, hue_base)),
                     gamut_map_oklch_to_rgb(Oklch::new(0.14, c_surf, hue_base)),
                     gamut_map_oklch_to_rgb(Oklch::new(0.17, c_surf, hue_base)),
                     gamut_map_oklch_to_rgb(Oklch::new(0.22, c_surf, hue_base)),
@@ -346,8 +730,8 @@ impl SemanticPalette {
                     gamut_map_oklch_to_rgb(Oklch::new(0.12, c_surf * 0.8, hue_base)),
                     gamut_map_oklch_to_rgb(Oklch::new(0.08, c_surf * 0.5, hue_base)),
                     0.88_f32,
-                    0.79_f32,
-                    0.74_f32,
+                    0.70_f32,
+                    0.57_f32,
                     0.76_f32,
                     0.75_f32,
                     0.81_f32,
@@ -356,6 +740,7 @@ impl SemanticPalette {
             ThemePolarity::Light => {
                 let c_surf = c_base_raw.min(0.018);
                 (
+                    gamut_map_oklch_to_rgb(Oklch::new(0.91, c_surf, hue_base)),
                     gamut_map_oklch_to_rgb(Oklch::new(0.93, c_surf, hue_base)),
                     gamut_map_oklch_to_rgb(Oklch::new(0.96, c_surf, hue_base)),
                     gamut_map_oklch_to_rgb(Oklch::new(0.90, c_surf, hue_base)),
@@ -366,8 +751,8 @@ impl SemanticPalette {
                     gamut_map_oklch_to_rgb(Oklch::new(0.92, c_surf * 0.8, hue_base)),
                     gamut_map_oklch_to_rgb(Oklch::new(0.55, c_surf * 0.6, hue_base)),
                     0.28_f32,
-                    0.37_f32,
-                    0.42_f32,
+                    0.44_f32,
+                    0.56_f32,
                     0.41_f32,
                     0.41_f32,
                     0.36_f32,
@@ -381,6 +766,7 @@ impl SemanticPalette {
             c_base_raw.min(0.018)
         };
 
+        // Role-tiered OKLCH token derivation:
         let fg_primary = solve_dual_contrast(
             Oklch::new(fg_seed_l, c_fg, hue_base),
             polarity,
@@ -388,42 +774,66 @@ impl SemanticPalette {
             Some(bg_surface0),
             ContrastGate::BODY_TEXT,
         );
-        let fg_secondary = solve_dual_contrast(
+        let fg_secondary = solve_contrast_tier(
             Oklch::new(fg_sec_l, c_fg, hue_base),
             polarity,
             bg_base,
             Some(bg_surface0),
-            ContrastGate::UI_AND_ANSI,
+            ContrastTier::SubFluent,
         );
-        let fg_muted = solve_dual_contrast(
+        let fg_muted = solve_contrast_tier(
             Oklch::new(fg_muted_l, c_fg, hue_base),
             polarity,
             bg_base,
-            Some(bg_surface0),
-            ContrastGate::UI_AND_ANSI,
+            None,
+            ContrastTier::SpotMuted,
         );
 
-        let accent_primary = solve_dual_contrast(
+        let accent_primary = solve_contrast_tier(
             Oklch::new(acc_seed_l, c_acc1, hue_acc1),
             polarity,
             bg_base,
             Some(bg_surface0),
-            ContrastGate::UI_AND_ANSI,
+            ContrastTier::UiText,
         );
-        let accent_secondary = solve_dual_contrast(
+        let accent_secondary = solve_contrast_tier(
             Oklch::new(acc_seed_l, c_acc2, hue_acc2),
             polarity,
             bg_base,
             Some(bg_surface0),
-            ContrastGate::UI_AND_ANSI,
+            ContrastTier::UiText,
         );
 
-        let border_active = solve_dual_contrast(
+        let on_accent_seed = if effective_polarity_for_bg(accent_primary) == ThemePolarity::Dark {
+            RgbColor::new(0xff, 0xff, 0xff)
+        } else {
+            bg_crust
+        };
+        let on_accent = solve_contrast_tier_rgb(
+            on_accent_seed,
+            effective_polarity_for_bg(accent_primary),
+            accent_primary,
+            ContrastTier::UiText,
+        );
+
+        let on_acc2_seed = if effective_polarity_for_bg(accent_secondary) == ThemePolarity::Dark {
+            RgbColor::new(0xff, 0xff, 0xff)
+        } else {
+            bg_crust
+        };
+        let on_accent_secondary = solve_contrast_tier_rgb(
+            on_acc2_seed,
+            effective_polarity_for_bg(accent_secondary),
+            accent_secondary,
+            ContrastTier::UiText,
+        );
+
+        let border_active = solve_contrast_tier(
             accent_primary.to_oklch(),
             polarity,
             bg_base,
             None,
-            ContrastGate::ACTIVE_BORDER,
+            ContrastTier::Graphical,
         );
         let border_inactive = bg_surface2;
 
@@ -440,12 +850,12 @@ impl SemanticPalette {
         let c_ansi_bright = if is_monochrome { 0.11 } else { 0.15 };
 
         let solve_ansi = |l: f32, c: f32, h: OklabHue| {
-            solve_dual_contrast(
+            solve_contrast_tier(
                 Oklch::new(l, c, h),
                 polarity,
                 bg_base,
                 Some(bg_surface0),
-                ContrastGate::UI_AND_ANSI,
+                ContrastTier::UiText,
             )
         };
 
@@ -455,8 +865,8 @@ impl SemanticPalette {
         let ansi4 = solve_ansi(ansi_norm_l, c_ansi, h_blue);
         let ansi5 = solve_ansi(ansi_norm_l, c_ansi, h_magenta);
         let ansi6 = solve_ansi(ansi_norm_l, c_ansi, h_cyan);
-        let ansi7 = fg_secondary;
-        let ansi8 = fg_muted;
+        let ansi7 = solve_ansi(fg_sec_l, c_fg, hue_base);
+        let ansi8 = solve_ansi(fg_muted_l, c_fg, hue_base);
         let ansi9 = solve_ansi(ansi_bright_l, c_ansi_bright, h_red);
         let ansi10 = solve_ansi(ansi_bright_l, c_ansi_bright, h_green);
         let ansi11 = solve_ansi(ansi_bright_l, c_ansi_bright, h_yellow);
@@ -471,42 +881,66 @@ impl SemanticPalette {
         };
 
         let border_urgent = ansi1;
+        let error_text = solve_contrast_tier_rgb(ansi1, polarity, bg_base, ContrastTier::UiText);
         let cursor = accent_primary;
-        let selection_bg = bg_surface2;
-        let selection_fg = fg_primary;
+        let selection_bg = match polarity {
+            ThemePolarity::Dark => bg_surface2,
+            ThemePolarity::Light => bg_surface0,
+        };
+        let selection_fg = solve_contrast_tier_rgb(
+            fg_primary,
+            effective_polarity_for_bg(selection_bg),
+            selection_bg,
+            ContrastTier::UiText,
+        );
+
+        let default_bar_alpha = Self::default_bar_bg_alpha_for_polarity(polarity);
+        let colors = SemanticColors {
+            bg_crust,
+            bg_mantle,
+            bg_base,
+            bg_surface0,
+            bg_surface1,
+            bg_surface2,
+            overlay0,
+            overlay1,
+            backdrop,
+            shadow,
+            fg_primary,
+            fg_secondary,
+            fg_muted,
+            accent_primary,
+            on_accent,
+            accent_secondary,
+            on_accent_secondary,
+            border_active,
+            border_inactive,
+            border_urgent,
+            cursor,
+            selection_bg,
+            selection_fg,
+            status_ok: ansi2,
+            status_warn: ansi3,
+            status_error: ansi1,
+            error_text,
+            status_info: ansi6,
+        };
+        let borders = GpuBorderTokens::from_semantic(&colors, polarity);
+        let glass = GlassTokens::from_semantic(&colors, polarity, default_bar_alpha);
 
         Self {
             name: name.to_owned(),
             polarity,
+            bar_polarity: BarPolarity::Theme,
+            preserve_ansi: false,
             mean_luminance_y,
+            top_luminance_y: mean_luminance_y,
+            bar_bg_alpha: default_bar_alpha,
             wallpapers: Vec::new(),
             gtk: GtkThemeSettings::for_polarity(polarity),
-            colors: SemanticColors {
-                bg_mantle,
-                bg_base,
-                bg_surface0,
-                bg_surface1,
-                bg_surface2,
-                overlay0,
-                overlay1,
-                backdrop,
-                shadow,
-                fg_primary,
-                fg_secondary,
-                fg_muted,
-                accent_primary,
-                accent_secondary,
-                border_active,
-                border_inactive,
-                border_urgent,
-                cursor,
-                selection_bg,
-                selection_fg,
-                status_ok: ansi2,
-                status_warn: ansi3,
-                status_error: ansi1,
-                status_info: ansi6,
-            },
+            borders,
+            glass,
+            colors,
             ansi: AnsiColors {
                 ansi0,
                 ansi1,
@@ -528,121 +962,155 @@ impl SemanticPalette {
         }
     }
 
-    /// Validates and repairs all foreground/accent/ANSI tokens against the Dual Contrast Gate.
+    /// Validates and repairs all foreground/accent/role tokens against the Role-Tiered Dual Contrast Gate.
+    ///
+    /// When `self.preserve_ansi` is `true` (default for static curated TOML presets), the 16 canonical
+    /// terminal ANSI colors remain untouched.
     pub fn enforce_contrast_gates(&mut self) {
         let bg_base = self.colors.bg_base;
-        let bg_s0 = Some(self.colors.bg_surface0);
         let pol = self.polarity;
+        let eff_bar_pol = self.effective_bar_polarity();
 
-        self.colors.fg_primary = solve_dual_contrast(
-            self.colors.fg_primary.to_oklch(),
+        if !self.bar_bg_alpha.is_finite() || self.bar_bg_alpha <= 0.0 {
+            self.bar_bg_alpha = Self::default_bar_bg_alpha_for_polarity(eff_bar_pol);
+        } else {
+            self.bar_bg_alpha = clamp_bar_alpha_for_polarity(self.bar_bg_alpha, eff_bar_pol);
+        }
+
+        if !self.borders.inactive_alpha.is_finite() {
+            self.borders.inactive_alpha = match pol {
+                ThemePolarity::Dark => 0.70,
+                ThemePolarity::Light => 0.65,
+            };
+        } else {
+            self.borders.inactive_alpha = self.borders.inactive_alpha.clamp(0.0, 1.0);
+        }
+
+        self.colors.fg_primary =
+            solve_contrast_tier_rgb(self.colors.fg_primary, pol, bg_base, ContrastTier::BodyText);
+        self.colors.fg_secondary = solve_contrast_tier_rgb(
+            self.colors.fg_secondary,
             pol,
             bg_base,
-            bg_s0,
-            ContrastGate::BODY_TEXT,
+            ContrastTier::SubFluent,
         );
-        self.colors.fg_secondary = solve_dual_contrast(
-            self.colors.fg_secondary.to_oklch(),
+        self.colors.fg_muted =
+            solve_contrast_tier_rgb(self.colors.fg_muted, pol, bg_base, ContrastTier::SpotMuted);
+
+        self.colors.accent_primary = solve_contrast_tier_rgb(
+            self.colors.accent_primary,
             pol,
             bg_base,
-            bg_s0,
-            ContrastGate::UI_AND_ANSI,
+            ContrastTier::Graphical,
         );
-        self.colors.fg_muted = solve_dual_contrast(
-            self.colors.fg_muted.to_oklch(),
+        self.colors.accent_secondary = solve_contrast_tier_rgb(
+            self.colors.accent_secondary,
             pol,
             bg_base,
-            bg_s0,
-            ContrastGate::UI_AND_ANSI,
-        );
-        self.colors.accent_primary = solve_dual_contrast(
-            self.colors.accent_primary.to_oklch(),
-            pol,
-            bg_base,
-            bg_s0,
-            ContrastGate::UI_AND_ANSI,
-        );
-        self.colors.accent_secondary = solve_dual_contrast(
-            self.colors.accent_secondary.to_oklch(),
-            pol,
-            bg_base,
-            bg_s0,
-            ContrastGate::UI_AND_ANSI,
-        );
-        self.colors.border_active = solve_dual_contrast(
-            self.colors.border_active.to_oklch(),
-            pol,
-            bg_base,
-            None,
-            ContrastGate::ACTIVE_BORDER,
-        );
-        self.colors.border_urgent = solve_dual_contrast(
-            self.colors.border_urgent.to_oklch(),
-            pol,
-            bg_base,
-            None,
-            ContrastGate::ACTIVE_BORDER,
-        );
-        self.colors.status_ok = solve_dual_contrast(
-            self.colors.status_ok.to_oklch(),
-            pol,
-            bg_base,
-            bg_s0,
-            ContrastGate::UI_AND_ANSI,
-        );
-        self.colors.status_warn = solve_dual_contrast(
-            self.colors.status_warn.to_oklch(),
-            pol,
-            bg_base,
-            bg_s0,
-            ContrastGate::UI_AND_ANSI,
-        );
-        self.colors.status_error = solve_dual_contrast(
-            self.colors.status_error.to_oklch(),
-            pol,
-            bg_base,
-            bg_s0,
-            ContrastGate::UI_AND_ANSI,
-        );
-        self.colors.status_info = solve_dual_contrast(
-            self.colors.status_info.to_oklch(),
-            pol,
-            bg_base,
-            bg_s0,
-            ContrastGate::UI_AND_ANSI,
+            ContrastTier::Graphical,
         );
 
-        let fix_ansi = |c: RgbColor| {
-            solve_dual_contrast(c.to_oklch(), pol, bg_base, bg_s0, ContrastGate::UI_AND_ANSI)
-        };
-        self.ansi.ansi1 = fix_ansi(self.ansi.ansi1);
-        self.ansi.ansi2 = fix_ansi(self.ansi.ansi2);
-        self.ansi.ansi3 = fix_ansi(self.ansi.ansi3);
-        self.ansi.ansi4 = fix_ansi(self.ansi.ansi4);
-        self.ansi.ansi5 = fix_ansi(self.ansi.ansi5);
-        self.ansi.ansi6 = fix_ansi(self.ansi.ansi6);
-        self.ansi.ansi7 = fix_ansi(self.ansi.ansi7);
-        self.ansi.ansi8 = fix_ansi(self.ansi.ansi8);
-        self.ansi.ansi9 = fix_ansi(self.ansi.ansi9);
-        self.ansi.ansi10 = fix_ansi(self.ansi.ansi10);
-        self.ansi.ansi11 = fix_ansi(self.ansi.ansi11);
-        self.ansi.ansi12 = fix_ansi(self.ansi.ansi12);
-        self.ansi.ansi13 = fix_ansi(self.ansi.ansi13);
-        self.ansi.ansi14 = fix_ansi(self.ansi.ansi14);
-        self.ansi.ansi15 = fix_ansi(self.ansi.ansi15);
+        let acc1_pol = effective_polarity_for_bg(self.colors.accent_primary);
+        self.colors.on_accent = solve_contrast_tier_rgb(
+            self.colors.on_accent,
+            acc1_pol,
+            self.colors.accent_primary,
+            ContrastTier::UiText,
+        );
+
+        let acc2_pol = effective_polarity_for_bg(self.colors.accent_secondary);
+        self.colors.on_accent_secondary = solve_contrast_tier_rgb(
+            self.colors.on_accent_secondary,
+            acc2_pol,
+            self.colors.accent_secondary,
+            ContrastTier::UiText,
+        );
+
+        let sel_pol = effective_polarity_for_bg(self.colors.selection_bg);
+        self.colors.selection_fg = solve_contrast_tier_rgb(
+            self.colors.selection_fg,
+            sel_pol,
+            self.colors.selection_bg,
+            ContrastTier::UiText,
+        );
+
+        self.colors.border_active = solve_contrast_tier_rgb(
+            self.colors.border_active,
+            pol,
+            bg_base,
+            ContrastTier::Graphical,
+        );
+        self.colors.border_urgent = solve_contrast_tier_rgb(
+            self.colors.border_urgent,
+            pol,
+            bg_base,
+            ContrastTier::Graphical,
+        );
+
+        self.colors.status_ok =
+            solve_contrast_tier_rgb(self.colors.status_ok, pol, bg_base, ContrastTier::Graphical);
+        self.colors.status_warn = solve_contrast_tier_rgb(
+            self.colors.status_warn,
+            pol,
+            bg_base,
+            ContrastTier::Graphical,
+        );
+        self.colors.status_error = solve_contrast_tier_rgb(
+            self.colors.status_error,
+            pol,
+            bg_base,
+            ContrastTier::Graphical,
+        );
+        self.colors.error_text =
+            solve_contrast_tier_rgb(self.colors.error_text, pol, bg_base, ContrastTier::UiText);
+        self.colors.status_info = solve_contrast_tier_rgb(
+            self.colors.status_info,
+            pol,
+            bg_base,
+            ContrastTier::Graphical,
+        );
+
+        if !self.preserve_ansi {
+            let bg_s0 = Some(self.colors.bg_surface0);
+            let fix_ansi = |c: RgbColor| {
+                solve_contrast_tier(c.to_oklch(), pol, bg_base, bg_s0, ContrastTier::UiText)
+            };
+            self.ansi.ansi1 = fix_ansi(self.ansi.ansi1);
+            self.ansi.ansi2 = fix_ansi(self.ansi.ansi2);
+            self.ansi.ansi3 = fix_ansi(self.ansi.ansi3);
+            self.ansi.ansi4 = fix_ansi(self.ansi.ansi4);
+            self.ansi.ansi5 = fix_ansi(self.ansi.ansi5);
+            self.ansi.ansi6 = fix_ansi(self.ansi.ansi6);
+            self.ansi.ansi7 = fix_ansi(self.ansi.ansi7);
+            self.ansi.ansi8 = fix_ansi(self.ansi.ansi8);
+            self.ansi.ansi9 = fix_ansi(self.ansi.ansi9);
+            self.ansi.ansi10 = fix_ansi(self.ansi.ansi10);
+            self.ansi.ansi11 = fix_ansi(self.ansi.ansi11);
+            self.ansi.ansi12 = fix_ansi(self.ansi.ansi12);
+            self.ansi.ansi13 = fix_ansi(self.ansi.ansi13);
+            self.ansi.ansi14 = fix_ansi(self.ansi.ansi14);
+            self.ansi.ansi15 = fix_ansi(self.ansi.ansi15);
+        }
     }
 
-    /// Builds the 7 `[f32; 4]` GPU shader uniforms pushed to `sooprwm` over `$SOOPR_SOCKET`.
+    /// Builds the `[f32; 4]` GPU shader uniforms pushed to `sooprwm` over `$SOOPR_SOCKET`.
     #[must_use]
     pub fn to_gpu_uniforms(&self) -> ThemeGpuUniforms {
         let is_dark = self.polarity == ThemePolarity::Dark;
         let shadow_alpha = if is_dark { 0.45 } else { 0.28 };
+        let inactive_alpha = if self.borders.inactive_alpha.is_finite() {
+            self.borders.inactive_alpha.clamp(0.0, 1.0)
+        } else if is_dark {
+            0.70
+        } else {
+            0.65
+        };
         ThemeGpuUniforms {
             theme_name: self.name.clone(),
             is_dark,
-            active_border_start_srgb: self.colors.border_active.to_srgb_f32_rgba(1.0),
-            active_border_end_srgb: self.colors.accent_secondary.to_srgb_f32_rgba(1.0),
-            inactive_border_srgb: self.colors.border_inactive.to_srgb_f32_rgba(1.0),
+            active_border_start_srgb: self.borders.active_start.to_srgb_f32_rgba(1.0),
+            active_border_end_srgb: self.borders.active_end.to_srgb_f32_rgba(1.0),
+            inactive_border_srgb: self.borders.inactive_start.to_srgb_f32_rgba(inactive_alpha),
             urgent_border_srgb: self.colors.border_urgent.to_srgb_f32_rgba(1.0),
             shadow_color_srgb: self.colors.shadow.to_srgb_f32_rgba(shadow_alpha),
             backdrop_srgb: self.colors.backdrop.to_srgb_f32_rgba(1.0),
@@ -650,7 +1118,7 @@ impl SemanticPalette {
     }
 
     /// Parses a curated preset TOML file (`~/.config/soopr/themes/*.toml` or embedded preset)
-    /// and validates its contrast gates.
+    /// and validates its role-tiered contrast gates.
     pub fn from_toml_str(toml_text: &str) -> Result<Self, ThemeError> {
         let raw: RawPresetToml =
             toml::from_str(toml_text).map_err(|e| ThemeError::PresetParse(e.to_string()))?;
@@ -659,18 +1127,42 @@ impl SemanticPalette {
             "light" => ThemePolarity::Light,
             other => return Err(ThemeError::InvalidPolarityPolicy(other.to_owned())),
         };
+        let default_mean_y = if polarity == ThemePolarity::Dark {
+            0.02
+        } else {
+            0.88
+        };
+        let eff_bar_pol = raw.bar_polarity.resolve(polarity);
+        let raw_alpha = raw
+            .bar_bg_alpha
+            .or_else(|| raw.glass.map(|g| g.bar_bg_alpha))
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let bar_bg_alpha = raw_alpha.map_or_else(
+            || Self::default_bar_bg_alpha_for_polarity(eff_bar_pol),
+            |v| clamp_bar_alpha_for_polarity(v, eff_bar_pol),
+        );
+
+        let borders = raw
+            .borders
+            .unwrap_or_else(|| GpuBorderTokens::from_semantic(&raw.colors, polarity));
+        let glass = raw
+            .glass
+            .unwrap_or_else(|| GlassTokens::from_semantic(&raw.colors, polarity, bar_bg_alpha));
+
         let mut palette = Self {
             name: raw.name,
             polarity,
-            mean_luminance_y: if polarity == ThemePolarity::Dark {
-                0.02
-            } else {
-                0.88
-            },
+            bar_polarity: raw.bar_polarity,
+            preserve_ansi: raw.preserve_ansi,
+            mean_luminance_y: default_mean_y,
+            top_luminance_y: default_mean_y,
+            bar_bg_alpha,
             wallpapers: raw.wallpapers,
             gtk: raw
                 .gtk
                 .unwrap_or_else(|| GtkThemeSettings::for_polarity(polarity)),
+            borders,
+            glass,
             colors: raw.colors,
             ansi: raw.ansi,
         };
@@ -691,7 +1183,7 @@ impl SemanticPalette {
             .unwrap_or(preset_name.trim());
 
         let mapped_name = match normalized {
-            "default" | "soopr-default-dark" => "tokyo-night",
+            "default" | "soopr-default-dark" => "rose-pine",
             "light" | "soopr-light" => "catppuccin-latte",
             other => other,
         };
@@ -701,97 +1193,60 @@ impl SemanticPalette {
             if candidate.is_file() {
                 let text = fs::read_to_string(&candidate)
                     .map_err(|e| ThemeError::Io(format!("{}: {e}", candidate.display())))?;
-                let mut pal = Self::from_toml_str(&text)?;
-                if polarity_override == PolarityPolicy::Light
-                    && pal.polarity == ThemePolarity::Dark
-                {
-                    // Re-derive in requested light polarity while preserving preset hues.
-                    let clusters = [
-                        WeightedOklchCluster {
-                            color: pal.colors.accent_primary.to_oklch(),
-                            frequency: 0.6,
-                        },
-                        WeightedOklchCluster {
-                            color: pal.colors.accent_secondary.to_oklch(),
-                            frequency: 0.4,
-                        },
-                    ];
-                    pal = Self::derive_from_clusters(
-                        &format!("{}-light", pal.name),
-                        &clusters,
-                        ThemePolarity::Light,
-                        0.85,
-                    );
-                } else if polarity_override == PolarityPolicy::Dark
-                    && pal.polarity == ThemePolarity::Light
-                {
-                    let clusters = [
-                        WeightedOklchCluster {
-                            color: pal.colors.accent_primary.to_oklch(),
-                            frequency: 0.6,
-                        },
-                        WeightedOklchCluster {
-                            color: pal.colors.accent_secondary.to_oklch(),
-                            frequency: 0.4,
-                        },
-                    ];
-                    pal = Self::derive_from_clusters(
-                        &format!("{}-dark", pal.name),
-                        &clusters,
-                        ThemePolarity::Dark,
-                        0.05,
-                    );
-                }
-                return Ok(pal);
+                let pal = Self::from_toml_str(&text)?;
+                return Ok(Self::apply_polarity_override(pal, polarity_override));
             }
         }
 
         for &(name, toml_src) in BUILTIN_PRESETS {
             if name.eq_ignore_ascii_case(mapped_name) {
-                let mut pal = Self::from_toml_str(toml_src)?;
-                if polarity_override == PolarityPolicy::Light
-                    && pal.polarity == ThemePolarity::Dark
-                {
-                    let clusters = [
-                        WeightedOklchCluster {
-                            color: pal.colors.accent_primary.to_oklch(),
-                            frequency: 0.6,
-                        },
-                        WeightedOklchCluster {
-                            color: pal.colors.accent_secondary.to_oklch(),
-                            frequency: 0.4,
-                        },
-                    ];
-                    pal = Self::derive_from_clusters(
-                        &format!("{}-light", pal.name),
-                        &clusters,
-                        ThemePolarity::Light,
-                        0.85,
-                    );
-                } else if polarity_override == PolarityPolicy::Dark
-                    && pal.polarity == ThemePolarity::Light
-                {
-                    let clusters = [
-                        WeightedOklchCluster {
-                            color: pal.colors.accent_primary.to_oklch(),
-                            frequency: 0.6,
-                        },
-                        WeightedOklchCluster {
-                            color: pal.colors.accent_secondary.to_oklch(),
-                            frequency: 0.4,
-                        },
-                    ];
-                    pal = Self::derive_from_clusters(
-                        &format!("{}-dark", pal.name),
-                        &clusters,
-                        ThemePolarity::Dark,
-                        0.05,
-                    );
-                }
-                return Ok(pal);
+                let pal = Self::from_toml_str(toml_src)?;
+                return Ok(Self::apply_polarity_override(pal, polarity_override));
             }
         }
 
         Err(ThemeError::UnknownPreset(preset_name.to_owned()))
+    }
+
+    #[must_use]
+    fn apply_polarity_override(pal: Self, polarity_override: PolarityPolicy) -> Self {
+        if polarity_override == PolarityPolicy::Light && pal.polarity == ThemePolarity::Dark {
+            let clusters = [
+                WeightedOklchCluster {
+                    color: pal.colors.accent_primary.to_oklch(),
+                    frequency: 0.6,
+                },
+                WeightedOklchCluster {
+                    color: pal.colors.accent_secondary.to_oklch(),
+                    frequency: 0.4,
+                },
+            ];
+            Self::derive_from_clusters(
+                &format!("{}-light", pal.name),
+                &clusters,
+                ThemePolarity::Light,
+                0.85,
+            )
+        } else if polarity_override == PolarityPolicy::Dark && pal.polarity == ThemePolarity::Light
+        {
+            let clusters = [
+                WeightedOklchCluster {
+                    color: pal.colors.accent_primary.to_oklch(),
+                    frequency: 0.6,
+                },
+                WeightedOklchCluster {
+                    color: pal.colors.accent_secondary.to_oklch(),
+                    frequency: 0.4,
+                },
+            ];
+            Self::derive_from_clusters(
+                &format!("{}-dark", pal.name),
+                &clusters,
+                ThemePolarity::Dark,
+                0.05,
+            )
+        } else {
+            pal
+        }
     }
 }

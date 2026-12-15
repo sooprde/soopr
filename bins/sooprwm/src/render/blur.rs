@@ -1,14 +1,14 @@
 use std::{
+    cell::RefCell,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use ahash::AHashMap;
 use glam::{Affine2, Mat3, Vec2, Vec3};
 use smallvec::SmallVec;
 use smithay::{
     backend::renderer::{
-        ErasedContextId, FrameContext, Texture,
+        ErasedContextId, FrameContext, Offscreen, Texture,
         element::{
             Element, Id, Kind, RenderElement, UnderlyingStorage,
             surface::{
@@ -70,7 +70,6 @@ pub fn compute_blur_expand_radius_phys(offset: f64, fbo_depth: u8, scale: f64) -
 pub enum XrayRebuildPolicy {
     RebuildNow,
     SkipThrottled,
-    FallbackLive,
     Disable,
 }
 
@@ -141,7 +140,8 @@ impl AnimatedWallpaperDetector {
             return XrayRebuildPolicy::RebuildNow;
         }
         match policy_str.trim().to_ascii_lowercase().as_str() {
-            "live" => XrayRebuildPolicy::FallbackLive,
+            // Follow every wallpaper commit without sampling composited windows.
+            "live" => XrayRebuildPolicy::RebuildNow,
             "disable" => XrayRebuildPolicy::Disable,
             _ => {
                 if now.saturating_sub(self.last_xray_rebuild) >= Self::THROTTLE_PERIOD {
@@ -198,6 +198,8 @@ impl BlurFboLevel {
             gl.BindTexture(ffi::TEXTURE_2D, 0);
 
             let mut fbo = 0_u32;
+            let mut previous = 0;
+            gl.GetIntegerv(ffi::FRAMEBUFFER_BINDING, &mut previous);
             gl.GenFramebuffers(1, &mut fbo);
             gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
             gl.FramebufferTexture2D(
@@ -208,7 +210,7 @@ impl BlurFboLevel {
                 0,
             );
             let status = gl.CheckFramebufferStatus(ffi::FRAMEBUFFER);
-            gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, previous as u32);
 
             if status != ffi::FRAMEBUFFER_COMPLETE {
                 gl.DeleteFramebuffers(1, &fbo);
@@ -392,31 +394,14 @@ impl PyramidGpuHandles {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PrevElementSnapshot {
-    commit: CommitCounter,
-    geometry: Rectangle<i32, Physical>,
-    alpha: f32,
-    seen_this_frame: bool,
-}
-
-#[derive(Debug, Clone)]
-struct CachedHaloState {
-    id: Id,
-    commit: CommitCounter,
-}
-
-/// Per-output blur resource manager & `Smithay#1363` damage tracker (`OutputRuntime::blur_state`).
 #[derive(Debug, Default)]
 pub struct OutputBlurState {
     pub pyramid: Option<Arc<PyramidGpuHandles>>,
+    pub full_damage_pending: bool,
     pub xray_dirty: bool,
     pub xray_has_valid_cache: bool,
     pub xray_commit: CommitCounter,
     pub detector: AnimatedWallpaperDetector,
-    prev_elements: AHashMap<Id, PrevElementSnapshot>,
-    halo_states: AHashMap<Id, CachedHaloState>,
-    last_blur_signature: Option<(u8, i32, i32, i32)>,
 }
 
 impl OutputBlurState {
@@ -424,14 +409,18 @@ impl OutputBlurState {
         self.xray_dirty = true;
     }
 
-    pub fn clear_live_tracking(&mut self) {
-        self.prev_elements.clear();
-        self.halo_states.clear();
-    }
-
     pub fn on_background_commit(&mut self, now: Duration) {
+        self.full_damage_pending = true;
         self.detector.record_commit(now);
         self.xray_dirty = true;
+    }
+
+    pub fn on_output_resize(&mut self) {
+        self.full_damage_pending = true;
+        self.xray_dirty = true;
+        self.xray_has_valid_cache = false;
+
+        // ensure_pyramid destroys mismatched FBOs on the owning GL context before use.
     }
 
     pub fn ensure_pyramid(
@@ -495,7 +484,7 @@ impl OutputBlurState {
             .detector
             .evaluate_policy(now, &blur_cfg.xray_animated_policy);
         match policy {
-            XrayRebuildPolicy::FallbackLive | XrayRebuildPolicy::Disable => return policy,
+            XrayRebuildPolicy::Disable => return policy,
             XrayRebuildPolicy::SkipThrottled => return XrayRebuildPolicy::SkipThrottled,
             XrayRebuildPolicy::RebuildNow => {}
         }
@@ -525,6 +514,18 @@ impl OutputBlurState {
             .with_context(|gl| {
                 // SAFETY: `gl` is current; all FBOs and shaders are pre-allocated on this context.
                 unsafe {
+                    // Xray runs outside a Smithay frame guard. Preserve the caller's target
+                    // and clipping state even when a non-default output FBO is bound.
+                    let mut previous = 0;
+                    let mut viewport = [0; 4];
+                    let mut scissor = [0; 4];
+                    let mut clear = [0.0; 4];
+                    gl.GetIntegerv(ffi::FRAMEBUFFER_BINDING, &mut previous);
+                    gl.GetIntegerv(ffi::VIEWPORT, viewport.as_mut_ptr());
+                    gl.GetIntegerv(ffi::SCISSOR_BOX, scissor.as_mut_ptr());
+                    gl.GetFloatv(ffi::COLOR_CLEAR_VALUE, clear.as_mut_ptr());
+                    let clipped = gl.IsEnabled(ffi::SCISSOR_TEST);
+                    let blending = gl.IsEnabled(ffi::BLEND);
                     gl.BindFramebuffer(ffi::FRAMEBUFFER, pyramid.capture.fbo);
                     gl.Viewport(0, 0, pyramid.capture.width, pyramid.capture.height);
                     gl.Disable(ffi::SCISSOR_TEST);
@@ -551,8 +552,19 @@ impl OutputBlurState {
                         blur_cfg.noise,
                     );
 
-                    gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
-                    gl.Enable(ffi::SCISSOR_TEST);
+                    gl.BindFramebuffer(ffi::FRAMEBUFFER, previous as u32);
+                    let [x, y, w, h] = viewport;
+                    gl.Viewport(x, y, w, h);
+                    let [x, y, w, h] = scissor;
+                    gl.Scissor(x, y, w, h);
+                    let [r, g, b, a] = clear;
+                    gl.ClearColor(r, g, b, a);
+                    if clipped == ffi::FALSE {
+                        gl.Disable(ffi::SCISSOR_TEST);
+                    }
+                    if blending == ffi::FALSE {
+                        gl.Disable(ffi::BLEND);
+                    }
                 }
             })
             .is_ok();
@@ -606,16 +618,14 @@ fn collect_layer_bg_blits<R>(
             .to_logical(fast.buffer_scale, fast.buffer_transform);
         let src_log = fast
             .src_logical
-            .unwrap_or_else(|| Rectangle::from_size(fast.dst_logical.to_f64()));
+            .unwrap_or_else(|| Rectangle::from_size(tex_logical.to_f64()));
         let src = src_log.to_buffer(
             f64::from(fast.buffer_scale),
             fast.buffer_transform,
             &tex_logical.to_f64(),
         );
-        let dst_size: Size<i32, Physical> = fast
-            .dst_logical
-            .to_f64()
-            .to_physical_precise_round(scale);
+        let dst_size: Size<i32, Physical> =
+            fast.dst_logical.to_f64().to_physical_precise_round(scale);
         Some(BgBlitItem::Texture {
             tex: gles_tex,
             src,
@@ -886,7 +896,10 @@ unsafe fn run_kawase_passes(
             gl.Uniform2f(programs.up.u_uv_max, uv_max_x, uv_max_y);
             gl.Uniform1f(programs.up.u_saturation, saturation);
             gl.Uniform1f(programs.up.u_noise, noise);
-            gl.Uniform1f(programs.up.u_apply_finish, if apply_finish { 1.0 } else { 0.0 });
+            gl.Uniform1f(
+                programs.up.u_apply_finish,
+                if apply_finish { 1.0 } else { 0.0 },
+            );
             if programs.up.attrib_pos >= 0 {
                 let attr = u32::try_from(programs.up.attrib_pos).unwrap_or(0);
                 gl.BindBuffer(ffi::ARRAY_BUFFER, pyramid.quad_vbo);
@@ -1030,6 +1043,7 @@ unsafe fn draw_blur_composite(
     programs: &KawaseRawPrograms,
     pyramid: &PyramidGpuHandles,
     blur_tex: ffi::types::GLuint,
+    uv: [f32; 4],
     dst: Rectangle<i32, Physical>,
     damage: &[Rectangle<i32, Physical>],
     clip_origin_phys: Point<i32, Physical>,
@@ -1048,6 +1062,7 @@ unsafe fn draw_blur_composite(
         gl.ActiveTexture(ffi::TEXTURE0);
         gl.BindTexture(ffi::TEXTURE_2D, blur_tex);
         gl.Uniform1i(comp.u_blur_tex, 0);
+        gl.Uniform4fv(comp.u_blur_uv, 1, uv.as_ptr());
 
         let (has_mask, ignore_alpha, mask_mat) = if let Some(m) = mask
             && m.texture.format().is_some()
@@ -1060,7 +1075,11 @@ unsafe fn draw_blur_composite(
             (
                 1.0_f32,
                 m.ignore_alpha.clamp(0.0, 1.0),
-                build_tex_mat_raw(m.src, m.dst, m.texture.size(), m.transform),
+                build_tex_mat_raw(m.src, m.dst, m.texture.size(), m.transform)
+                    * Mat3::from_translation(Vec2::new(
+                        (clip_origin_phys.x - m.dst.loc.x) as f32,
+                        (clip_origin_phys.y - m.dst.loc.y) as f32,
+                    )),
             )
         } else {
             (0.0_f32, 0.0_f32, Mat3::IDENTITY)
@@ -1135,6 +1154,7 @@ pub struct XrayBlurElement {
     pub clip_size_phys: Size<i32, Physical>,
     pub corner_radius_phys: f32,
     pub alpha: f32,
+    pub mask: Option<BlurMaskSurfaceInfo>,
     pub pyramid: Arc<PyramidGpuHandles>,
     pub programs: Arc<KawaseRawPrograms>,
 }
@@ -1199,13 +1219,14 @@ where
                         &self.programs,
                         &self.pyramid,
                         self.pyramid.xray.tex,
+                        [1.0, 1.0, 0.0, 0.0],
                         dst,
                         damage,
                         self.clip_origin_phys,
                         self.clip_size_phys,
                         self.corner_radius_phys,
                         self.alpha,
-                        None,
+                        self.mask.as_ref(),
                     );
                 }
             })
@@ -1223,7 +1244,7 @@ pub struct LiveBlurElement {
     pub id: Id,
     pub commit: CommitCounter,
     pub phys_geometry: Rectangle<i32, Physical>,
-    pub scissor_box_phys: Rectangle<i32, Physical>,
+    pub capture_bounds: Rectangle<i32, Physical>,
     pub clip_origin_phys: Point<i32, Physical>,
     pub clip_size_phys: Size<i32, Physical>,
     pub corner_radius_phys: f32,
@@ -1238,6 +1259,12 @@ pub struct LiveBlurElement {
     pub programs: Arc<KawaseRawPrograms>,
 }
 
+type LiveCache = RefCell<Option<(GlesTexture, Rectangle<i32, Physical>)>>;
+
+fn live_cache(cache: &UserDataMap) -> &LiveCache {
+    cache.get_or_insert(LiveCache::default)
+}
+
 impl Element for LiveBlurElement {
     fn id(&self) -> &Id {
         &self.id
@@ -1250,15 +1277,15 @@ impl Element for LiveBlurElement {
     fn src(&self) -> Rectangle<f64, BufferCoord> {
         Rectangle::from_size(
             (
-                f64::from(self.phys_geometry.size.w.max(1)),
-                f64::from(self.phys_geometry.size.h.max(1)),
+                f64::from(self.capture_bounds.size.w.max(1)),
+                f64::from(self.capture_bounds.size.h.max(1)),
             )
                 .into(),
         )
     }
 
     fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        self.phys_geometry
+        self.capture_bounds
     }
 
     fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
@@ -1287,16 +1314,11 @@ where
         frame: &mut R::Frame<'_, '_>,
         _src: Rectangle<f64, BufferCoord>,
         dst: Rectangle<i32, Physical>,
-        _cache: &UserDataMap,
+        cache: &UserDataMap,
     ) -> Result<(), R::Error> {
         R::with_gles_frame(frame, |gf| {
             let proj = Mat3::from_cols_array(gf.projection());
-            let capture_rect_phys = if self.scissor_box_phys.size.w > 0 && self.scissor_box_phys.size.h > 0 {
-                self.scissor_box_phys
-            } else {
-                dst
-            };
-            let fb_rect = project_phys_rect_to_fb(&proj, capture_rect_phys, self.pyramid.fb_size);
+            let fb_rect = project_phys_rect_to_fb(&proj, dst, self.pyramid.fb_size);
             if fb_rect.size.w <= 0 || fb_rect.size.h <= 0 {
                 return Ok(());
             }
@@ -1305,6 +1327,7 @@ where
             gf.with_context(|gl| {
                 // SAFETY: Active `GlesTarget` is currently bound as READ_FRAMEBUFFER/FRAMEBUFFER.
                 unsafe {
+                    gl.ActiveTexture(ffi::TEXTURE0);
                     gl.BindTexture(ffi::TEXTURE_2D, self.pyramid.capture.tex);
                     gl.CopyTexSubImage2D(
                         ffi::TEXTURE_2D,
@@ -1324,6 +1347,27 @@ where
             // automatically restores the output target FBO, viewport, scissor, and blend state on drop!
             let mut guard = FrameContext::<'_, '_, '_, GlesRenderer>::renderer(gf);
             let gles_renderer: &mut GlesRenderer = guard.as_mut();
+            // The pyramid is scratch space. Smithay may redraw this ID without
+            // recapturing it (damage above it, or buffer age). Keep only its own
+            // half-resolution crop plus one texel for linear interpolation.
+            let level = self.pyramid.live_result;
+            let size = Size::from((level.width, level.height));
+            let crop = outset_rect_clamped(
+                project_phys_rect_to_fb(&proj, self.phys_geometry, size),
+                1,
+                Rectangle::from_size(size),
+            );
+            let tex_size = Size::from((crop.size.w, crop.size.h));
+            let mut slot = live_cache(cache).borrow_mut();
+            if slot.as_ref().is_none_or(|(tex, _)| tex.size() != tex_size) {
+                let tex = gles_renderer
+                    .create_buffer(smithay::backend::allocator::Fourcc::Abgr8888, tex_size)?;
+                *slot = Some((tex, crop));
+            }
+            let Some((tex, bounds)) = slot.as_mut() else {
+                return Ok(());
+            };
+            *bounds = crop;
             gles_renderer.with_context(|gl| {
                 // SAFETY: `gl` is current on `gles_renderer`; all pyramid FBOs belong to this context.
                 unsafe {
@@ -1339,6 +1383,25 @@ where
                         self.saturation,
                         self.noise,
                     );
+                    // The final upsample left live_result bound. Xray is never a destination here.
+                    gl.BindTexture(ffi::TEXTURE_2D, tex.tex_id());
+                    for param in [ffi::TEXTURE_MIN_FILTER, ffi::TEXTURE_MAG_FILTER] {
+                        gl.TexParameteri(ffi::TEXTURE_2D, param, ffi::LINEAR as i32);
+                    }
+                    for param in [ffi::TEXTURE_WRAP_S, ffi::TEXTURE_WRAP_T] {
+                        gl.TexParameteri(ffi::TEXTURE_2D, param, ffi::CLAMP_TO_EDGE as i32);
+                    }
+                    gl.CopyTexSubImage2D(
+                        ffi::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        crop.loc.x,
+                        crop.loc.y,
+                        crop.size.w,
+                        crop.size.h,
+                    );
+                    gl.BindTexture(ffi::TEXTURE_2D, 0);
                 }
             })?;
             drop(guard);
@@ -1353,19 +1416,34 @@ where
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
-        _cache: Option<&UserDataMap>,
+        cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
+        let Some(cache) = cache else { return Ok(()) };
+        let slot = live_cache(cache).borrow();
+        let Some((tex, crop)) = slot.as_ref() else {
+            return Ok(());
+        };
+        let level = self.pyramid.live_result;
+        let w = crop.size.w as f32;
+        let h = crop.size.h as f32;
+        let uv = [
+            level.width as f32 / w,
+            level.height as f32 / h,
+            -(crop.loc.x as f32) / w,
+            -(crop.loc.y as f32) / h,
+        ];
         R::with_gles_frame_damage(frame, dst, damage, |gf| {
             let proj = Mat3::from_cols_array(gf.projection());
             gf.with_context(|gl| {
-                // SAFETY: `gl` is current and `pyramid.live_result` contains freshly blurred pixels.
+                // SAFETY: `gl` is current and the cached texture belongs to this effect.
                 unsafe {
                     draw_blur_composite(
                         gl,
                         &proj,
                         &self.programs,
                         &self.pyramid,
-                        self.pyramid.live_result.tex,
+                        tex.tex_id(),
+                        uv,
                         dst,
                         damage,
                         self.clip_origin_phys,
@@ -1384,69 +1462,15 @@ where
     }
 }
 
-/// Companion zero-draw damage-halo element implementing `Smithay#1363` explicit `R_phys` damage
-/// expansion ahead of `OutputDamageTracker`.
-#[derive(Debug, Clone)]
-pub struct BlurHaloDamageElement {
-    pub id: Id,
-    pub commit: CommitCounter,
-    pub geometry: Rectangle<i32, Physical>,
-}
-
-impl Element for BlurHaloDamageElement {
-    fn id(&self) -> &Id {
-        &self.id
-    }
-
-    fn current_commit(&self) -> CommitCounter {
-        self.commit
-    }
-
-    fn src(&self) -> Rectangle<f64, BufferCoord> {
-        Rectangle::from_size(
-            (
-                f64::from(self.geometry.size.w.max(1)),
-                f64::from(self.geometry.size.h.max(1)),
-            )
-                .into(),
-        )
-    }
-
-    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        self.geometry
-    }
-
-    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        OpaqueRegions::default()
-    }
-
-    fn alpha(&self) -> f32 {
-        0.0
-    }
-
-    fn kind(&self) -> Kind {
-        Kind::Unspecified
-    }
-}
-
-impl<R: GlesRenderBackend> RenderElement<R> for BlurHaloDamageElement {
-    #[inline]
-    fn draw(
-        &self,
-        _frame: &mut R::Frame<'_, '_>,
-        _src: Rectangle<f64, BufferCoord>,
-        _dst: Rectangle<i32, Physical>,
-        _damage: &[Rectangle<i32, Physical>],
-        _opaque_regions: &[Rectangle<i32, Physical>],
-        _cache: Option<&UserDataMap>,
-    ) -> Result<(), R::Error> {
-        Ok(())
-    }
-
-    #[inline]
-    fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
-        None
-    }
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LiveParameters {
+    geometry: Rectangle<i32, Physical>,
+    radius_bits: u32,
+    mask_commit: Option<CommitCounter>,
+    passes: u8,
+    offset: f64,
+    saturation: f32,
+    noise: f32,
 }
 
 /// Persistent per-window/layer cached blur element IDs so `OutputDamageTracker` tracks Xray &
@@ -1455,8 +1479,8 @@ impl<R: GlesRenderBackend> RenderElement<R> for BlurHaloDamageElement {
 pub struct CachedBlurElementIds {
     pub xray_id: Id,
     pub live_ids: SmallVec<[Id; 4]>,
-    xray_meta: Option<(CommitCounter, CommitCounter, u32)>,
-    live_meta: SmallVec<[(CommitCounter, u32, Option<CommitCounter>); 4]>,
+    xray_meta: Option<(CommitCounter, CommitCounter, u32, Option<CommitCounter>)>,
+    live_meta: SmallVec<[(CommitCounter, Option<LiveParameters>); 4]>,
 }
 
 impl Default for CachedBlurElementIds {
@@ -1473,7 +1497,8 @@ impl Default for CachedBlurElementIds {
 impl CachedBlurElementIds {
     pub fn live_id(&mut self, index: usize) -> Id {
         while self.live_ids.len() <= index {
-            self.live_ids.push(next_blur_element_id(0x00B1_0002_0000_0000));
+            self.live_ids
+                .push(next_blur_element_id(0x00B1_0002_0000_0000));
         }
         self.live_ids
             .get(index)
@@ -1486,40 +1511,53 @@ impl CachedBlurElementIds {
     pub fn xray_id_and_commit(
         &mut self,
         source_xray_commit: CommitCounter,
+        mask_commit: Option<CommitCounter>,
         radius_bits: u32,
     ) -> (Id, CommitCounter) {
         let next_commit = match self.xray_meta {
-            Some((mut returned, prev_src, prev_r)) => {
-                if prev_src != source_xray_commit || prev_r != radius_bits {
+            Some((mut returned, prev_src, prev_r, prev_mask)) => {
+                if prev_src != source_xray_commit
+                    || prev_r != radius_bits
+                    || prev_mask != mask_commit
+                {
                     returned.increment();
                 }
                 returned
             }
             None => CommitCounter::default(),
         };
-        self.xray_meta = Some((next_commit, source_xray_commit, radius_bits));
+        self.xray_meta = Some((next_commit, source_xray_commit, radius_bits, mask_commit));
         (self.xray_id.clone(), next_commit)
     }
 
-    /// Returns a stable `(Id, CommitCounter)` for a `LiveBlurElement`, incrementing its commit only
-    /// when `radius_bits` or `mask_commit` changes.
+    /// Include the visible rectangle: several positions can have the same clamped halo.
     pub fn live_id_and_commit(
         &mut self,
         index: usize,
         radius_bits: u32,
         mask_commit: Option<CommitCounter>,
+        geometry: Rectangle<i32, Physical>,
+        cfg: &BlurConfig,
     ) -> (Id, CommitCounter) {
         let id = self.live_id(index);
+        let parameters = LiveParameters {
+            geometry,
+            radius_bits,
+            mask_commit,
+            passes: cfg.passes,
+            offset: cfg.offset,
+            saturation: cfg.saturation,
+            noise: cfg.noise,
+        };
         while self.live_meta.len() <= index {
-            self.live_meta.push((CommitCounter::default(), u32::MAX, None));
+            self.live_meta.push((CommitCounter::default(), None));
         }
-        let commit = if let Some(slot) = self.live_meta.get_mut(index) {
-            let (mut returned, prev_r, prev_mask) = *slot;
-            if prev_r != radius_bits || prev_mask != mask_commit {
-                returned.increment();
-                *slot = (returned, radius_bits, mask_commit);
+        let commit = if let Some((commit, previous)) = self.live_meta.get_mut(index) {
+            if *previous != Some(parameters) {
+                commit.increment();
+                *previous = Some(parameters);
             }
-            returned
+            *commit
         } else {
             CommitCounter::default()
         };
@@ -1527,213 +1565,8 @@ impl CachedBlurElementIds {
     }
 }
 
-/// Runs explicit `R_phys` damage expansion (`02_WM_SPEC.md` §2.3D / `Smithay#1363`) over any
-/// `LiveBlurElement`s in `elements` BEFORE `OutputDamageTracker::render_output` runs.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Generic scene-graph damage expansion callback interface shared across Winit and KMS backends"
-)]
-pub fn expand_live_blur_damage_in_scene<E, FWrap, FInspect, FSetScissor>(
-    blur_state: &mut OutputBlurState,
-    elements: &mut Vec<E>,
-    output_geo: Rectangle<i32, Physical>,
-    scale: Scale<f64>,
-    blur_cfg: &BlurConfig,
-    passes: u8,
-    fbo_depth: u8,
-    mut inspect_live: FInspect,
-    mut set_scissor: FSetScissor,
-    mut wrap_halo: FWrap,
-) where
-    E: Element,
-    FInspect: FnMut(&E) -> Option<(Id, Rectangle<i32, Physical>)>,
-    FSetScissor: FnMut(&mut E, Rectangle<i32, Physical>),
-    FWrap: FnMut(BlurHaloDamageElement) -> E,
-{
-    let r_phys = compute_blur_expand_radius_phys(blur_cfg.offset, fbo_depth, scale.x.max(scale.y));
-    let cur_sig = (
-        passes,
-        (blur_cfg.offset * 100.0).round() as i32,
-        (blur_cfg.saturation * 100.0).round() as i32,
-        (blur_cfg.noise * 1000.0).round() as i32,
-    );
-    let cfg_changed = blur_state.last_blur_signature != Some(cur_sig);
-    blur_state.last_blur_signature = Some(cur_sig);
-
-    for snap in blur_state.prev_elements.values_mut() {
-        snap.seen_this_frame = false;
-    }
-
-    // 1. Collect per-element damage rects in front-to-back order.
-    let mut element_changes: SmallVec<[(usize, Rectangle<i32, Physical>); 32]> = SmallVec::new();
-    for (idx, elem) in elements.iter().enumerate() {
-        let id = elem.id().clone();
-        let cur_commit = elem.current_commit();
-        let cur_geo = elem.geometry(scale);
-        let cur_alpha = elem.alpha();
-
-        let is_live = inspect_live(elem).is_some();
-        if let Some(prev) = blur_state.prev_elements.get_mut(&id) {
-            prev.seen_this_frame = true;
-            if prev.geometry != cur_geo || (prev.alpha - cur_alpha).abs() > 1e-4 {
-                if let Some(r) = prev.geometry.intersection(output_geo) {
-                    element_changes.push((idx, r));
-                }
-                if let Some(r) = cur_geo.intersection(output_geo) {
-                    element_changes.push((idx, r));
-                }
-                prev.commit = cur_commit;
-                prev.geometry = cur_geo;
-                prev.alpha = cur_alpha;
-            } else if prev.commit != cur_commit {
-                if is_live {
-                    if let Some(r) = cur_geo.intersection(output_geo) {
-                        element_changes.push((idx, r));
-                    }
-                } else {
-                    let dmg = elem.damage_since(scale, Some(prev.commit));
-                    if dmg.is_empty() {
-                        if let Some(r) = cur_geo.intersection(output_geo) {
-                            element_changes.push((idx, r));
-                        }
-                    } else {
-                        for d in dmg.iter() {
-                            let mut shifted = *d;
-                            shifted.loc += cur_geo.loc;
-                            if let Some(r) = shifted.intersection(output_geo) {
-                                element_changes.push((idx, r));
-                            }
-                        }
-                    }
-                }
-                prev.commit = cur_commit;
-            }
-        } else {
-            blur_state.prev_elements.insert(
-                id,
-                PrevElementSnapshot {
-                    commit: cur_commit,
-                    geometry: cur_geo,
-                    alpha: cur_alpha,
-                    seen_this_frame: true,
-                },
-            );
-            if let Some(r) = cur_geo.intersection(output_geo) {
-                element_changes.push((idx, r));
-            }
-        }
-    }
-
-    // Disappeared elements behind live blur also damage their previous bounds.
-    let mut gone_rects: SmallVec<[Rectangle<i32, Physical>; 16]> = SmallVec::new();
-    blur_state.prev_elements.retain(|_, snap| {
-        if !snap.seen_this_frame {
-            if let Some(r) = snap.geometry.intersection(output_geo) {
-                gone_rects.push(r);
-            }
-            false
-        } else {
-            true
-        }
-    });
-
-    // 2. For each `LiveBlurElement`, expand scissor by `R_phys` and place its companion
-    //    `BlurHaloDamageElement` immediately BEHIND it in front-to-back order (`idx + 1`) so
-    //    `OutputDamageTracker` triggers `needs_capture = true` whenever any underlying/halo
-    //    region within `expanded_box` changed, while remaining idle (`0` commit bumps) afterwards.
-    let mut halos_to_insert: SmallVec<[(usize, E); 8]> = SmallVec::new();
-    for (idx, elem) in elements.iter_mut().enumerate() {
-        let Some((live_id, blur_geo)) = inspect_live(elem) else {
-            continue;
-        };
-        let expanded_box = outset_rect_clamped(blur_geo, r_phys, output_geo);
-        set_scissor(elem, expanded_box);
-
-        let mut any_dirty = cfg_changed;
-        if !any_dirty {
-            for &(chg_idx, chg_rect) in &element_changes {
-                if chg_idx >= idx && chg_rect.overlaps(expanded_box) {
-                    any_dirty = true;
-                    break;
-                }
-            }
-        }
-        if !any_dirty {
-            for &gone_r in &gone_rects {
-                if gone_r.overlaps(expanded_box) {
-                    any_dirty = true;
-                    break;
-                }
-            }
-        }
-
-        let halo_entry = blur_state
-            .halo_states
-            .entry(live_id)
-            .or_insert_with(|| CachedHaloState {
-                id: next_blur_element_id(0x00B1_0003_0000_0000),
-                commit: CommitCounter::default(),
-            });
-
-        if any_dirty {
-            halo_entry.commit.increment();
-        }
-        halos_to_insert.push((
-            idx + 1,
-            wrap_halo(BlurHaloDamageElement {
-                id: halo_entry.id.clone(),
-                commit: halo_entry.commit,
-                geometry: expanded_box,
-            }),
-        ));
-    }
-
-    // Insert halos at their `idx + 1` (reverse order keeps earlier indices valid).
-    for (insert_idx, halo_elem) in halos_to_insert.into_iter().rev() {
-        elements.insert(insert_idx.min(elements.len()), halo_elem);
-    }
-}
-
-/// Same helper specialized for `SmallVec<[E; 64]>` used by TTY KMS backend.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Generic scene-graph damage expansion callback interface for SmallVec in KMS backend"
-)]
-pub fn expand_live_blur_damage_in_smallvec<E, FWrap, FInspect, FSetScissor>(
-    blur_state: &mut OutputBlurState,
-    elements: &mut SmallVec<[E; 64]>,
-    output_geo: Rectangle<i32, Physical>,
-    scale: Scale<f64>,
-    blur_cfg: &BlurConfig,
-    passes: u8,
-    fbo_depth: u8,
-    mut inspect_live: FInspect,
-    mut set_scissor: FSetScissor,
-    mut wrap_halo: FWrap,
-) where
-    E: Element,
-    FInspect: FnMut(&E) -> Option<(Id, Rectangle<i32, Physical>)>,
-    FSetScissor: FnMut(&mut E, Rectangle<i32, Physical>),
-    FWrap: FnMut(BlurHaloDamageElement) -> E,
-{
-    let mut temp = std::mem::take(elements).into_vec();
-    expand_live_blur_damage_in_scene(
-        blur_state,
-        &mut temp,
-        output_geo,
-        scale,
-        blur_cfg,
-        passes,
-        fbo_depth,
-        &mut inspect_live,
-        &mut set_scissor,
-        &mut wrap_halo,
-    );
-    *elements = SmallVec::from_vec(temp);
-}
-
 #[must_use]
-fn outset_rect_clamped(
+pub(super) fn outset_rect_clamped(
     rect: Rectangle<i32, Physical>,
     pad: i32,
     bounds: Rectangle<i32, Physical>,
@@ -1755,6 +1588,146 @@ mod tests {
         AnimatedWallpaperDetector, XrayRebuildPolicy, clamp_blur_passes,
         compute_blur_expand_radius_phys, outset_rect_clamped,
     };
+
+    #[test]
+    fn repeated_partial_redraws_reuse_only_their_own_layer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{LiveBlurElement, OutputBlurState, XrayBlurElement};
+        use crate::render::{CompiledShaders, SooprRenderElement};
+        use smithay::backend::{
+            allocator::Fourcc,
+            egl::{EGLContext, EGLDevice, EGLDisplay},
+            renderer::{
+                Bind, ExportMem, Offscreen,
+                damage::OutputDamageTracker,
+                element::{Id, Kind, solid::SolidColorRenderElement},
+                gles::{GlesRenderer, GlesTexture},
+                utils::CommitCounter,
+            },
+        };
+        use smithay::utils::Transform;
+        use soopr_config::BlurConfig;
+
+        // Prefer Mesa software EGL so the test needs neither a Wayland session nor DRM access.
+        let mut devices = EGLDevice::enumerate()?.collect::<Vec<_>>();
+        devices.sort_by_key(|device| !device.is_software());
+        let mut renderer = devices
+            .into_iter()
+            .find_map(|device| {
+                // SAFETY: the display owns its enumerated device and the fresh context
+                // is used exclusively by this renderer on the test thread.
+                unsafe {
+                    let display = EGLDisplay::new(device).ok()?;
+                    GlesRenderer::new(EGLContext::new(&display).ok()?).ok()
+                }
+            })
+            .ok_or("no usable EGL device")?;
+        let programs = CompiledShaders::compile(&mut renderer)?.kawase_raw;
+        let mut state = OutputBlurState::default();
+        let size = (160, 128).into();
+        let bounds = Rectangle::from_size(size);
+        let cfg = BlurConfig {
+            noise: 0.0,
+            ..Default::default()
+        };
+        state.maybe_rebuild_xray(
+            &mut renderer,
+            &programs,
+            &[],
+            [0.4, 0.3, 0.25, 1.0],
+            &cfg,
+            size,
+            Transform::Normal,
+            1.0.into(),
+            Duration::ZERO,
+        );
+        let pyramid = state.pyramid.clone().ok_or("missing pyramid")?;
+        let live = |rect: Rectangle<i32, Physical>| LiveBlurElement {
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            phys_geometry: rect,
+            capture_bounds: outset_rect_clamped(rect, 32, bounds),
+            clip_origin_phys: rect.loc,
+            clip_size_phys: rect.size,
+            corner_radius_phys: 0.0,
+            alpha: 1.0,
+            passes: 3,
+            fbo_depth: 3,
+            offset: 3.0,
+            saturation: 1.35,
+            noise: 0.0,
+            mask: None,
+            pyramid: pyramid.clone(),
+            programs: programs.clone(),
+        };
+        let bar = live(Rectangle::from_size((160, 18).into()));
+        let mut panel = live(Rectangle::new((90, 24).into(), (60, 56).into()));
+        let xray = XrayBlurElement {
+            id: Id::new(),
+            commit: state.xray_commit,
+            phys_geometry: bounds,
+            clip_origin_phys: bounds.loc,
+            clip_size_phys: bounds.size,
+            corner_radius_phys: 0.0,
+            alpha: 1.0,
+            mask: None,
+            pyramid: pyramid.clone(),
+            programs: programs.clone(),
+        };
+        let tint = SolidColorRenderElement::new(
+            Id::new(),
+            bar.phys_geometry,
+            CommitCounter::default(),
+            [0.02, 0.05, 0.2, 0.3],
+            Kind::Unspecified,
+        );
+        let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
+        let mut output: GlesTexture =
+            renderer.create_buffer(Fourcc::Abgr8888, (160, 128).into())?;
+        let mut fb = renderer.bind(&mut output)?;
+        let mut baseline = None;
+        for frame in 0..6 {
+            panel.commit.increment();
+            let scene: [SooprRenderElement<GlesRenderer>; 4] = [
+                panel.clone().into(),
+                tint.clone().into(),
+                bar.clone().into(),
+                xray.clone().into(),
+            ];
+            let result =
+                tracker.render_output(&mut renderer, &mut fb, 1, &scene, [0.0, 0.0, 0.0, 1.0])?;
+            result.sync.wait()?;
+            if frame > 0 {
+                assert!(
+                    result
+                        .states
+                        .element_render_state(panel.id.clone())
+                        .is_some_and(|s| s.needs_capture)
+                );
+                assert!(
+                    result
+                        .states
+                        .element_render_state(bar.id.clone())
+                        .is_some_and(|s| !s.needs_capture)
+                );
+            }
+            let read = renderer.copy_framebuffer(
+                &fb,
+                Rectangle::from_size((160, 128).into()),
+                Fourcc::Abgr8888,
+            )?;
+            let pixels = renderer.map_texture(&read)?;
+            assert!(pixels.iter().step_by(4).any(|v| *v > 40));
+            let expected = baseline.get_or_insert_with(|| pixels.to_vec());
+            assert!(
+                pixels == expected.as_slice(),
+                "blur accumulated on frame {frame}"
+            );
+        }
+        state.destroy_with_renderer(&mut renderer);
+        renderer.with_context(|gl| programs.destroy(gl))?;
+        Ok(())
+    }
 
     #[test]
     fn blur_passes_clamp_strictly_prevents_hyprland_11707_overflow() {
@@ -1810,7 +1783,7 @@ mod tests {
         );
         assert_eq!(
             det.evaluate_policy(Duration::from_millis(55), "live"),
-            XrayRebuildPolicy::FallbackLive
+            XrayRebuildPolicy::RebuildNow
         );
         assert_eq!(
             det.evaluate_policy(Duration::from_millis(55), "disable"),

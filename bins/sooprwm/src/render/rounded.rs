@@ -280,7 +280,8 @@ impl<R: Renderer + ImportAll> Element for ClippedSurfaceElement<R> {
                 );
                 let bot_y = clip_phys.loc.y + (clip_phys.size.h - r_phys).max(r_phys);
                 let bot_h = (clip_phys.loc.y + clip_phys.size.h - bot_y).max(0);
-                let bot_strip = Rectangle::new((vert.loc.x, bot_y).into(), (vert.size.w, bot_h).into());
+                let bot_strip =
+                    Rectangle::new((vert.loc.x, bot_y).into(), (vert.size.w, bot_h).into());
                 if top_strip.size.w > 0
                     && top_strip.size.h > 0
                     && let Some(t_part) = reg.intersection(top_strip)
@@ -378,12 +379,12 @@ pub fn compute_clipped_surface_uniforms(
     let mut tex_to_geo_x = (buffer_logical_size.0.max(1.0) * vp_scale_x) as f32;
     let mut tex_to_geo_y = (buffer_logical_size.1.max(1.0) * vp_scale_y) as f32;
 
-    let mut geo_off_x =
-        ((view_src.loc.x * (view_dst.0 / src_w) + win_geo_offset.0 - subsurface_offset.0) * sx)
-            as f32;
-    let mut geo_off_y =
-        ((view_src.loc.y * (view_dst.1 / src_h) + win_geo_offset.1 - subsurface_offset.1) * sy)
-            as f32;
+    let mut geo_off_x = ((view_src.loc.x * (view_dst.0 / src_w) + win_geo_offset.0
+        - subsurface_offset.0)
+        * sx) as f32;
+    let mut geo_off_y = ((view_src.loc.y * (view_dst.1 / src_h) + win_geo_offset.1
+        - subsurface_offset.1)
+        * sy) as f32;
 
     // Handle flipped transforms cleanly so offscreen/flipped textures clip right-side up.
     match buffer_transform {

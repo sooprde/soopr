@@ -44,7 +44,10 @@ use smithay::{
         session_lock::LockSurface, shell::xdg::ToplevelSurface,
     },
 };
-use soopr_config::{CompiledKeymap, ConfigWatcher, SooprConfig, ValidatedConfig};
+use soopr_config::{
+    CompiledKeymap, ConfigWatcher, SooprConfig, ValidatedConfig, truncate_match_subject,
+    truncate_match_title,
+};
 use soopr_core::{
     animation::{
         AnimTrack, ClosingAnimTrack, CubicBezier, ThemeAnimPalette, ThemeColorAnim,
@@ -185,7 +188,10 @@ impl State {
         // 4. Re-evaluate dynamic window rules (`opacity`, `blur`, `rounding`, `border_color`, etc.).
         self.core.rule_overrides.clear();
         for (win_id, win) in &self.core.windows {
-            let dyn_rules = self.core.rules.evaluate_dynamic(&win.app_id, &win.title);
+            let dyn_rules = self.core.rules.evaluate_dynamic(
+                truncate_match_subject(&win.app_id),
+                truncate_match_title(&win.title),
+            );
             if dyn_rules != DynamicRuleOverrides::default() {
                 self.core.rule_overrides.insert(win_id, dyn_rules);
             }
@@ -282,12 +288,15 @@ impl State {
 
             if new_ws != old_ws {
                 if anims_cfg.enabled && !ws_dur.is_zero() {
-                    let new_num = self.core.layout.workspaces.get(new_ws).and_then(|ws| {
-                        match ws.kind {
-                            WorkspaceKind::Regular(n) => Some(n),
-                            WorkspaceKind::Special(_) => None,
-                        }
-                    });
+                    let new_num =
+                        self.core
+                            .layout
+                            .workspaces
+                            .get(new_ws)
+                            .and_then(|ws| match ws.kind {
+                                WorkspaceKind::Regular(n) => Some(n),
+                                WorkspaceKind::Special(_) => None,
+                            });
                     let dir = match (old_num, new_num) {
                         (Some(a), Some(b)) if b < a => -1.0,
                         _ => 1.0,
@@ -654,9 +663,11 @@ impl State {
         let (protocols, initialized_seat) =
             WaylandProtocolStates::new(&display_handle, &loop_handle, &validated.config.input)?;
         let initial_theme = ThemeGpuUniforms::default();
-        let initial_palette = theme_to_anim_palette(&initial_theme, validated.config.background_color);
+        let initial_palette =
+            theme_to_anim_palette(&initial_theme, validated.config.background_color);
         let layout = Layout::new(validated.config.to_layout_params());
-        let sat_cfg = crate::xwayland::SatelliteConfig::system_default(String::from("wayland-test"));
+        let sat_cfg =
+            crate::xwayland::SatelliteConfig::system_default(String::from("wayland-test"));
 
         let state = Self {
             backend: Backend::Headless,

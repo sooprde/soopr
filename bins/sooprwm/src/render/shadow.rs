@@ -75,7 +75,12 @@ impl ShadowParams {
 
         Self {
             area,
-            shadow_box_logical: [(sx - area_x) as f32, (sy - area_y) as f32, sw as f32, sh as f32],
+            shadow_box_logical: [
+                (sx - area_x) as f32,
+                (sy - area_y) as f32,
+                sw as f32,
+                sh as f32,
+            ],
             win_box_logical: [
                 (window_rect_local.x - area_x) as f32,
                 (window_rect_local.y - area_y) as f32,
@@ -242,7 +247,15 @@ where
         cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
         R::with_gles_frame_damage(frame, dst, damage, |gf| {
-            RenderElement::<GlesRenderer>::draw(&self.0, gf, src, dst, damage, opaque_regions, cache)
+            RenderElement::<GlesRenderer>::draw(
+                &self.0,
+                gf,
+                src,
+                dst,
+                damage,
+                opaque_regions,
+                cache,
+            )
         })
     }
 

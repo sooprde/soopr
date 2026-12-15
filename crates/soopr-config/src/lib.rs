@@ -1,10 +1,17 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+pub mod bootstrap;
 pub mod edit;
 pub mod keybind;
 pub mod schema;
 pub mod watcher;
+
+pub use bootstrap::{
+    BootstrapOptions, BootstrapReport, DEFAULT_SOOPR_TOML, bootstrap_for_config_path,
+    bootstrap_user_config_dir, default_xdg_cache_root, default_xdg_config_root,
+    ensure_initial_theme_cache_rendered, resolve_defaults_dir,
+};
 
 pub use edit::{persist_dotted_key_atomic, set_dotted_key_preserving_format};
 pub use keybind::{
@@ -12,11 +19,13 @@ pub use keybind::{
     KeybindParseError, ModifiersMask, MouseBindConfigEntry, MouseButtonTrigger,
 };
 pub use schema::{
-    AnimationsConfig, AutostartConfig, BlurConfig, ConfigError, DecorationConfig, DwindleConfig,
-    FollowMouseMode, GeneralConfig, InputConfig, LayerRuleConfigEntry, MAX_INCLUDE_DEPTH,
-    OutputConfigEntry, OutputModeSelector, OutputTransformSpec, ShadowConfig, SooprConfig,
-    ValidatedConfig, VrrPolicy, WindowRuleConfigEntry, default_config_path,
-    load_and_validate_config, parse_and_validate_str,
+    AnimationsConfig, AutostartConfig, BarPolarityPolicy, BlurConfig, ConfigError,
+    DecorationConfig, DwindleConfig, FollowMouseMode, GeneralConfig, InputConfig,
+    LayerRuleConfigEntry, MAX_INCLUDE_DEPTH, MAX_MATCH_SUBJECT_BYTES, MAX_MATCH_TITLE_BYTES,
+    MAX_OUTPUT_SCALE, MAX_WINDOW_RULES, OutputConfigEntry, OutputModeSelector, OutputTransformSpec,
+    ShadowConfig, SooprConfig, ThemeConfig, ValidatedConfig, VrrPolicy, WindowRuleConfigEntry,
+    default_config_path, load_and_validate_config, parse_and_validate_str, truncate_match_subject,
+    truncate_match_title, truncate_subject_to,
 };
 pub use watcher::{ConfigWatchEvent, ConfigWatcher, WATCHER_DEBOUNCE_DURATION};
 
@@ -378,7 +387,10 @@ passes = 999
 "#,
             std::path::Path::new("virtual.toml"),
         );
-        assert!(valid.is_ok(), "extreme blur passes must clamp, got: {valid:?}");
+        assert!(
+            valid.is_ok(),
+            "extreme blur passes must clamp, got: {valid:?}"
+        );
         if let Ok(v) = valid {
             assert_eq!(v.config.decoration.blur.passes, 8);
             assert!((v.config.effective_border_width() - 3.5).abs() < 1e-9);
@@ -396,5 +408,131 @@ passes = -10
         if let Ok(v) = zero_passes {
             assert_eq!(v.config.decoration.blur.passes, 1);
         }
+    }
+
+    #[test]
+    fn embedded_default_soopr_toml_parses_and_compiles_cleanly() {
+        let parsed = parse_and_validate_str(
+            super::DEFAULT_SOOPR_TOML,
+            std::path::Path::new("defaults/soopr.toml"),
+        );
+        assert!(
+            parsed.is_ok(),
+            "defaults/soopr.toml failed validation: {parsed:?}"
+        );
+        if let Ok(validated) = parsed {
+            assert!(!validated.config.autostart.commands.is_empty());
+            assert!(!validated.config.bind.is_empty());
+            assert!(!validated.config.binde.is_empty());
+            assert!(!validated.config.bindl.is_empty());
+            assert!(!validated.config.bindm.is_empty());
+            // Guarantee portability: no hardcoded developer home path or hyde-shell dependency.
+            assert!(!super::DEFAULT_SOOPR_TOML.contains("/home/"));
+            assert!(!super::DEFAULT_SOOPR_TOML.contains("hyde-shell"));
+            // SwayNC replaces mako as the default notification daemon / Control Center.
+            assert!(
+                validated
+                    .config
+                    .autostart
+                    .commands
+                    .iter()
+                    .any(|cmd| cmd.first().map(String::as_str) == Some("swaync"))
+            );
+            assert!(
+                !validated
+                    .config
+                    .autostart
+                    .commands
+                    .iter()
+                    .any(|cmd| cmd.iter().any(|arg| arg.contains("mako")))
+            );
+            assert!(validated.config.bind.iter().any(|b| {
+                b.key == "n"
+                    && b.mods == [String::from("SUPER")]
+                    && b.action
+                        == super::BindAction::Spawn(vec![
+                            String::from("swaync-client"),
+                            String::from("-t"),
+                            String::from("-sw"),
+                        ])
+            }));
+            for ns in [
+                "waybar",
+                "swaync-control-center",
+                "swaync-notification-window",
+                "rofi",
+                "launcher",
+            ] {
+                assert!(
+                    validated.rules.evaluate_layer(ns).blur.is_some(),
+                    "layer namespace `{ns}` must receive compositor blur"
+                );
+            }
+            let launcher_rule = validated.rules.evaluate_layer("launcher");
+            assert_eq!(launcher_rule.ignore_alpha, Some(0.15));
+            assert_eq!(launcher_rule.geometry_corner_radius, Some(16.0));
+            assert_eq!(
+                validated.config.theme.presets,
+                vec![
+                    String::from("rose-pine"),
+                    String::from("catppuccin-mocha"),
+                    String::from("catppuccin-latte"),
+                ]
+            );
+            assert_eq!(
+                validated.config.theme.bar_polarity,
+                super::BarPolarityPolicy::Theme
+            );
+            assert!(
+                validated
+                    .rules
+                    .evaluate_layer("waybar")
+                    .ignore_alpha
+                    .is_some_and(|a| a < 0.07),
+                "waybar blur mask must stay below the 0.07 minimum adaptive scrim alpha"
+            );
+        }
+    }
+
+    #[test]
+    fn first_run_bootstrap_populates_empty_dir_and_preserves_existing_files() {
+        use super::{BootstrapOptions, bootstrap_user_config_dir};
+
+        let tmp = unique_temp_dir("bootstrap");
+        let first = bootstrap_user_config_dir(&tmp, BootstrapOptions::default());
+        assert!(first.is_ok(), "first bootstrap failed: {first:?}");
+        if let Ok(rep) = first {
+            assert_eq!(rep.created_files.len(), 12);
+            assert!(rep.skipped_existing.is_empty());
+        }
+
+        let soopr_toml = tmp.join("soopr").join("soopr.toml");
+        let waybar_css = tmp.join("waybar").join("style.css");
+        assert!(soopr_toml.is_file());
+        assert!(waybar_css.is_file());
+        assert!(tmp.join("swaync").join("config.json").is_file());
+        assert!(tmp.join("swaync").join("style.css").is_file());
+        assert!(tmp.join("gtk-3.0").join("gtk.css").is_file());
+        assert!(tmp.join("gtk-4.0").join("gtk.css").is_file());
+        assert!(!tmp.join("mako").join("config").exists());
+        assert!(tmp.join("soopr").join("themes").is_dir());
+        assert!(tmp.join("soopr").join("templates").is_dir());
+
+        // User customizes waybar/style.css and soopr.toml -> second run must not overwrite either!
+        let custom_marker = "/* user custom stylesheet */\n";
+        assert!(fs::write(&waybar_css, custom_marker).is_ok());
+
+        let second = bootstrap_user_config_dir(&tmp, BootstrapOptions::default());
+        assert!(second.is_ok());
+        if let Ok(rep2) = second {
+            assert!(rep2.created_files.is_empty());
+            assert_eq!(rep2.skipped_existing.len(), 12);
+        }
+        assert_eq!(
+            fs::read_to_string(&waybar_css).ok().as_deref(),
+            Some(custom_marker)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

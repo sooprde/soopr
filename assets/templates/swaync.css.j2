@@ -1,0 +1,84 @@
+/* Generated atomically by sooprtheme — imported from ~/.config/swaync/style.css */
+@define-color bg_crust {{ colors.bg_crust.hex }};
+@define-color bg_mantle {{ colors.bg_mantle.hex }};
+@define-color bg_base {{ colors.bg_base.hex }};
+@define-color bg_surface0 {{ colors.bg_surface0.hex }};
+@define-color bg_surface1 {{ colors.bg_surface1.hex }};
+@define-color bg_surface2 {{ colors.bg_surface2.hex }};
+@define-color overlay0 {{ colors.overlay0.hex }};
+@define-color overlay1 {{ colors.overlay1.hex }};
+@define-color fg_primary {{ colors.fg_primary.hex }};
+@define-color fg_secondary {{ colors.fg_secondary.hex }};
+@define-color fg_muted {{ colors.fg_muted.hex }};
+@define-color accent_primary {{ colors.accent_primary.hex }};
+@define-color on_accent {{ colors.on_accent.hex }};
+@define-color accent_secondary {{ colors.accent_secondary.hex }};
+@define-color on_accent_secondary {{ colors.on_accent_secondary.hex }};
+@define-color border_active {{ colors.border_active.hex }};
+@define-color border_inactive {{ colors.border_inactive.hex }};
+@define-color border_urgent {{ colors.border_urgent.hex }};
+@define-color status_ok {{ colors.status_ok.hex }};
+@define-color status_warn {{ colors.status_warn.hex }};
+@define-color status_error {{ colors.status_error.hex }};
+@define-color error_text {{ colors.error_text.hex }};
+@define-color status_info {{ colors.status_info.hex }};
+
+{% if is_light %}
+@define-color cc_panel_bg {{ cc_bg }};
+@define-color cc_card_bg {{ "#ffffff" | alpha(cc_card_bg_alpha) }};
+@define-color cc_card_hover {{ colors.bg_surface0 | alpha(0.82) }};
+@define-color cc_panel_border rgba(76, 79, 105, 0.16);
+@define-color cc_card_border rgba(76, 79, 105, 0.12);
+@define-color cc_slider_trough rgba(76, 79, 105, 0.16);
+@define-color cc_slider_fill {{ colors.accent_primary.hex }};
+@define-color cc_slider_knob #ffffff;
+{% else %}
+@define-color cc_panel_bg {{ cc_bg }};
+@define-color cc_card_bg {{ cc_card_bg }};
+@define-color cc_card_hover {{ colors.bg_surface1 | alpha(0.88) }};
+@define-color cc_panel_border rgba(255, 255, 255, 0.14);
+@define-color cc_card_border rgba(255, 255, 255, 0.08);
+@define-color cc_slider_trough rgba(255, 255, 255, 0.16);
+@define-color cc_slider_fill {{ colors.accent_primary.hex }};
+@define-color cc_slider_knob #ffffff;
+{% endif %}
+@define-color cc_fg {{ colors.fg_primary.hex }};
+@define-color cc_fg_secondary {{ colors.fg_secondary.hex }};
+@define-color cc_fg_muted {{ colors.fg_muted.hex }};
+@define-color cc_accent {{ colors.accent_primary.hex }};
+@define-color cc_accent_hover {{ (colors.accent_primary | lighten(0.05)).hex }};
+@define-color cc_accent_fg {{ colors.on_accent.hex }};
+@define-color cc_urgent {{ colors.border_urgent.hex }};
+@define-color cc_error_text {{ colors.error_text.hex }};
+@define-color cc_shadow {{ colors.shadow | alpha(0.36) }};
+
+.control-center {
+    background: transparent;
+    color: @cc_fg;
+}
+
+.control-center .widgets > * {
+    background-color: @cc_panel_bg;
+}
+
+.widget-buttons-grid,
+.widget-backlight,
+.widget-volume,
+.widget-mpris,
+.notification-row .notification-background .notification {
+    background-color: @cc_card_bg;
+    color: @cc_fg;
+    border: 1px solid @cc_card_border;
+    border-radius: 14px;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button.toggle:checked,
+.widget-buttons-grid > flowbox > flowboxchild > button.active {
+    background-color: @cc_accent;
+    color: @cc_accent_fg;
+    border-color: @cc_accent;
+}
+
+.notification-row .notification-background .notification.critical {
+    border-color: @cc_urgent;
+}

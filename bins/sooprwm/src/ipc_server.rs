@@ -3,6 +3,7 @@ use std::{
     collections::VecDeque,
     fs,
     io::{self, Read, Write},
+    os::unix::fs::PermissionsExt,
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     rc::Rc,
@@ -52,6 +53,10 @@ pub const MAX_QUEUED_EVENTS: usize = 256;
 
 /// Hard per-client outbound byte ceiling (`1 MiB`, `02_WM_SPEC.md` §5.3 & Architectural Invariant #9).
 pub const MAX_QUEUED_BYTES: usize = 1_048_576;
+
+/// Hard concurrent connected-client ceiling so a single `SO_PEERCRED`-validated user cannot exhaust
+/// compositor file descriptors with unbounded inbound `UnixStream` registrations.
+pub const MAX_CONCURRENT_IPC_CLIENTS: usize = 64;
 
 /// Pinned Smithay git commit hash reported by `sooprctl version` (`01_ARCHITECTURE.md` §1.1).
 pub const SMITHAY_PINNED_REV: &str = "840be4e6db402d2c3d92e624955e805a68604454";
@@ -251,6 +256,16 @@ impl IpcServerState {
         listener
             .set_nonblocking(true)
             .map_err(|err| format!("failed to set IPC UnixListener non-blocking: {err}"))?;
+
+        // `umask` frequently leaves freshly bound sockets at `0755`, which exposes the control
+        // socket to every local user in world-writable fallback dirs such as `/tmp`.
+        if let Err(err) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                path = %socket_path.display(),
+                error = %err,
+                "failed to tighten IPC socket mode to 0600 (continuing)"
+            );
+        }
 
         let listener_token = loop_handle
             .insert_source(
@@ -505,6 +520,24 @@ impl State {
     }
 
     pub fn register_ipc_stream(&mut self, stream: UnixStream) -> Result<IpcClientId, String> {
+        let peer_cred = rustix::net::sockopt::socket_peercred(&stream)
+            .map_err(|err| format!("SO_PEERCRED lookup failed: {err}"))?;
+        let compositor_uid = rustix::process::getuid().as_raw();
+        if peer_cred.uid.as_raw() != compositor_uid {
+            return Err(format!(
+                "rejected IPC client: peer uid {} != compositor uid {compositor_uid}",
+                peer_cred.uid.as_raw()
+            ));
+        }
+
+        let live_clients = self.core.ipc.clients.len();
+        if live_clients >= MAX_CONCURRENT_IPC_CLIENTS {
+            return Err(format!(
+                "rejected IPC client: {live_clients} live clients already at cap \
+                 {MAX_CONCURRENT_IPC_CLIENTS}"
+            ));
+        }
+
         stream
             .set_nonblocking(true)
             .map_err(|err| format!("set_nonblocking failed: {err}"))?;
@@ -792,12 +825,11 @@ impl State {
             Request::ApplyTheme(theme) => {
                 self.core.clock.sync_live();
                 let now = self.core.clock.now();
-                let target_pal = crate::state::theme_to_anim_palette(
-                    &theme,
-                    self.core.config.background_color,
-                );
+                let target_pal =
+                    crate::state::theme_to_anim_palette(&theme, self.core.config.background_color);
                 let anims_cfg = &self.core.config.animations;
-                let fade_dur = std::time::Duration::from_millis(u64::from(anims_cfg.fade.duration_ms));
+                let fade_dur =
+                    std::time::Duration::from_millis(u64::from(anims_cfg.fade.duration_ms));
                 let fade_curve =
                     CubicBezier::from_name_or_map(&anims_cfg.fade.curve, &anims_cfg.curves);
                 if anims_cfg.enabled && !fade_dur.is_zero() {
@@ -808,6 +840,20 @@ impl State {
                     self.core.theme_anim.snap_to(target_pal);
                 }
 
+                if theme.is_dark != self.core.active_theme.is_dark
+                    && let Backend::Tty(tty) = &mut self.backend
+                {
+                    for surface in tty
+                        .devices
+                        .values_mut()
+                        .flat_map(|dev| dev.surfaces.values_mut())
+                    {
+                        surface.cursor_buffer = crate::render::create_default_cursor_buffer(
+                            f64::from(surface.cursor_scale_milli) / 1000.0,
+                            theme.is_dark,
+                        );
+                    }
+                }
                 self.core.active_theme = theme;
                 match &mut self.backend {
                     Backend::Winit(wb) => {
@@ -1457,14 +1503,14 @@ fn workspace_display_name(kind: &WorkspaceKind) -> String {
 mod tests {
     use std::{
         io::{BufRead, BufReader, Write},
-        os::unix::net::UnixStream,
+        os::unix::{fs::PermissionsExt, net::UnixStream},
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     use smithay::reexports::calloop::EventLoop;
     use soopr_ipc::{Event, Reply, Request, Response, ThemeGpuUniforms, encode_ndjson_line};
 
-    use super::{IpcClient, IpcServerState, MAX_QUEUED_EVENTS};
+    use super::{IpcClient, IpcServerState, MAX_CONCURRENT_IPC_CLIENTS, MAX_QUEUED_EVENTS};
     use crate::state::State;
 
     fn temp_sock_path(tag: &str) -> std::path::PathBuf {
@@ -1647,6 +1693,76 @@ mod tests {
                 .get(&slotmap::Key::data(&kept_win).as_ffi()),
             Some(&false)
         );
+
+        let _ = std::fs::remove_file(&sock_path);
+        Ok(())
+    }
+
+    fn stub_ipc_client(stream: std::os::unix::net::UnixStream) -> IpcClient {
+        IpcClient {
+            stream,
+            read_buf: Vec::new(),
+            out_queue: std::collections::VecDeque::new(),
+            front_written_offset: 0,
+            queued_bytes: 0,
+            is_event_stream: false,
+            want_write: std::rc::Rc::new(std::cell::Cell::new(false)),
+            token: None,
+        }
+    }
+
+    #[test]
+    fn rt01_ipc_socket_is_bound_private_at_0600() -> Result<(), String> {
+        let event_loop: EventLoop<'static, State> =
+            EventLoop::try_new().map_err(|e| e.to_string())?;
+        let sock_path = temp_sock_path("mode");
+        let _server = IpcServerState::bind_and_register(sock_path.clone(), &event_loop.handle())?;
+
+        let mode = std::fs::metadata(&sock_path)
+            .map_err(|e| format!("metadata failed: {e}"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let _ = std::fs::remove_file(&sock_path);
+        Ok(())
+    }
+
+    #[test]
+    fn rt02_ipc_client_cap_rejects_excess_peers_but_accepts_same_uid() -> Result<(), String> {
+        let (_loop, _display, mut state) = State::new_headless_for_test()?;
+        let sock_path = temp_sock_path("cap");
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path)
+            .map_err(|e| format!("bind failed: {e}"))?;
+
+        let connect = || -> Result<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream), String> {
+            let client =
+                std::os::unix::net::UnixStream::connect(&sock_path).map_err(|e| e.to_string())?;
+            let (server, _) = listener.accept().map_err(|e| e.to_string())?;
+            Ok((client, server))
+        };
+
+        // A same-uid peer passes the `SO_PEERCRED` gate.
+        let (first_client, first_server) = connect()?;
+        let first_id = state.register_ipc_stream(first_client)?;
+        assert!(state.core.ipc.clients.contains_key(first_id));
+        let _ = first_server;
+
+        // Fill the remaining budget with live same-uid clients.
+        for _ in 1..MAX_CONCURRENT_IPC_CLIENTS {
+            let (_client, server) = connect()?;
+            state.core.ipc.clients.insert(stub_ipc_client(server));
+        }
+
+        // One over the cap is refused outright instead of growing the accept loop unbounded.
+        assert_eq!(state.core.ipc.clients.len(), MAX_CONCURRENT_IPC_CLIENTS);
+        let (overflow, _overflow_server) = connect()?;
+        let err = match state.register_ipc_stream(overflow) {
+            Ok(_) => panic!("cap must reject the extra client"),
+            Err(err) => err,
+        };
+        assert!(err.contains("cap"), "unexpected rejection: {err}");
 
         let _ = std::fs::remove_file(&sock_path);
         Ok(())

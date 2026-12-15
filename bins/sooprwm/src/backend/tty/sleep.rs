@@ -31,11 +31,7 @@ use zbus::{
     message::Type as MessageType,
 };
 
-use crate::{
-    backend::Backend,
-    render::drain_current_and_pending_frame_callbacks,
-    state::State,
-};
+use crate::{backend::Backend, render::drain_current_and_pending_frame_callbacks, state::State};
 
 /// Hard ceiling (`5 seconds`) allowed for KMS/libinput pre-sleep cleanup before dropping the
 /// `systemd-logind` delay inhibitor FD (`01_ARCHITECTURE.md` §4.1 item 2).
@@ -267,7 +263,9 @@ pub fn run_sleep_coordinator_loop<B: SleepBackendOps>(
             match ops.acquire_delay_inhibitor() {
                 Ok(new_token) => {
                     held_inhibitor = Some(new_token);
-                    tracing::info!("Synchronously re-acquired systemd-logind sleep inhibitor on wake");
+                    tracing::info!(
+                        "Synchronously re-acquired systemd-logind sleep inhibitor on wake"
+                    );
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -337,7 +335,9 @@ pub fn handle_prepare_for_sleep_wake(state: &mut State) {
         let Backend::Tty(ref mut tty) = state.backend else {
             return;
         };
-        tracing::info!("PrepareForSleep(false): resetting KMS swapchains, draining dual frame callbacks, and resuming");
+        tracing::info!(
+            "PrepareForSleep(false): resetting KMS swapchains, draining dual frame callbacks, and resuming"
+        );
 
         tty.is_suspending = false;
         // Step 4: Guard against stale post-resume kernel VBlank events until first valid commit!

@@ -641,6 +641,14 @@ impl State {
     }
 }
 
+fn encode_workspace_coordinates(coords: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(coords.len().saturating_mul(std::mem::size_of::<u32>()));
+    for &coord in coords {
+        bytes.extend_from_slice(&coord.to_ne_bytes());
+    }
+    bytes
+}
+
 fn compute_ext_workspace_snapshots<F>(
     layout: &soopr_core::layout::Layout<soopr_core::id::WindowId>,
     mut is_window_urgent: F,
@@ -655,8 +663,17 @@ where
 
     let mut list = Vec::with_capacity(layout.workspaces.len());
 
-    // 1. Regular numbered workspaces `1..=10` in deterministic ascending order.
-    for (&num, &ws_id) in &layout.numbered_workspaces {
+    // 1. Regular numbered workspaces `1..=10` in strict ascending numeric order (`[1]..=[10]`).
+    // Empty inactive workspaces are omitted dynamically (emitting `workspace_leave` + `removed()`
+    // on exit) so bars only display active or populated workspaces (`1`, `. 2`, `. . . 4 .`).
+    let mut regular_entries: Vec<(u8, WorkspaceId)> = layout
+        .numbered_workspaces
+        .iter()
+        .map(|(&num, &ws_id)| (num, ws_id))
+        .collect();
+    regular_entries.sort_unstable_by_key(|&(num, _)| num);
+
+    for (num, ws_id) in regular_entries {
         let Some(ws) = layout.workspaces.get(ws_id) else {
             continue;
         };
@@ -664,6 +681,11 @@ where
             .monitors
             .iter()
             .find_map(|(&oid, mon)| (mon.active_workspace == ws_id).then_some(oid));
+        let has_windows = !ws.elements.is_empty();
+        if active_out.is_none() && !has_windows {
+            continue;
+        }
+
         let prev_out = layout
             .monitors
             .iter()
@@ -686,9 +708,9 @@ where
 
         list.push(DesiredWorkspaceSnapshot {
             id: ws_id,
-            stable_id: format!("ws-{num}"),
+            stable_id: format!("{num:02}"),
             name: num.to_string(),
-            coords: u32::from(num).to_ne_bytes().to_vec(),
+            coords: encode_workspace_coordinates(&[u32::from(num)]),
             state: state_flags,
             caps,
             group: active_out.or(prev_out).or(fallback_group),
@@ -736,7 +758,7 @@ mod tests {
         layout::{ElementInfo, Layout, LayoutOp, WorkspaceTarget},
     };
 
-    use super::compute_ext_workspace_snapshots;
+    use super::{compute_ext_workspace_snapshots, encode_workspace_coordinates};
 
     #[test]
     fn ext_workspace_snapshots_track_active_urgent_and_hidden_states() {
@@ -752,6 +774,16 @@ mod tests {
             logical_rect: LogicalRect::new(0.0, 0.0, 1920.0, 1080.0),
             scale: OutputScale::new(1.0),
         });
+
+        // Initially only workspace 1 is active and all others are empty -> only `1` is advertised!
+        let initial_snaps = compute_ext_workspace_snapshots(&layout, |_| false);
+        assert_eq!(initial_snaps.len(), 1);
+        if let Some(first) = initial_snaps.first() {
+            assert_eq!(first.name, "1");
+            assert_eq!(first.stable_id, "01");
+            assert_eq!(first.coords, encode_workspace_coordinates(&[1]));
+            assert!(first.state.contains(ExtWorkspaceState::Active));
+        }
 
         // Place `urgent_win` on workspace 3 (off-screen) and `scratch_win` on `special:scratch` (closed).
         let ws3 = layout.ensure_workspace_target(&WorkspaceTarget::Number(3));
@@ -772,6 +804,13 @@ mod tests {
         });
 
         let snaps = compute_ext_workspace_snapshots(&layout, |wid| wid == urgent_win);
+        let regular_names: Vec<&str> = snaps
+            .iter()
+            .filter(|s| !s.name.starts_with("special:"))
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(regular_names, vec!["1", "3"]);
+
         let snap_ws1 = snaps.iter().find(|s| s.name == "1");
         assert!(snap_ws1.is_some());
         if let Some(s1) = snap_ws1 {
@@ -785,6 +824,7 @@ mod tests {
         if let Some(s3) = snap_ws3 {
             assert!(!s3.state.contains(ExtWorkspaceState::Active));
             assert!(s3.state.contains(ExtWorkspaceState::Urgent));
+            assert_eq!(s3.coords, encode_workspace_coordinates(&[3]));
         }
 
         // Closed special workspace MUST carry `Hidden` flag (`ext-workspace-v1.xml` §state.hidden).
@@ -804,5 +844,58 @@ mod tests {
             assert!(sp_open.state.contains(ExtWorkspaceState::Active));
             assert!(!sp_open.state.contains(ExtWorkspaceState::Hidden));
         }
+    }
+
+    #[test]
+    fn ext_workspace_dynamic_visibility_and_numeric_1_to_10_ordering() {
+        let mut out_arena: SlotMap<OutputId, ()> = SlotMap::with_key();
+        let mut win_arena: SlotMap<WindowId, ()> = SlotMap::with_key();
+        let out_a = out_arena.insert(());
+
+        let mut layout: Layout<WindowId> = Layout::default();
+        layout.apply(LayoutOp::AddOutput {
+            id: out_a,
+            logical_rect: LogicalRect::new(0.0, 0.0, 1920.0, 1080.0),
+            scale: OutputScale::new(1.0),
+        });
+
+        // Populate workspaces 1, 2, 3, 5, and 10, then switch active focus to workspace 4 (`. . . 4 . .`).
+        for num in [1_u8, 2, 3, 5, 10] {
+            let ws_id = layout.ensure_workspace_target(&WorkspaceTarget::Number(num));
+            let win = win_arena.insert(());
+            layout.apply(LayoutOp::InsertTiled {
+                window: win,
+                info: ElementInfo::default(),
+                target_ws: Some(ws_id),
+            });
+        }
+        layout.apply(LayoutOp::SwitchWorkspace {
+            output: Some(out_a),
+            index: 4,
+        });
+
+        let snaps = compute_ext_workspace_snapshots(&layout, |_| false);
+        let names: Vec<&str> = snaps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["1", "2", "3", "4", "5", "10"]);
+
+        let ids: Vec<&str> = snaps.iter().map(|s| s.stable_id.as_str()).collect();
+        assert_eq!(ids, vec!["01", "02", "03", "04", "05", "10"]);
+
+        for (snap, expected_num) in snaps.iter().zip([1_u32, 2, 3, 4, 5, 10]) {
+            assert_eq!(snap.coords, encode_workspace_coordinates(&[expected_num]));
+            assert_eq!(
+                snap.state.contains(ExtWorkspaceState::Active),
+                expected_num == 4
+            );
+        }
+
+        // Switching away from empty workspace 4 to workspace 2 removes 4 automatically.
+        layout.apply(LayoutOp::SwitchWorkspace {
+            output: Some(out_a),
+            index: 2,
+        });
+        let snaps_after = compute_ext_workspace_snapshots(&layout, |_| false);
+        let names_after: Vec<&str> = snaps_after.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names_after, vec!["1", "2", "3", "5", "10"]);
     }
 }

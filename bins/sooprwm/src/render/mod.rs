@@ -41,7 +41,7 @@ use smithay::{
             update_surface_primary_scanout_output, with_surfaces_surface_tree,
         },
     },
-    input::pointer::{CursorImageAttributes, CursorImageStatus},
+    input::pointer::{CursorIcon, CursorImageAttributes, CursorImageStatus},
     reexports::{
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         wayland_server::{Client, Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
@@ -61,7 +61,7 @@ use smithay::{
         },
     },
 };
-use soopr_config::{BlurConfig, ShadowConfig};
+use soopr_config::{BlurConfig, ShadowConfig, truncate_match_subject};
 use soopr_core::{
     animation::{ThemeAnimPalette, WindowAnimTrack},
     geometry::{LogicalRect, OutputScale, snap_border_width},
@@ -81,9 +81,9 @@ use crate::{
     },
     render::{
         blur::{
-            BlurHaloDamageElement, BlurMaskSurfaceInfo, CachedBlurElementIds, LiveBlurElement,
-            PyramidGpuHandles, XrayBlurElement, XrayRebuildPolicy, clamp_blur_passes,
-            expand_live_blur_damage_in_scene, expand_live_blur_damage_in_smallvec,
+            BlurMaskSurfaceInfo, CachedBlurElementIds, LiveBlurElement, PyramidGpuHandles,
+            XrayBlurElement, XrayRebuildPolicy, clamp_blur_passes, compute_blur_expand_radius_phys,
+            outset_rect_clamped,
         },
         border::{BorderElement, BorderParams},
         rounded::{
@@ -106,7 +106,6 @@ smithay::backend::renderer::element::render_elements! {
     Shadow = ShadowElement,
     XrayBlur = XrayBlurElement,
     LiveBlur = LiveBlurElement,
-    BlurHalo = BlurHaloDamageElement,
     Texture = TextureRenderElement<R::TextureId>,
     Memory = MemoryRenderBufferRenderElement<R>,
     Solid = SolidColorRenderElement,
@@ -123,7 +122,6 @@ impl<R: Renderer> std::fmt::Debug for SooprRenderElement<R> {
             Self::Shadow(el) => f.debug_tuple("Shadow").field(el).finish(),
             Self::XrayBlur(el) => f.debug_tuple("XrayBlur").field(el).finish(),
             Self::LiveBlur(el) => f.debug_tuple("LiveBlur").field(el).finish(),
-            Self::BlurHalo(el) => f.debug_tuple("BlurHalo").field(el).finish(),
             Self::Texture(el) => f.debug_tuple("Texture").field(el).finish(),
             Self::Memory(el) => f.debug_tuple("Memory").field(el).finish(),
             Self::Solid(el) => f.debug_tuple("Solid").field(el).finish(),
@@ -265,60 +263,18 @@ pub fn build_output_render_elements(
 ) -> DirectScanoutSceneState {
     // Temporarily move the pre-allocated scratch Vec out of `OutputRuntime` so the generic builder
     // can populate it in-place without reallocating.
-    let Some((mut scratch, scale, out_geo, mode_size)) = core.outputs.get_mut(output_id).map(|rt| {
-        let mode_sz = rt
-            .output
-            .current_mode()
-            .map_or_else(|| Size::from((1920, 1080)), |m| m.size);
-        let out_phys_sz = rt.output.current_transform().transform_size(mode_sz);
-        (
-            std::mem::take(&mut rt.render_elements_scratch),
-            Scale::from(rt.output.current_scale().fractional_scale()),
-            Rectangle::from_size(out_phys_sz),
-            mode_sz,
-        )
-    }) else {
+    let Some(rt) = core.outputs.get_mut(output_id) else {
         return DirectScanoutSceneState::default();
     };
+    let mut scratch = std::mem::take(&mut rt.render_elements_scratch);
     scratch.clear();
 
     let mut sink = VecElementSink(&mut scratch);
-    let scene_state =
-        build_output_render_elements_generic(renderer, core, output_id, true, false, None, &mut sink);
-
-    let blur_cfg = core.config.decoration.blur.clone();
-    let (passes, fbo_depth) =
-        clamp_blur_passes(u32::from(blur_cfg.passes), mode_size.w, mode_size.h);
-    let has_live_blur = scratch
-        .iter()
-        .any(|elem| matches!(elem, SooprRenderElement::LiveBlur(_)));
+    let scene_state = build_output_render_elements_generic(
+        renderer, core, output_id, true, false, None, &mut sink,
+    );
 
     if let Some(out_rt) = core.outputs.get_mut(output_id) {
-        if has_live_blur {
-            expand_live_blur_damage_in_scene(
-                &mut out_rt.blur_state,
-                &mut scratch,
-                out_geo,
-                scale,
-                &blur_cfg,
-                passes,
-                fbo_depth,
-                |elem| match elem {
-                    SooprRenderElement::LiveBlur(lb) => {
-                        Some((lb.id.clone(), lb.phys_geometry))
-                    }
-                    _ => None,
-                },
-                |elem, expanded| {
-                    if let SooprRenderElement::LiveBlur(lb) = elem {
-                        lb.scissor_box_phys = expanded;
-                    }
-                },
-                SooprRenderElement::from,
-            );
-        } else {
-            out_rt.blur_state.clear_live_tracking();
-        }
         out_rt.render_elements_scratch = scratch;
     }
     scene_state
@@ -331,7 +287,7 @@ pub fn build_tty_output_render_elements<R>(
     renderer: &mut R,
     core: &mut CoreState,
     output_id: OutputId,
-    named_cursor_buffer: Option<&MemoryRenderBuffer>,
+    named_cursor_buffer: Option<&CursorBuffer>,
     out: &mut SmallVec<[SooprRenderElement<R>; 64]>,
 ) -> DirectScanoutSceneState
 where
@@ -340,7 +296,7 @@ where
 {
     out.clear();
     let mut sink = SmallVecElementSink(out);
-    let scene_state = build_output_render_elements_generic(
+    build_output_render_elements_generic(
         renderer,
         core,
         output_id,
@@ -348,52 +304,7 @@ where
         false,
         named_cursor_buffer,
         &mut sink,
-    );
-
-    let has_live_blur = out
-        .iter()
-        .any(|elem| matches!(elem, SooprRenderElement::LiveBlur(_)));
-    let blur_cfg = core.config.decoration.blur.clone();
-
-    if let Some(out_rt) = core.outputs.get_mut(output_id) {
-        if has_live_blur {
-            let mode_size = out_rt
-                .output
-                .current_mode()
-                .map_or_else(|| Size::from((1920, 1080)), |m| m.size);
-            let out_phys_sz = out_rt.output.current_transform().transform_size(mode_size);
-            let out_geo = Rectangle::from_size(out_phys_sz);
-            let scale = Scale::from(out_rt.output.current_scale().fractional_scale());
-            let (passes, fbo_depth) =
-                clamp_blur_passes(u32::from(blur_cfg.passes), mode_size.w, mode_size.h);
-
-            expand_live_blur_damage_in_smallvec(
-                &mut out_rt.blur_state,
-                out,
-                out_geo,
-                scale,
-                &blur_cfg,
-                passes,
-                fbo_depth,
-                |elem| match elem {
-                    SooprRenderElement::LiveBlur(lb) => {
-                        Some((lb.id.clone(), lb.phys_geometry))
-                    }
-                    _ => None,
-                },
-                |elem, expanded| {
-                    if let SooprRenderElement::LiveBlur(lb) = elem {
-                        lb.scissor_box_phys = expanded;
-                    }
-                },
-                SooprRenderElement::from,
-            );
-        } else {
-            out_rt.blur_state.clear_live_tracking();
-        }
-    }
-
-    scene_state
+    )
 }
 
 /// Builds the front-to-back render element list for an offscreen/DMA-BUF screen capture pass
@@ -404,7 +315,7 @@ pub fn build_output_render_elements_for_capture<R>(
     core: &mut CoreState,
     output_id: OutputId,
     include_cursor: bool,
-    named_cursor_buffer: Option<&MemoryRenderBuffer>,
+    named_cursor_buffer: Option<&CursorBuffer>,
     out: &mut Vec<SooprRenderElement<R>>,
 ) where
     R: GlesRenderBackend,
@@ -486,13 +397,25 @@ struct SceneRenderCtx {
     pyramid: Option<Arc<PyramidGpuHandles>>,
 }
 
+impl SceneRenderCtx {
+    // Report every sampled pixel to Smithay, including the filter footprint.
+    fn capture_bounds(&self, rect: Rectangle<i32, Physical>) -> Rectangle<i32, Physical> {
+        let radius = compute_blur_expand_radius_phys(
+            self.blur_cfg.offset,
+            self.blur_fbo_depth,
+            self.frac_scale,
+        );
+        outset_rect_clamped(rect, radius, self.output_phys_geo)
+    }
+}
+
 fn build_output_render_elements_generic<R>(
     renderer: &mut R,
     core: &mut CoreState,
     output_id: OutputId,
     include_cursor: bool,
     for_capture: bool,
-    named_cursor_buffer: Option<&MemoryRenderBuffer>,
+    named_cursor_buffer: Option<&CursorBuffer>,
     sink: &mut impl ElementSink<SooprRenderElement<R>>,
 ) -> DirectScanoutSceneState
 where
@@ -628,8 +551,8 @@ where
                         (pointer_loc - output_loc).to_physical_precise_round(scale);
                     if let Ok(mem_elem) = MemoryRenderBufferRenderElement::from_buffer(
                         renderer,
-                        cursor_phys.to_f64(),
-                        cursor_buf,
+                        (cursor_phys - cursor_buf.hotspot).to_f64(),
+                        &cursor_buf.buffer,
                         Some(1.0),
                         None,
                         None,
@@ -657,8 +580,7 @@ where
         if let Some(ref lock_surf) = out_rt.lock_surface
             && surface_has_committed_buffer(lock_surf.wl_surface())
         {
-            let popups: Vec<_> =
-                PopupManager::popups_for_surface(lock_surf.wl_surface()).collect();
+            let popups: Vec<_> = PopupManager::popups_for_surface(lock_surf.wl_surface()).collect();
             for (popup, popup_rel_loc) in popups.into_iter().rev() {
                 if !popup.alive() {
                     continue;
@@ -691,8 +613,10 @@ where
             sink.extend(lock_elems);
         }
 
-        let log_sz: Size<i32, Logical> =
-            output_phys_size.to_f64().to_logical(frac_scale).to_i32_ceil();
+        let log_sz: Size<i32, Logical> = output_phys_size
+            .to_f64()
+            .to_logical(frac_scale)
+            .to_i32_ceil();
         let bg_w = log_sz.w.max(1);
         let bg_h = log_sz.h.max(1);
         out_rt
@@ -899,9 +823,10 @@ where
     {
         let dim_w = (mon.logical_rect.width.round() as i32).max(1);
         let dim_h = (mon.logical_rect.height.round() as i32).max(1);
-        out_rt
-            .special_dim_buffer
-            .update(Size::from((dim_w, dim_h)), [0.0, 0.0, 0.0, current_dim_alpha]);
+        out_rt.special_dim_buffer.update(
+            Size::from((dim_w, dim_h)),
+            [0.0, 0.0, 0.0, current_dim_alpha],
+        );
         let dim_elem = SolidColorRenderElement::from_buffer(
             &out_rt.special_dim_buffer,
             Point::<i32, Physical>::from((0, 0)),
@@ -1031,9 +956,7 @@ where
         );
     }
 
-    if !for_capture
-        && let Some(rt) = core.outputs.get_mut(output_id)
-    {
+    if !for_capture && let Some(rt) = core.outputs.get_mut(output_id) {
         rt.has_active_animations = any_anim_active;
     }
 
@@ -1078,7 +1001,8 @@ fn push_layer_list_elements<R>(
                 layer_loc.x + f64::from(popup_rel_loc.x - popup_geo.loc.x),
                 layer_loc.y + f64::from(popup_rel_loc.y - popup_geo.loc.y),
             ));
-            let popup_phys: Point<i32, Physical> = popup_logical.to_physical_precise_round(ctx.scale);
+            let popup_phys: Point<i32, Physical> =
+                popup_logical.to_physical_precise_round(ctx.scale);
             let popup_elems: Vec<WaylandSurfaceRenderElement<R>> =
                 render_elements_from_surface_tree(
                     renderer,
@@ -1126,7 +1050,7 @@ fn push_layer_list_elements<R>(
         }
         let layer_loc = local_loc.to_f64();
         let layer_phys: Point<i32, Physical> = layer_loc.to_physical_precise_round(ctx.scale);
-        let dyn_layer = rules.evaluate_layer(layer.namespace());
+        let dyn_layer = rules.evaluate_layer(truncate_match_subject(layer.namespace()));
 
         if is_background_layer
             && let Some(tex_elem) = render_element_from_fast_shm_layer::<R::TextureId>(
@@ -1249,13 +1173,19 @@ fn push_layer_list_elements<R>(
         };
         let layer_phys_bounds = Rectangle::<f64, Logical>::new(
             (eff_rect_local.x, eff_rect_local.y).into(),
-            (eff_rect_local.width.max(1.0), eff_rect_local.height.max(1.0)).into(),
+            (
+                eff_rect_local.width.max(1.0),
+                eff_rect_local.height.max(1.0),
+            )
+                .into(),
         )
         .to_physical_precise_round::<_, i32>(ctx.scale);
 
         let bg_bounds = Rectangle::new((0, 0).into(), eff_size);
         let corner_radius_phys = (corner_radius * ctx.frac_scale).max(0.0) as f32;
-        if let Some(rects) = resolve_surface_blur_region(layer.wl_surface(), bg_bounds) {
+        if !matches!(dyn_layer.blur, Some(BlurMode::Xray | BlurMode::None))
+            && let Some(rects) = resolve_surface_blur_region(layer.wl_surface(), bg_bounds)
+        {
             push_blur_regions_for_rects(
                 &rects,
                 &mut tracked.blur_ids,
@@ -1467,7 +1397,10 @@ where
             1.0
         };
         let (bs, be) = if win.is_urgent {
-            (ctx.sampled_theme.urgent_border, ctx.sampled_theme.urgent_border)
+            (
+                ctx.sampled_theme.urgent_border,
+                ctx.sampled_theme.urgent_border,
+            )
         } else if let Some(c) = dyn_rule.border_color {
             (c, c)
         } else if item.is_focused {
@@ -1476,9 +1409,15 @@ where
                 ctx.sampled_theme.active_border_end,
             )
         } else {
-            (ctx.sampled_theme.inactive_border, ctx.sampled_theme.inactive_border)
+            (
+                ctx.sampled_theme.inactive_border,
+                ctx.sampled_theme.inactive_border,
+            )
         };
-        anim_tracks.insert(win_id, WindowAnimTrack::settled(item.render_rect, base_op, bs, be));
+        anim_tracks.insert(
+            win_id,
+            WindowAnimTrack::settled(item.render_rect, base_op, bs, be),
+        );
     }
 
     let track = anim_tracks.get_mut(win_id)?;
@@ -1617,8 +1556,8 @@ where
     let vis = window_visuals.get_mut(win_id)?;
 
     let root_el_opt = raw_elems.iter().find(|e| e.id() == &root_id);
-    let root_is_opaque = root_el_opt
-        .is_some_and(|el| surface_element_is_fully_opaque(el, ctx.scale, final_alpha));
+    let root_is_opaque =
+        root_el_opt.is_some_and(|el| surface_element_is_fully_opaque(el, ctx.scale, final_alpha));
     let has_csd_crop = root_el_opt.is_some_and(|root_el| {
         win_geo_rect.is_some_and(|g| g.loc != (0, 0).into() || g.size != root_el.view().dst)
     });
@@ -1651,10 +1590,11 @@ where
             final_alpha,
             ctx.frac_scale,
         );
-        out.push(SooprRenderElement::from(
-            vis.border
-                .build_element(&ctx.ctx_id, &sh.border, b_params),
-        ));
+        out.push(SooprRenderElement::from(vis.border.build_element(
+            &ctx.ctx_id,
+            &sh.border,
+            b_params,
+        )));
     }
 
     // 2. Surface tree (single-pass SDF rounded-corner & CSD-crop via `clipped_surface.frag`).
@@ -1704,11 +1644,9 @@ where
                 clip_local,
             )));
         } else if needs_rescale {
-            out.push(SooprRenderElement::from(RescaleRenderElement::from_element(
-                el,
-                surf_phys,
-                (eff_sx, eff_sy),
-            )));
+            out.push(SooprRenderElement::from(
+                RescaleRenderElement::from_element(el, surf_phys, (eff_sx, eff_sy)),
+            ));
         } else {
             out.push(SooprRenderElement::from(el));
         }
@@ -1752,7 +1690,10 @@ where
     }
 
     // 4. Analytic 4-sample `erf()` drop shadow (`shadow.frag`, zero FBOs).
-    if ctx.shadow_cfg.enabled && !dyn_rule.no_shadow && let Some(ref sh) = ctx.shaders {
+    if ctx.shadow_cfg.enabled
+        && !dyn_rule.no_shadow
+        && let Some(ref sh) = ctx.shaders
+    {
         let s_params = ShadowParams::compute(
             local_rect,
             scaled_radius,
@@ -1762,9 +1703,11 @@ where
             final_alpha,
             ctx.frac_scale,
         );
-        out.push(SooprRenderElement::from(
-            vis.shadow.build_element(&ctx.ctx_id, &sh.shadow, s_params),
-        ));
+        out.push(SooprRenderElement::from(vis.shadow.build_element(
+            &ctx.ctx_id,
+            &sh.shadow,
+            s_params,
+        )));
     }
 
     None
@@ -1819,26 +1762,24 @@ fn push_full_box_blur<R>(
         return;
     };
 
-    let eff_mode = match mode {
-        BlurMode::None => return,
-        BlurMode::Live => BlurMode::Live,
-        BlurMode::Xray => match ctx.xray_policy {
-            XrayRebuildPolicy::FallbackLive => BlurMode::Live,
-            XrayRebuildPolicy::Disable => return,
-            XrayRebuildPolicy::RebuildNow | XrayRebuildPolicy::SkipThrottled => BlurMode::Xray,
-        },
-    };
-
     let alpha_bits = ((alpha.clamp(0.0, 1.0) * 1000.0).round() as u32) << 16;
     let state_key = (corner_radius_phys.round() as u32) ^ alpha_bits;
     let mask_input = mask_with_commit.into();
 
-    match eff_mode {
+    let mask_commit = mask_input.as_ref().map(|m| match m {
+        MaskInput::CommitOnly(c) => *c,
+        MaskInput::WithSurface(_, c) => *c,
+    });
+    let mask_surface = mask_input.and_then(|m| match m {
+        MaskInput::CommitOnly(_) => None,
+        MaskInput::WithSurface(info, _) => Some(info),
+    });
+    match mode {
         BlurMode::Xray => {
-            if !ctx.xray_available {
+            if !ctx.xray_available || ctx.xray_policy == XrayRebuildPolicy::Disable {
                 return;
             }
-            let (id, commit) = blur_ids.xray_id_and_commit(ctx.xray_commit, state_key);
+            let (id, commit) = blur_ids.xray_id_and_commit(ctx.xray_commit, mask_commit, state_key);
             out.push(SooprRenderElement::from(XrayBlurElement {
                 id,
                 commit,
@@ -1847,25 +1788,19 @@ fn push_full_box_blur<R>(
                 clip_size_phys: phys_rect.size,
                 corner_radius_phys,
                 alpha,
+                mask: mask_surface,
                 pyramid: Arc::clone(pyramid),
                 programs: Arc::clone(&sh.kawase_raw),
             }));
         }
         BlurMode::Live => {
-            let mask_commit = mask_input.as_ref().map(|m| match m {
-                MaskInput::CommitOnly(c) => *c,
-                MaskInput::WithSurface(_, c) => *c,
-            });
-            let mask_surface = mask_input.and_then(|m| match m {
-                MaskInput::CommitOnly(_) => None,
-                MaskInput::WithSurface(info, _) => Some(info),
-            });
-            let (id, commit) = blur_ids.live_id_and_commit(0, state_key, mask_commit);
+            let (id, commit) =
+                blur_ids.live_id_and_commit(0, state_key, mask_commit, clipped_phys, &ctx.blur_cfg);
             out.push(SooprRenderElement::from(LiveBlurElement {
                 id,
                 commit,
                 phys_geometry: clipped_phys,
-                scissor_box_phys: clipped_phys,
+                capture_bounds: ctx.capture_bounds(clipped_phys),
                 clip_origin_phys: phys_rect.loc,
                 clip_size_phys: phys_rect.size,
                 corner_radius_phys,
@@ -1956,7 +1891,11 @@ fn push_blur_regions_for_rects<R>(
             && (bounded.loc.y - surface_phys_bounds.loc.y).abs() <= 2
             && (bounded.size.w - surface_phys_bounds.size.w).abs() <= 2
             && (bounded.size.h - surface_phys_bounds.size.h).abs() <= 2;
-        let eff_r = if is_full_window { corner_radius_phys } else { 0.0 };
+        let eff_r = if is_full_window {
+            corner_radius_phys
+        } else {
+            0.0
+        };
         let clip_orig = if is_full_window {
             surface_phys_bounds.loc
         } else {
@@ -1969,12 +1908,13 @@ fn push_blur_regions_for_rects<R>(
         };
 
         let state_key = (eff_r.round() as u32) ^ alpha_bits;
-        let (id, commit) = blur_ids.live_id_and_commit(idx, state_key, mask_commit);
+        let (id, commit) =
+            blur_ids.live_id_and_commit(idx, state_key, mask_commit, bounded, &ctx.blur_cfg);
         out.push(SooprRenderElement::from(LiveBlurElement {
             id,
             commit,
             phys_geometry: bounded,
-            scissor_box_phys: bounded,
+            capture_bounds: ctx.capture_bounds(bounded),
             clip_origin_phys: clip_orig,
             clip_size_phys: clip_sz,
             corner_radius_phys: eff_r,
@@ -2041,11 +1981,10 @@ fn push_closing_windows_for_workspace<R>(
         )
         .to_physical_precise_round::<_, i32>(ctx.scale);
 
-        let buf_log = closing
-            .snapshot
-            .texture
-            .size()
-            .to_logical(closing.snapshot.buffer_scale, closing.snapshot.buffer_transform);
+        let buf_log = closing.snapshot.texture.size().to_logical(
+            closing.snapshot.buffer_scale,
+            closing.snapshot.buffer_transform,
+        );
 
         let uniforms = compute_clipped_surface_uniforms(
             closing.snapshot.geo_size_logical,
@@ -2491,13 +2430,135 @@ pub fn drain_surface_tree_callbacks_dual(root: &WlSurface, now_ms: u32) {
     });
 }
 
-/// Synthesizes a crisp hardware-plane pointer arrow `MemoryRenderBuffer` (`Argb8888`, `scale = 1`)
-/// at physical pixel size clamped to `16..=64` so `DrmCompositor` copies it directly into the
-/// hardware cursor BO even on fractional-scaled outputs (`1.25x`, `1.5x`, `2.0x`).
+#[derive(Clone, Debug)]
+pub struct CursorBuffer {
+    pub buffer: MemoryRenderBuffer,
+    pub hotspot: Point<i32, Physical>,
+}
+
+#[derive(Default, Debug)]
+pub struct CursorCache {
+    // XCURSOR_THEME is fixed for the session. Polarity selects the Catppuccin variant.
+    buffers: std::cell::RefCell<AHashMap<CursorKey, CursorBuffer>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CursorKey {
+    dark: bool,
+    icon: CursorIcon,
+    scale_milli: u32,
+}
+
+fn named_icon(status: &CursorImageStatus) -> Option<CursorIcon> {
+    match status {
+        CursorImageStatus::Named(icon) => Some(*icon),
+        CursorImageStatus::Surface(_) | CursorImageStatus::Hidden => None,
+    }
+}
+
+impl CursorCache {
+    pub fn resolve(
+        &self,
+        status: &CursorImageStatus,
+        scale: f64,
+        dark: bool,
+        default: Option<&CursorBuffer>,
+    ) -> Option<CursorBuffer> {
+        let icon = named_icon(status)?;
+        if icon == CursorIcon::Default
+            && let Some(buffer) = default
+        {
+            return Some(buffer.clone());
+        }
+        let key = CursorKey {
+            dark,
+            icon,
+            scale_milli: (scale.clamp(0.5, 4.0) * 1000.0).round() as u32,
+        };
+        let mut buffers = self.buffers.try_borrow_mut().ok()?;
+        Some(
+            buffers
+                .entry(key)
+                .or_insert_with(|| create_cursor_buffer(scale, dark, icon))
+                .clone(),
+        )
+    }
+}
+
+fn cursor_names(icon: &CursorIcon) -> impl Iterator<Item = &str> {
+    std::iter::once(icon.name()).chain(icon.alt_names().iter().copied())
+}
+
+fn themed_cursor(size: u32, is_dark: bool, icon: CursorIcon) -> Option<CursorBuffer> {
+    let name = std::env::var("XCURSOR_THEME").unwrap_or_default();
+    let name = if matches!(
+        name.as_str(),
+        "" | "catppuccin-mocha-light-cursors" | "catppuccin-latte-dark-cursors"
+    ) {
+        if is_dark {
+            "catppuccin-mocha-light-cursors"
+        } else {
+            "catppuccin-latte-dark-cursors"
+        }
+    } else {
+        &name
+    };
+    let theme = xcursor::CursorTheme::load(name);
+    let user =
+        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share/icons"));
+    let path = cursor_names(&icon)
+        .chain(["default", "left_ptr"])
+        .find_map(|alias| {
+            theme.load_icon(alias).or_else(|| {
+                user.iter()
+                    .map(std::path::PathBuf::as_path)
+                    .chain([std::path::Path::new("/usr/share/icons")])
+                    .map(|base| base.join(name).join("cursors").join(alias))
+                    .find(|path| path.is_file())
+            })
+        })?;
+    let images = xcursor::parser::parse_xcursor(&std::fs::read(path).ok()?)?;
+    let image = images
+        .into_iter()
+        .filter(|i| {
+            (1..=64).contains(&i.width)
+                && (1..=64).contains(&i.height)
+                && i.xhot < i.width
+                && i.yhot < i.height
+        })
+        .min_by_key(|i| i.size.abs_diff(size))?;
+    // Xcursor stores little-endian premultiplied ARGB in file order.
+    Some(CursorBuffer {
+        buffer: MemoryRenderBuffer::from_slice(
+            &image.pixels_rgba,
+            Fourcc::Argb8888,
+            (image.width as i32, image.height as i32),
+            1,
+            Transform::Normal,
+            None,
+        ),
+        hotspot: (image.xhot as i32, image.yhot as i32).into(),
+    })
+}
+
+pub fn create_default_cursor_buffer(scale: f64, is_dark: bool) -> CursorBuffer {
+    create_cursor_buffer(scale, is_dark, CursorIcon::Default)
+}
+
+/// Resolve once per output scale. Keep the built-in arrow for minimal systems.
 #[must_use]
-pub fn create_default_cursor_buffer(scale: f64) -> MemoryRenderBuffer {
-    let safe_scale = scale.clamp(1.0, 2.5);
-    let dim = ((24.0 * safe_scale).round() as i32).clamp(24, 64);
+fn create_cursor_buffer(scale: f64, is_dark: bool, icon: CursorIcon) -> CursorBuffer {
+    let size = std::env::var("XCURSOR_SIZE")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(24);
+    let dim = (f64::from(size) * scale.clamp(1.0, 2.5))
+        .round()
+        .clamp(8.0, 64.0) as i32;
+    if let Some(cursor) = themed_cursor(dim as u32, is_dark, icon) {
+        return cursor;
+    }
     let len = usize::try_from(dim.saturating_mul(dim).saturating_mul(4)).unwrap_or(24 * 24 * 4);
     let mut pixels = vec![0_u8; len];
 
@@ -2525,7 +2586,8 @@ pub fn create_default_cursor_buffer(scale: f64) -> MemoryRenderBuffer {
                 || (in_head && ((fx - fy * 0.68).abs() < 1.35 || (fy - max_h * 0.78).abs() < 1.35))
                 || (in_tail
                     && ((fy - max_h).abs() < 1.35
-                        || (fx - ((fy - max_h * 0.52) * 0.45 + f64::from(dim) * 0.14)).abs() < 1.25
+                        || (fx - ((fy - max_h * 0.52) * 0.45 + f64::from(dim) * 0.14)).abs()
+                            < 1.25
                         || (fx - ((fy - max_h * 0.52) * 0.45 + f64::from(dim) * 0.28)).abs()
                             < 1.25));
 
@@ -2543,14 +2605,17 @@ pub fn create_default_cursor_buffer(scale: f64) -> MemoryRenderBuffer {
         }
     }
 
-    MemoryRenderBuffer::from_slice(
-        &pixels,
-        Fourcc::Argb8888,
-        (dim, dim),
-        1,
-        Transform::Normal,
-        None,
-    )
+    CursorBuffer {
+        hotspot: Point::default(),
+        buffer: MemoryRenderBuffer::from_slice(
+            &pixels,
+            Fourcc::Argb8888,
+            (dim, dim),
+            1,
+            Transform::Normal,
+            None,
+        ),
+    }
 }
 
 /// Default presentation feedback flags when no hardware clock metadata is present.
@@ -2591,3 +2656,49 @@ pub fn init_output_scratch() -> (
     reason = "Type alias reserved for multi-output damage diagnostics"
 )]
 pub type OutputRenderRef<'a> = &'a OutputRuntime;
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::{CursorIcon, CursorImageStatus, WlSurface, cursor_names, named_icon};
+    use smithay::reexports::wayland_server::{
+        Client, DataInit, Dispatch, Display, DisplayHandle, protocol::wl_surface,
+    };
+    struct TestServer;
+    impl Dispatch<WlSurface, ()> for TestServer {
+        fn request(
+            _: &mut Self,
+            _: &Client,
+            _: &WlSurface,
+            _: wl_surface::Request,
+            _: &(),
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, Self>,
+        ) {
+        }
+    }
+
+    #[test]
+    fn cursor_names_and_client_surfaces() -> Result<(), String> {
+        for (icon, alias) in [
+            (CursorIcon::Pointer, "hand2"),
+            (CursorIcon::Text, "xterm"),
+            (CursorIcon::EwResize, "ew-resize"),
+            (CursorIcon::NwseResize, "nwse-resize"),
+        ] {
+            assert!(cursor_names(&icon).any(|name| name == alias), "{alias}");
+            assert_eq!(named_icon(&CursorImageStatus::Named(icon)), Some(icon));
+        }
+        let display = Display::<TestServer>::new().map_err(|e| e.to_string())?;
+        let mut handle = display.handle();
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+        let client = handle
+            .insert_client(socket, std::sync::Arc::new(()))
+            .map_err(|e| e.to_string())?;
+        let surface = client
+            .create_resource::<WlSurface, _, TestServer>(&handle, 1, ())
+            .map_err(|e| e.to_string())?;
+        assert_eq!(named_icon(&CursorImageStatus::Surface(surface)), None);
+        assert_eq!(named_icon(&CursorImageStatus::Hidden), None);
+        Ok(())
+    }
+}

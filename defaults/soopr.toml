@@ -1,0 +1,712 @@
+# ==============================================================================
+# soopr.toml — Portable Out-of-the-Box Configuration for sooprwm v0.1.0
+# ==============================================================================
+# Hot-reloaded atomically on save (safe with Vim/Neovim/Helix atomic rename).
+# Optional modular splits (max depth 4):
+# include = ["monitors.toml"]
+
+background_color = [0.118, 0.118, 0.180, 1.0]
+
+[general]
+layout = "dwindle"
+gaps_in = 5.0
+gaps_out = 10.0
+border_width = 2.0
+border_angle_deg = 45.0
+vrr = "on-demand"
+workspace_auto_back_and_forth = false
+
+[dwindle]
+smart_split = true
+preserve_split = true
+default_split_ratio = 0.50
+
+[decoration]
+corner_radius = 10.0
+dim_special = 0.25
+
+[decoration.shadow]
+enabled = true
+radius = 18.0
+spread = 2.0
+offset = [0.0, 4.0]
+opacity_active = 0.45
+opacity_inactive = 0.22
+
+[decoration.blur]
+enabled = true
+default_window_mode = "xray"
+passes = 3
+offset = 3.0
+noise = 0.02
+saturation = 1.35
+xray_animated_policy = "throttle-30fps"
+
+[animations]
+enabled = true
+
+[animations.curves]
+snappy = [0.05, 0.90, 0.10, 1.00]
+smooth = [0.25, 1.00, 0.50, 1.00]
+overshoot = [0.05, 0.90, 0.10, 1.08]
+
+[animations.window_open]
+curve = "overshoot"
+duration_ms = 220
+style = "popin-85"
+
+[animations.window_close]
+curve = "snappy"
+duration_ms = 160
+style = "popin-90"
+
+[animations.window_move]
+curve = "snappy"
+duration_ms = 200
+
+[animations.workspace]
+curve = "smooth"
+duration_ms = 240
+style = "slide"
+
+[animations.fade]
+curve = "smooth"
+duration_ms = 150
+
+[input]
+kb_layout = "us"
+kb_variant = ""
+kb_model = ""
+kb_options = ""
+repeat_delay_ms = 220
+repeat_rate_hz = 35
+follow_mouse = "hover"
+natural_scroll_touchpad = true
+tap_to_click = true
+accel_profile = "adaptive"
+
+# ------------------------------------------------------------------------------
+# Native Perceptual Theming (`sooprtheme`)
+# ------------------------------------------------------------------------------
+[theme]
+presets = ["rose-pine", "catppuccin-mocha", "catppuccin-latte"]
+bar_polarity = "theme"
+
+# ------------------------------------------------------------------------------
+# Session Autostart (launched non-blocking with WAYLAND_DISPLAY & SOOPR_SOCKET)
+# ------------------------------------------------------------------------------
+[autostart]
+commands = [
+    ["sooprtheme", "daemon", "--no-initial-sync"],
+    ["sh", "-c", '''
+: "${WAYLAND_DISPLAY:?missing Wayland display}" "${XDG_RUNTIME_DIR:?missing runtime directory}"
+start_wallpaper() {
+    client=$1
+    shift
+    command -v "$client" >/dev/null 2>&1 && command -v "$client-daemon" >/dev/null 2>&1 || return 1
+    if [ "$client" = awww ]; then
+        awww-daemon "$@" --no-cache &
+    else
+        swww-daemon "$@" &
+    fi
+    i=0
+    while [ "$i" -lt 40 ]; do
+        if outputs=$("$client" query "$@" 2>/dev/null) && [ -n "$outputs" ]; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    return 1
+}
+start_wallpaper awww --namespace wallpaper || start_wallpaper swww || {
+    echo "No wallpaper daemon ready on $WAYLAND_DISPLAY" >&2
+    exit 1
+}
+exec sooprtheme wallpaper
+'''],
+    ["waybar"],
+    ["swaync"],
+    ["hypridle"],
+    ["sh", "-c", "command -v cliphist >/dev/null 2>&1 && wl-paste --type text --watch cliphist store"],
+    ["sh", "-c", "command -v cliphist >/dev/null 2>&1 && wl-paste --type image --watch cliphist store"],
+]
+
+# ------------------------------------------------------------------------------
+# Window & Layer Rules
+# ------------------------------------------------------------------------------
+[[window_rule]]
+match_app_id = "^soopr-wallpaper-picker$"
+float = true
+center = true
+size = [740, 480]
+rounding = 18.0
+
+[[window_rule]]
+match_app_id = "^(kitty|foot|Alacritty|org\\.wezfurlong\\.wezterm)$"
+opacity = { active = 0.94, inactive = 0.88 }
+blur = "xray"
+
+[[window_rule]]
+match_app_id = "^(org\\.pulseaudio\\.pavucontrol|nm-connection-editor|blueman-manager|xdg-desktop-portal-gtk)$"
+float = true
+center = true
+size = [860.0, 580.0]
+blur = "live"
+
+[[window_rule]]
+match_title = "^(Picture-in-Picture|Open File|Save File|Save As)$"
+float = true
+center = true
+
+# Adaptive full-width top bar: its wallpaper-driven scrim alpha can drop to 0.07, so the
+# blur mask threshold must stay below that and the bar keeps square edges.
+[[layer_rule]]
+match_namespace = "^waybar$"
+blur = "live"
+ignore_alpha = 0.02
+geometry_corner_radius = 0.0
+
+# SwayNC Control Center + floating notifications: transparent surface regions are masked out
+# by `ignore_alpha`, so only the rounded glassmorphic cards receive live blur.
+[[layer_rule]]
+match_namespace = "^(swaync-control-center|swaync-notification-window)$"
+blur = "live"
+ignore_alpha = 0.20
+geometry_corner_radius = 18.0
+
+[[layer_rule]]
+match_namespace = "^(rofi|launcher)$"
+blur = "live"
+ignore_alpha = 0.15
+geometry_corner_radius = 16.0
+
+[[layer_rule]]
+match_namespace = "^(fuzzel|notifications|mako)$"
+blur = "live"
+ignore_alpha = 0.20
+geometry_corner_radius = 10.0
+
+# ------------------------------------------------------------------------------
+# Keybindings — Launchers & Core Applications
+# ------------------------------------------------------------------------------
+[[bind]]
+mods = ["SUPER"]
+key = "t"
+action = "spawn_terminal"
+
+[[bind]]
+mods = ["SUPER"]
+key = "Return"
+action = "spawn_terminal"
+
+[[bind]]
+mods = ["SUPER"]
+key = "KP_Enter"
+action = "spawn_terminal"
+
+[[bind]]
+mods = ["SUPER"]
+key = "a"
+action = { spawn = ["sh", "-c", "pkill -x rofi || pkill -x fuzzel || rofi -show drun || fuzzel"] }
+
+[[bind]]
+mods = ["SUPER"]
+key = "d"
+action = { spawn = ["sh", "-c", "pkill -x fuzzel || pkill -x rofi || fuzzel || rofi -show drun"] }
+
+[[bind]]
+mods = ["SUPER"]
+key = "Tab"
+action = { spawn = ["sh", "-c", "rofi -show window || fuzzel"] }
+
+[[bind]]
+mods = ["SUPER"]
+key = "e"
+action = { spawn = ["sh", "-c", "thunar || nautilus || dolphin || kitty -e yazi || kitty"] }
+
+[[bind]]
+mods = ["SUPER"]
+key = "b"
+action = { spawn = ["sh", "-c", "firefox || chromium || xdg-open https://archlinux.org"] }
+
+[[bind]]
+mods = ["SUPER"]
+key = "c"
+action = { spawn = ["sh", "-c", "code || codium || zeditor || kitty -e nvim"] }
+
+[[bind]]
+mods = ["CTRL", "SHIFT"]
+key = "Escape"
+action = { spawn = ["sh", "-c", "kitty -e btop || kitty -e htop"] }
+
+# ------------------------------------------------------------------------------
+# Keybindings — Window & Session Management
+# ------------------------------------------------------------------------------
+[[bind]]
+mods = ["SUPER"]
+key = "q"
+action = "close_active"
+
+[[bind]]
+mods = ["ALT"]
+key = "F4"
+action = "close_active"
+
+[[bind]]
+mods = ["SUPER"]
+key = "w"
+action = "toggle_floating"
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "Space"
+action = "toggle_floating"
+
+[[bind]]
+mods = ["SUPER"]
+key = "f"
+action = "toggle_fullscreen"
+
+[[bind]]
+mods = ["SHIFT"]
+key = "F11"
+action = "toggle_fullscreen"
+
+[[bind]]
+mods = ["SUPER"]
+key = "l"
+action = { spawn = ["hyprlock"] }
+
+[[bind]]
+mods = ["SUPER", "CTRL"]
+key = "b"
+action = { spawn = ["sh", "-c", "pkill -x waybar || waybar"] }
+
+[[bind]]
+mods = ["SUPER"]
+key = "n"
+action = { spawn = ["swaync-client", "-t", "-sw"] }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "r"
+action = "reload_config"
+
+[[bind]]
+mods = ["SUPER"]
+key = "Delete"
+action = "exit"
+
+# ------------------------------------------------------------------------------
+# Keybindings — Clipboard, Screenshots & Live Perceptual Theming
+# ------------------------------------------------------------------------------
+[[bind]]
+mods = ["SUPER"]
+key = "v"
+action = { spawn = ["sh", "-c", "cliphist list | (rofi -dmenu -p Clipboard || fuzzel --dmenu) | cliphist decode | wl-copy"] }
+
+[[bind]]
+mods = ["SUPER"]
+key = "p"
+action = { spawn = ["sh", "-c", "dir=\"${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots\"; mkdir -p \"$dir\"; file=\"$dir/snap-$(date +%Y%m%d-%H%M%S).png\"; grim -g \"$(slurp)\" \"$file\" && wl-copy < \"$file\" && notify-send 'Screenshot saved' \"$file\""] }
+
+[[bind]]
+mods = []
+key = "Print"
+action = { spawn = ["sh", "-c", "dir=\"${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots\"; mkdir -p \"$dir\"; file=\"$dir/full-$(date +%Y%m%d-%H%M%S).png\"; grim \"$file\" && wl-copy < \"$file\" && notify-send 'Fullscreen captured' \"$file\""] }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "p"
+action = { spawn = ["hyprpicker", "-a"] }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "t"
+action = { spawn = ["sh", "-c", "preset=$(sooprtheme presets | (rofi -dmenu -p 'soopr theme' || fuzzel --dmenu)) && [ -n \"$preset\" ] && sooprtheme set \"$preset\""] }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "w"
+action = { spawn = ["sooprtheme", "cycle", "--wallpaper"] }
+
+[[bind]]
+mods = ["SUPER", "CTRL"]
+key = "w"
+action = { spawn = ["soopr-wallpaper-picker"] }
+
+# ------------------------------------------------------------------------------
+# Keybindings — Directional Focus & Window Swap (Arrow Keys + Vim hjkl)
+# ------------------------------------------------------------------------------
+[[bind]]
+mods = ["SUPER"]
+key = "Left"
+action = { focus = "left" }
+
+[[bind]]
+mods = ["SUPER"]
+key = "Right"
+action = { focus = "right" }
+
+[[bind]]
+mods = ["SUPER"]
+key = "Up"
+action = { focus = "up" }
+
+[[bind]]
+mods = ["SUPER"]
+key = "Down"
+action = { focus = "down" }
+
+[[bind]]
+mods = ["SUPER"]
+key = "h"
+action = { focus = "left" }
+
+[[bind]]
+mods = ["SUPER"]
+key = "l"
+action = { focus = "right" }
+
+[[bind]]
+mods = ["SUPER"]
+key = "k"
+action = { focus = "up" }
+
+[[bind]]
+mods = ["SUPER"]
+key = "j"
+action = { focus = "down" }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "h"
+action = { swap = "left" }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "l"
+action = { swap = "right" }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "k"
+action = { swap = "up" }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "j"
+action = { swap = "down" }
+
+[[bind]]
+mods = ["SUPER", "CTRL", "SHIFT"]
+key = "Left"
+action = { swap = "left" }
+
+[[bind]]
+mods = ["SUPER", "CTRL", "SHIFT"]
+key = "Right"
+action = { swap = "right" }
+
+[[bind]]
+mods = ["SUPER", "CTRL", "SHIFT"]
+key = "Up"
+action = { swap = "up" }
+
+[[bind]]
+mods = ["SUPER", "CTRL", "SHIFT"]
+key = "Down"
+action = { swap = "down" }
+
+# ------------------------------------------------------------------------------
+# Keybindings — Workspaces 1..10 & Scratchpad
+# ------------------------------------------------------------------------------
+[[bind]]
+mods = ["SUPER"]
+key = "1"
+action = { workspace = 1 }
+
+[[bind]]
+mods = ["SUPER"]
+key = "2"
+action = { workspace = 2 }
+
+[[bind]]
+mods = ["SUPER"]
+key = "3"
+action = { workspace = 3 }
+
+[[bind]]
+mods = ["SUPER"]
+key = "4"
+action = { workspace = 4 }
+
+[[bind]]
+mods = ["SUPER"]
+key = "5"
+action = { workspace = 5 }
+
+[[bind]]
+mods = ["SUPER"]
+key = "6"
+action = { workspace = 6 }
+
+[[bind]]
+mods = ["SUPER"]
+key = "7"
+action = { workspace = 7 }
+
+[[bind]]
+mods = ["SUPER"]
+key = "8"
+action = { workspace = 8 }
+
+[[bind]]
+mods = ["SUPER"]
+key = "9"
+action = { workspace = 9 }
+
+[[bind]]
+mods = ["SUPER"]
+key = "0"
+action = { workspace = 10 }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "1"
+action = { move_to_workspace = 1 }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "2"
+action = { move_to_workspace = 2 }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "3"
+action = { move_to_workspace = 3 }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "4"
+action = { move_to_workspace = 4 }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "5"
+action = { move_to_workspace = 5 }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "6"
+action = { move_to_workspace = 6 }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "7"
+action = { move_to_workspace = 7 }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "8"
+action = { move_to_workspace = 8 }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "9"
+action = { move_to_workspace = 9 }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "0"
+action = { move_to_workspace = 10 }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "1"
+action = { move_to_workspace_silent = 1 }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "2"
+action = { move_to_workspace_silent = 2 }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "3"
+action = { move_to_workspace_silent = 3 }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "4"
+action = { move_to_workspace_silent = 4 }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "5"
+action = { move_to_workspace_silent = 5 }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "6"
+action = { move_to_workspace_silent = 6 }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "7"
+action = { move_to_workspace_silent = 7 }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "8"
+action = { move_to_workspace_silent = 8 }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "9"
+action = { move_to_workspace_silent = 9 }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "0"
+action = { move_to_workspace_silent = 10 }
+
+[[bind]]
+mods = ["SUPER"]
+key = "s"
+action = { toggle_special = "scratch" }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "s"
+action = { move_to_special = "scratch" }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "s"
+action = { move_to_special_silent = "scratch" }
+
+# ------------------------------------------------------------------------------
+# Repeatable Keybindings (`[[binde]]`) — Split & Floating Resize
+# ------------------------------------------------------------------------------
+[[binde]]
+mods = ["SUPER", "SHIFT"]
+key = "Left"
+action = { resize = [-30.0, 0.0] }
+
+[[binde]]
+mods = ["SUPER", "SHIFT"]
+key = "Right"
+action = { resize = [30.0, 0.0] }
+
+[[binde]]
+mods = ["SUPER", "SHIFT"]
+key = "Up"
+action = { resize = [0.0, -30.0] }
+
+[[binde]]
+mods = ["SUPER", "SHIFT"]
+key = "Down"
+action = { resize = [0.0, 30.0] }
+
+[[binde]]
+mods = ["SUPER", "CTRL"]
+key = "h"
+action = { resize = [-30.0, 0.0] }
+
+[[binde]]
+mods = ["SUPER", "CTRL"]
+key = "l"
+action = { resize = [30.0, 0.0] }
+
+[[binde]]
+mods = ["SUPER", "CTRL"]
+key = "k"
+action = { resize = [0.0, -30.0] }
+
+[[binde]]
+mods = ["SUPER", "CTRL"]
+key = "j"
+action = { resize = [0.0, 30.0] }
+
+# ------------------------------------------------------------------------------
+# Lock-Safe Hardware Controls (`[[bindl]]` — active even during hyprlock)
+# ------------------------------------------------------------------------------
+[[bindl]]
+mods = []
+key = "XF86AudioMute"
+action = { spawn = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"] }
+
+[[bindl]]
+mods = []
+key = "F10"
+action = { spawn = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"] }
+
+[[bindl]]
+mods = []
+key = "XF86AudioMicMute"
+action = { spawn = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"] }
+
+[[bindl]]
+mods = []
+key = "XF86AudioLowerVolume"
+action = { spawn = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"] }
+
+[[bindl]]
+mods = []
+key = "F11"
+action = { spawn = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"] }
+
+[[bindl]]
+mods = []
+key = "XF86AudioRaiseVolume"
+action = { spawn = ["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%+"] }
+
+[[bindl]]
+mods = []
+key = "F12"
+action = { spawn = ["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%+"] }
+
+[[bindl]]
+mods = []
+key = "XF86AudioPlay"
+action = { spawn = ["playerctl", "play-pause"] }
+
+[[bindl]]
+mods = []
+key = "XF86AudioPause"
+action = { spawn = ["playerctl", "play-pause"] }
+
+[[bindl]]
+mods = []
+key = "XF86AudioNext"
+action = { spawn = ["playerctl", "next"] }
+
+[[bindl]]
+mods = []
+key = "XF86AudioPrev"
+action = { spawn = ["playerctl", "previous"] }
+
+[[bindl]]
+mods = []
+key = "XF86MonBrightnessUp"
+action = { spawn = ["brightnessctl", "set", "5%+"] }
+
+[[bindl]]
+mods = []
+key = "XF86MonBrightnessDown"
+action = { spawn = ["brightnessctl", "set", "5%-"] }
+
+# ------------------------------------------------------------------------------
+# Interactive Pointer Grabs (`[[bindm]]`)
+# ------------------------------------------------------------------------------
+[[bindm]]
+mods = ["SUPER"]
+button = "left"
+action = "move_window"
+
+[[bindm]]
+mods = ["SUPER"]
+button = "right"
+action = "resize_window"

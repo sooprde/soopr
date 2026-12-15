@@ -2504,6 +2504,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "soopr-config",
  "soopr-ipc",
 ]
 
@@ -2512,6 +2513,7 @@ name = "sooprtheme"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "image",
  "libc",
  "notify-debouncer-full",
  "rustix 1.1.6",
@@ -2548,6 +2550,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracy-client",
+ "xcursor",
  "zbus",
 ]
 

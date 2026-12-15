@@ -19,29 +19,34 @@ use crate::{
     ThemeError, ThemePolarity,
     contrast::{RgbColor, shift_oklch_lightness},
     default_user_config_root,
+    extract::{BAR_BG_ALPHA_LIGHT_MAX, BAR_BG_ALPHA_LIGHT_MIN, BAR_BG_ALPHA_MAX, BAR_BG_ALPHA_MIN},
     palette::SemanticPalette,
 };
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const BUILTIN_WAYBAR_J2: &str = include_str!("../../../assets/templates/waybar.css.j2");
+const BUILTIN_SWAYNC_J2: &str = include_str!("../../../assets/templates/swaync.css.j2");
 const BUILTIN_FUZZEL_J2: &str = include_str!("../../../assets/templates/fuzzel.ini.j2");
 const BUILTIN_ROFI_J2: &str = include_str!("../../../assets/templates/rofi.rasi.j2");
 const BUILTIN_KITTY_J2: &str = include_str!("../../../assets/templates/kitty.conf.j2");
 const BUILTIN_MAKO_J2: &str = include_str!("../../../assets/templates/mako.conf.j2");
-const BUILTIN_GTK_J2: &str = include_str!("../../../assets/templates/gtk.css.j2");
+const BUILTIN_GTK3_J2: &str = include_str!("../../../assets/templates/gtk3.css.j2");
+const BUILTIN_GTK4_J2: &str = include_str!("../../../assets/templates/gtk4.css.j2");
 
 const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
     ("waybar.css.j2", BUILTIN_WAYBAR_J2),
+    ("swaync.css.j2", BUILTIN_SWAYNC_J2),
     ("fuzzel.ini.j2", BUILTIN_FUZZEL_J2),
     ("rofi.rasi.j2", BUILTIN_ROFI_J2),
     ("kitty.conf.j2", BUILTIN_KITTY_J2),
     ("mako.conf.j2", BUILTIN_MAKO_J2),
-    ("gtk.css.j2", BUILTIN_GTK_J2),
+    ("gtk3.css.j2", BUILTIN_GTK3_J2),
+    ("gtk4.css.j2", BUILTIN_GTK4_J2),
 ];
 
 /// Rich `minijinja` color object exposing `.hex`, `.hex_strip`, `.rgb`, and `.rgb_csv` while also
-/// rendering directly as `#rrggbb` when piped through `lighten(...)` / `darken(...)`.
+/// rendering directly as `#rrggbb` when piped through `alpha(...)`, `hex_rgba(...)`, `lighten(...)`, or `darken(...)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TemplateColor(pub RgbColor);
 
@@ -97,7 +102,11 @@ fn extract_rgb_from_value(val: &Value) -> Result<RgbColor, JinjaError> {
 }
 
 fn format_alpha_clean(alpha: f64) -> String {
-    let clamped = alpha.clamp(0.0, 1.0);
+    let clamped = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let fixed = format!("{clamped:.4}");
     let trimmed = fixed.trim_end_matches('0');
     if trimmed.ends_with('.') {
@@ -113,6 +122,16 @@ fn filter_alpha(val: Value, alpha: f64) -> Result<String, JinjaError> {
     Ok(format!("rgba({}, {}, {}, {})", rgb.r, rgb.g, rgb.b, a_str))
 }
 
+fn filter_hex_rgba(val: Value, alpha: f64) -> Result<String, JinjaError> {
+    let rgb = extract_rgb_from_value(&val)?;
+    let clamped = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    Ok(rgb.hex_rgba(clamped as f32))
+}
+
 fn filter_lighten(val: Value, delta: f64) -> Result<Value, JinjaError> {
     let rgb = extract_rgb_from_value(&val)?;
     let shifted = shift_oklch_lightness(rgb, (delta as f32).abs());
@@ -126,30 +145,54 @@ fn filter_darken(val: Value, delta: f64) -> Result<Value, JinjaError> {
 }
 
 /// Builds a `minijinja` `3.1.0` environment with `AutoEscape::None` explicitly enforced and
-/// `alpha`, `lighten`, and `darken` perceptual color filters registered (`03_THEME_SPEC.md` §3.1).
+/// `alpha`, `hex_rgba`, `lighten`, and `darken` perceptual color filters registered (`03_THEME_SPEC.md` §3.1).
 #[must_use]
 pub fn create_template_environment() -> Environment<'static> {
     let mut env = Environment::new();
     env.set_auto_escape_callback(|_| AutoEscape::None);
     env.add_filter("alpha", filter_alpha);
+    env.add_filter("hex_rgba", filter_hex_rgba);
     env.add_filter("lighten", filter_lighten);
     env.add_filter("darken", filter_darken);
     env
 }
 
-/// Builds the full `colors` dictionary (`24` semantic tokens + `16` `ansi0..15` tokens) for `minijinja`.
+/// Builds the full template context (`colors` role-tiered tokens + `ansi0..15`, `is_dark` / `is_light`,
+/// bidirectional `bar_bg` / `bar_fg`, Control Center glass tokens, and GPU border endpoints).
 #[must_use]
 pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path>) -> Value {
     let mut colors_map = BTreeMap::<String, Value>::new();
-    for (name, rgb) in palette.colors.named_tokens() {
+    for (name, rgb) in palette.colors.extended_named_tokens() {
         colors_map.insert(name.to_owned(), Value::from_object(TemplateColor(rgb)));
+    }
+    for (alias, rgb) in [
+        ("crust", palette.colors.bg_crust),
+        ("mantle", palette.colors.bg_mantle),
+        ("base", palette.colors.bg_base),
+        ("surface0", palette.colors.bg_surface0),
+        ("surface1", palette.colors.bg_surface1),
+        ("surface2", palette.colors.bg_surface2),
+        ("text", palette.colors.fg_primary),
+        ("subtext", palette.colors.fg_secondary),
+        ("muted", palette.colors.fg_muted),
+        ("accent", palette.colors.accent_primary),
+        ("error", palette.colors.status_error),
+        ("warning", palette.colors.status_warn),
+        ("success", palette.colors.status_ok),
+        ("info", palette.colors.status_info),
+    ] {
+        colors_map.insert(alias.to_owned(), Value::from_object(TemplateColor(rgb)));
     }
     for (name, rgb) in palette.ansi.named_tokens() {
         colors_map.insert(name.to_owned(), Value::from_object(TemplateColor(rgb)));
     }
 
     let is_dark = palette.polarity == ThemePolarity::Dark;
+    let is_light = !is_dark;
     let polarity_str = if is_dark { "dark" } else { "light" };
+    let eff_bar_pol = palette.effective_bar_polarity();
+    let bar_is_dark = eff_bar_pol == ThemePolarity::Dark;
+
     let wallpaper_str = wallpaper
         .map(|p| p.to_string_lossy().into_owned())
         .or_else(|| palette.wallpapers.first().cloned())
@@ -162,11 +205,82 @@ pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path
         cursor_size => palette.gtk.cursor_size,
     };
 
+    let (alpha_min, alpha_max) = match eff_bar_pol {
+        ThemePolarity::Dark => (BAR_BG_ALPHA_MIN, BAR_BG_ALPHA_MAX),
+        ThemePolarity::Light => (BAR_BG_ALPHA_LIGHT_MIN, BAR_BG_ALPHA_LIGHT_MAX),
+    };
+    let raw_bar_alpha = if palette.bar_bg_alpha.is_finite() && palette.bar_bg_alpha > 0.0 {
+        palette.bar_bg_alpha.clamp(alpha_min, alpha_max)
+    } else {
+        SemanticPalette::default_bar_bg_alpha_for_polarity(eff_bar_pol)
+    };
+    let bar_alpha_rounded = (f64::from(raw_bar_alpha) * 10_000.0).round() / 10_000.0;
+    let bar_alpha_str = format_alpha_clean(bar_alpha_rounded);
+    let bar_bg_rgb = palette.effective_bar_bg_rgb();
+    let bar_fg_rgb = palette.effective_bar_fg_rgb();
+    let bar_bg_rgba = format!(
+        "rgba({}, {}, {}, {})",
+        bar_bg_rgb.r, bar_bg_rgb.g, bar_bg_rgb.b, bar_alpha_str
+    );
+
+    let cc_alpha_raw = if palette.glass.cc_bg_alpha.is_finite() && palette.glass.cc_bg_alpha > 0.0 {
+        palette.glass.cc_bg_alpha.clamp(0.0, 1.0)
+    } else if is_dark {
+        0.82
+    } else {
+        0.88
+    };
+    let cc_alpha_rounded = (f64::from(cc_alpha_raw) * 10_000.0).round() / 10_000.0;
+    let cc_alpha_str = format_alpha_clean(cc_alpha_rounded);
+    let cc_bg_rgb = palette.glass.cc_bg;
+    let cc_bg_rgba = format!(
+        "rgba({}, {}, {}, {})",
+        cc_bg_rgb.r, cc_bg_rgb.g, cc_bg_rgb.b, cc_alpha_str
+    );
+
+    let cc_card_alpha_raw =
+        if palette.glass.cc_card_bg_alpha.is_finite() && palette.glass.cc_card_bg_alpha > 0.0 {
+            palette.glass.cc_card_bg_alpha.clamp(0.0, 1.0)
+        } else {
+            0.84
+        };
+    let cc_card_alpha_rounded = (f64::from(cc_card_alpha_raw) * 10_000.0).round() / 10_000.0;
+    let cc_card_alpha_str = format_alpha_clean(cc_card_alpha_rounded);
+    let cc_card_rgb = palette.glass.cc_card_bg;
+    let cc_card_rgba = format!(
+        "rgba({}, {}, {}, {})",
+        cc_card_rgb.r, cc_card_rgb.g, cc_card_rgb.b, cc_card_alpha_str
+    );
+
+    let borders_ctx = context! {
+        active_start => Value::from_object(TemplateColor(palette.borders.active_start)),
+        active_end => Value::from_object(TemplateColor(palette.borders.active_end)),
+        inactive_start => Value::from_object(TemplateColor(palette.borders.inactive_start)),
+        inactive_end => Value::from_object(TemplateColor(palette.borders.inactive_end)),
+        inactive_alpha => palette.borders.inactive_alpha,
+        angle_deg => palette.borders.angle_deg,
+    };
+
     context! {
         theme_name => &palette.name,
         polarity => polarity_str,
         is_dark => is_dark,
+        is_light => is_light,
+        bar_polarity => palette.bar_polarity.as_str(),
+        bar_is_dark => bar_is_dark,
         wallpaper => wallpaper_str,
+        top_luminance_y => palette.top_luminance_y,
+        bar_bg_alpha => bar_alpha_rounded,
+        bar_bg_base => Value::from_object(TemplateColor(bar_bg_rgb)),
+        bar_bg => bar_bg_rgba,
+        bar_fg => Value::from_object(TemplateColor(bar_fg_rgb)),
+        cc_bg_alpha => cc_alpha_rounded,
+        cc_bg_base => Value::from_object(TemplateColor(cc_bg_rgb)),
+        cc_bg => cc_bg_rgba,
+        cc_card_bg_alpha => cc_card_alpha_rounded,
+        cc_card_bg_base => Value::from_object(TemplateColor(cc_card_rgb)),
+        cc_card_bg => cc_card_rgba,
+        borders => borders_ctx,
         gtk => gtk_ctx,
         colors => colors_map,
     }
@@ -266,8 +380,8 @@ pub fn render_templates_to_cache(
         let entries = fs::read_dir(dir)
             .map_err(|e| ThemeError::Io(format!("read_dir `{}`: {e}", dir.display())))?;
         for entry_res in entries {
-            let entry =
-                entry_res.map_err(|e| ThemeError::Io(format!("dir entry `{}`: {e}", dir.display())))?;
+            let entry = entry_res
+                .map_err(|e| ThemeError::Io(format!("dir entry `{}`: {e}", dir.display())))?;
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -281,6 +395,14 @@ pub fn render_templates_to_cache(
             let content = fs::read_to_string(&path)
                 .map_err(|e| ThemeError::Io(format!("read `{}`: {e}", path.display())))?;
             templates.insert(fname.to_owned(), content);
+        }
+    }
+
+    // Clean up legacy monolithic `gtk.css` in cache if superseded by `gtk3.css` + `gtk4.css`.
+    if !templates.contains_key("gtk.css.j2") {
+        let legacy_gtk = output_dir.join("gtk.css");
+        if legacy_gtk.is_file() {
+            let _ = fs::remove_file(legacy_gtk);
         }
     }
 

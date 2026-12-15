@@ -1,10 +1,6 @@
 //! DRM/KMS Device Lifecycle, Hybrid-GPU `DmabufFeedback`, EDID, Hotplug & VBlank Engine (M4).
 
-use std::{
-    fs, io,
-    path::Path,
-    time::Duration,
-};
+use std::{fs, io, path::Path, time::Duration};
 
 use indexmap::IndexMap;
 use smallvec::SmallVec;
@@ -27,7 +23,6 @@ use smithay::{
         renderer::{
             ImportDma,
             damage::{Error as OutputDamageTrackerError, OutputDamageTracker},
-            element::memory::MemoryRenderBuffer,
             gles::GlesRenderer,
             multigpu::{GpuManager, MultiRenderer, gbm::GbmGlesBackend},
         },
@@ -80,8 +75,9 @@ use crate::{
     protocols::session::FAIL_CLOSED_LOCK_BACKDROP,
     render::{
         SooprRenderElement, SurfaceDmabufFeedback, blur::OutputBlurState,
-        build_tty_output_render_elements, create_default_cursor_buffer, fallback_presentation_flags,
-        flush_unblocked_clients, init_output_scratch, post_render_output, pre_repaint_output,
+        build_tty_output_render_elements, create_default_cursor_buffer,
+        fallback_presentation_flags, flush_unblocked_clients, init_output_scratch,
+        post_render_output, pre_repaint_output,
     },
     state::{OutputRuntime, State},
 };
@@ -129,12 +125,15 @@ pub type TtyDrmOutput = DrmOutput<
 pub struct DrmSurfaceData {
     pub output_id: OutputId,
     pub connector: connector::Handle,
-    #[expect(dead_code, reason = "Stored for diagnostics and hotplug mode validation")]
+    #[expect(
+        dead_code,
+        reason = "Stored for diagnostics and hotplug mode validation"
+    )]
     pub crtc: crtc::Handle,
     pub render_node: Option<DrmNode>,
     pub drm_output: TtyDrmOutput,
     pub dmabuf_feedback: Option<SurfaceDmabufFeedback>,
-    pub cursor_buffer: MemoryRenderBuffer,
+    pub cursor_buffer: crate::render::CursorBuffer,
     pub cursor_scale_milli: u32,
     pub vrr_active: bool,
     pub direct_scanout_active: bool,
@@ -289,7 +288,10 @@ pub fn compute_drm_mode_refresh_mhz(mode: &DrmMode) -> u32 {
 /// Selects the best mode index from `candidates` matching `selector`, falling back cleanly to the
 /// preferred/highest mode when an exact resolution is unavailable on the monitor.
 #[must_use]
-pub fn select_mode_index(candidates: &[ModeCandidate], selector: OutputModeSelector) -> Option<usize> {
+pub fn select_mode_index(
+    candidates: &[ModeCandidate],
+    selector: OutputModeSelector,
+) -> Option<usize> {
     if candidates.is_empty() {
         return None;
     }
@@ -364,7 +366,8 @@ pub fn add_drm_device(state: &mut State, node: DrmNode, path: &Path) -> Result<(
         let gbm = GbmDevice::new(drm_fd)
             .map_err(|err| format!("GbmDevice::new `{}` failed: {err}", path.display()))?;
 
-        let is_primary_target = prefer_render_node(node) == tty.render_gpu || tty.devices.is_empty();
+        let is_primary_target =
+            prefer_render_node(node) == tty.render_gpu || tty.devices.is_empty();
 
         let dev_render_node = {
             // SAFETY: `gbm` wraps a live DRM fd kept open for the lifetime of the device.
@@ -496,7 +499,11 @@ pub fn add_drm_device(state: &mut State, node: DrmNode, path: &Path) -> Result<(
     if !state.core.protocols.drm_lease_states.contains_key(&node) {
         match DrmLeaseState::new::<State>(&state.core.display_handle, &node) {
             Ok(lease_state) => {
-                state.core.protocols.drm_lease_states.insert(node, lease_state);
+                state
+                    .core
+                    .protocols
+                    .drm_lease_states
+                    .insert(node, lease_state);
             }
             Err(err) => {
                 tracing::debug!(
@@ -639,8 +646,11 @@ pub fn rescan_drm_device(state: &mut State, node: DrmNode) {
                     }
 
                     for (conn_info, crtc_opt) in fresh_res.connected {
-                        let already_live = crtc_opt
-                            .is_some_and(|c| dev.surfaces.get(&c).is_some_and(|s| s.connector == conn_info.handle()));
+                        let already_live = crtc_opt.is_some_and(|c| {
+                            dev.surfaces
+                                .get(&c)
+                                .is_some_and(|s| s.connector == conn_info.handle())
+                        });
                         if !already_live {
                             events.push(DrmScanEvent::Connected {
                                 connector: conn_info,
@@ -702,7 +712,11 @@ fn connector_connected(
     connector: &connector::Info,
     crtc: crtc::Handle,
 ) {
-    let output_name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
+    let output_name = format!(
+        "{}-{}",
+        connector.interface().as_str(),
+        connector.interface_id()
+    );
 
     // Read `non-desktop` property & EDID (`libdisplay-info`) from DRM connector.
     let (non_desktop, make, model, serial_number) = {
@@ -893,7 +907,8 @@ fn connector_connected(
         redraw_state: RedrawState::Idle,
         dpms_on: true,
         lock_surface: None,
-        lock_backdrop_buffer: smithay::backend::renderer::element::solid::SolidColorBuffer::default(),
+        lock_backdrop_buffer: smithay::backend::renderer::element::solid::SolidColorBuffer::default(
+        ),
         special_dim_buffer: smithay::backend::renderer::element::solid::SolidColorBuffer::default(),
         render_elements_scratch,
         windows_scratch,
@@ -906,7 +921,8 @@ fn connector_connected(
     });
 
     let scale_milli = (effective_scale * 1_000.0).round() as u32;
-    let cursor_buffer = create_default_cursor_buffer(effective_scale);
+    let cursor_buffer =
+        create_default_cursor_buffer(effective_scale, state.core.active_theme.is_dark);
 
     if let Backend::Tty(ref mut tty) = state.backend {
         if let Some(dev) = tty.devices.get_mut(&node) {
@@ -984,7 +1000,14 @@ fn connector_changed(
         return;
     };
 
-    apply_drm_mode_on_output(state, node, crtc, output_id, new_drm_mode, Some(connector.modes()));
+    apply_drm_mode_on_output(
+        state,
+        node,
+        crtc,
+        output_id,
+        new_drm_mode,
+        Some(connector.modes()),
+    );
 }
 
 fn connector_disconnected(
@@ -1051,9 +1074,13 @@ fn connector_disconnected(
         if let Backend::Tty(ref mut tty) = state.backend {
             let rnode = surf_render_node.unwrap_or(tty.render_gpu);
             if let Ok(mut renderer) = tty.gpus.single_renderer(&rnode) {
-                removed_rt.blur_state.destroy_with_renderer(renderer.as_mut());
+                removed_rt
+                    .blur_state
+                    .destroy_with_renderer(renderer.as_mut());
             } else if let Ok(mut renderer) = tty.gpus.single_renderer(&tty.render_gpu) {
-                removed_rt.blur_state.destroy_with_renderer(renderer.as_mut());
+                removed_rt
+                    .blur_state
+                    .destroy_with_renderer(renderer.as_mut());
             }
         }
         state.cleanup_layers_for_output(&removed_rt.output);
@@ -1061,7 +1088,10 @@ fn connector_disconnected(
         state.mark_output_presented_while_locked(output_id);
 
         let global = removed_rt.global;
-        state.core.display_handle.disable_global::<State>(global.clone());
+        state
+            .core
+            .display_handle
+            .disable_global::<State>(global.clone());
         if let Backend::Tty(ref mut tty) = state.backend {
             tty.pending_disabled_globals.push(global.clone());
         }
@@ -1091,7 +1121,10 @@ fn connector_disconnected(
     }
 
     // 4. Zero-output-safe layout removal (`Layout::remove_output` parks workspaces in `detached_workspaces`).
-    state.core.layout.apply(LayoutOp::RemoveOutput { id: output_id });
+    state
+        .core
+        .layout
+        .apply(LayoutOp::RemoveOutput { id: output_id });
 
     // 5. Purge renderer texture caches and restore explicit modifiers on remaining outputs.
     if let Backend::Tty(ref mut tty) = state.backend {
@@ -1172,7 +1205,8 @@ pub fn apply_tty_output_configs(state: &mut State) {
                 && surf.cursor_scale_milli != scale_milli
             {
                 surf.cursor_scale_milli = scale_milli;
-                surf.cursor_buffer = create_default_cursor_buffer(new_scale);
+                surf.cursor_buffer =
+                    create_default_cursor_buffer(new_scale, state.core.active_theme.is_dark);
             }
             let selector = cfg_entry
                 .parsed_mode()
@@ -1209,7 +1243,7 @@ fn apply_drm_mode_on_output(
     new_drm_mode: DrmMode,
     updated_modes: Option<&[DrmMode]>,
 ) {
-    let mode_changed = {
+    {
         let Backend::Tty(ref mut tty) = state.backend else {
             return;
         };
@@ -1220,32 +1254,27 @@ fn apply_drm_mode_on_output(
             return;
         };
         let current_drm_mode = surf.drm_output.with_compositor(|c| c.pending_mode());
-        if current_drm_mode == new_drm_mode {
-            false
-        } else {
+        if current_drm_mode != new_drm_mode {
             let target_rnode = surf.render_node.unwrap_or(tty.render_gpu);
             if let Ok(mut renderer) = tty.gpus.single_renderer(&target_rnode) {
                 let empty_elements: DrmOutputRenderElements<
                     TtyRenderer<'_>,
                     SooprRenderElement<TtyRenderer<'_>>,
                 > = DrmOutputRenderElements::default();
-                match dev.drm_output_manager.lock().use_mode(
+                if let Err(err) = dev.drm_output_manager.lock().use_mode(
                     &crtc,
                     new_drm_mode,
                     &mut renderer,
                     &empty_elements,
                 ) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        tracing::warn!(?node, ?crtc, error = %err, "Failed to switch KMS mode");
-                        false
-                    }
+                    tracing::warn!(?node, ?crtc, error = %err, "Failed to switch KMS mode");
+                    return;
                 }
             } else {
-                false
+                return;
             }
         }
-    };
+    }
 
     let wl_mode = WlMode::from(new_drm_mode);
     let maybe_update = state.core.outputs.get_mut(output_id).map(|out_rt| {
@@ -1258,10 +1287,7 @@ fn apply_drm_mode_on_output(
         out_rt
             .output
             .change_current_state(Some(wl_mode), None, None, None);
-        if mode_changed {
-            out_rt.damage_tracker = OutputDamageTracker::from_output(&out_rt.output);
-            out_rt.blur_state.mark_xray_dirty();
-        }
+
         (
             compute_output_logical_rect(&out_rt.output, wl_mode, frac),
             frac,
@@ -1292,11 +1318,9 @@ pub fn schedule_tty_redraw(state: &mut State, output_id: OutputId) {
         return;
     }
 
-    let should_arm_idle = state
-        .core
-        .outputs
-        .get_mut(output_id)
-        .is_some_and(|out_rt| out_rt.dpms_on && out_rt.redraw_state.queue_redraw(&state.core.loop_handle));
+    let should_arm_idle = state.core.outputs.get_mut(output_id).is_some_and(|out_rt| {
+        out_rt.dpms_on && out_rt.redraw_state.queue_redraw(&state.core.loop_handle)
+    });
 
     if should_arm_idle {
         state.core.loop_handle.insert_idle(move |state| {
@@ -1380,7 +1404,8 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
     let renderer_res = if render_gpu == target_rnode {
         tty.gpus.single_renderer(&render_gpu)
     } else {
-        tty.gpus.renderer(&render_gpu, &target_rnode, swapchain_format)
+        tty.gpus
+            .renderer(&render_gpu, &target_rnode, swapchain_format)
     };
 
     let mut renderer = match renderer_res {
@@ -1399,11 +1424,17 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
     };
 
     let mut elements: SmallVec<[SooprRenderElement<TtyRenderer<'_>>; 64]> = SmallVec::new();
+    let cursor = core.capture.cursors.resolve(
+        &core.cursor_status,
+        f64::from(surf.cursor_scale_milli) / 1000.0,
+        core.active_theme.is_dark,
+        Some(&surf.cursor_buffer),
+    );
     let scene_state = build_tty_output_render_elements(
         &mut renderer,
         core,
         output_id,
-        Some(&surf.cursor_buffer),
+        cursor.as_ref(),
         &mut elements,
     );
 
@@ -1421,12 +1452,14 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
 
     let frame_flags = frame_flags_for_scene(scene_state, disable_scanout);
 
-    let render_res = surf.drm_output.render_frame(
-        &mut renderer,
-        elements.as_slice(),
-        clear_color,
-        frame_flags,
-    );
+    if let Some(rt) = core.outputs.get_mut(output_id)
+        && std::mem::take(&mut rt.blur_state.full_damage_pending)
+    {
+        surf.drm_output.with_compositor(|c| c.reset_buffer_ages());
+    }
+    let render_res =
+        surf.drm_output
+            .render_frame(&mut renderer, elements.as_slice(), clear_color, frame_flags);
 
     let outcome = match render_res {
         Ok(frame_result) => {
@@ -1435,8 +1468,10 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
             {
                 let _ = primary_sc.sync.wait();
             }
-            let is_zero_copy_primary =
-                matches!(frame_result.primary_element, PrimaryPlaneElement::Element(_));
+            let is_zero_copy_primary = matches!(
+                frame_result.primary_element,
+                PrimaryPlaneElement::Element(_)
+            );
             observe_direct_scanout_transition(
                 &mut surf.direct_scanout_active,
                 is_zero_copy_primary,
@@ -1605,7 +1640,10 @@ fn handle_kms_submit_error(
             }
         }
         SwapBuffersError::ContextLost(inner) => {
-            if matches!(inner.downcast_ref::<DrmError>(), Some(DrmError::TestFailed(_))) {
+            if matches!(
+                inner.downcast_ref::<DrmError>(),
+                Some(DrmError::TestFailed(_))
+            ) {
                 tracing::warn!(
                     output = %out_name,
                     "KMS atomic test failed (likely post-VT-switch CRTC state mismatch); resetting DRM device state"

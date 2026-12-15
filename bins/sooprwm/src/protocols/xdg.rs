@@ -37,6 +37,7 @@ use smithay::{
         xdg_toplevel_tag::XdgToplevelTagHandler,
     },
 };
+use soopr_config::{truncate_match_subject, truncate_match_title};
 use soopr_core::{
     animation::{ClosingAnimTrack, CubicBezier, PopinStyle, WindowAnimTrack},
     geometry::{LogicalRect, ResizeEdge, SizeConstraints},
@@ -47,9 +48,7 @@ use soopr_core::{
 
 use crate::{
     input::KeyboardFocusTarget,
-    protocols::{
-        compositor::resolve_surface_blur_region, layer::main_layer_surface_logical_rect,
-    },
+    protocols::{compositor::resolve_surface_blur_region, layer::main_layer_surface_logical_rect},
     render::rounded::next_closing_element_id,
     state::{ClosingWindowVisual, State, WindowCore, WindowMode},
 };
@@ -111,10 +110,10 @@ impl XdgShellHandler for State {
                 .remove_toplevel(ft_handle);
         }
         let was_mapped = removed_win.as_ref().is_some_and(|w| w.is_mapped);
-        let (last_rect, last_mode, last_ws) = removed_win.map_or(
-            (LogicalRect::default(), WindowMode::Tiled, None),
-            |w| (w.render_rect, w.mode, w.workspace),
-        );
+        let (last_rect, last_mode, last_ws) = removed_win
+            .map_or((LogicalRect::default(), WindowMode::Tiled, None), |w| {
+                (w.render_rect, w.mode, w.workspace)
+            });
 
         self.cleanup_window_visuals_and_spawn_closing(
             win_id, was_mapped, last_rect, last_mode, last_ws,
@@ -151,7 +150,10 @@ impl XdgShellHandler for State {
                     ft.send_done();
                 }
             }
-            let dyn_rules = self.core.rules.evaluate_dynamic(&win.app_id, &win.title);
+            let dyn_rules = self.core.rules.evaluate_dynamic(
+                truncate_match_subject(&win.app_id),
+                truncate_match_title(&win.title),
+            );
             if dyn_rules == DynamicRuleOverrides::default() {
                 self.core.rule_overrides.remove(win_id);
             } else {
@@ -174,7 +176,10 @@ impl XdgShellHandler for State {
                     ft.send_done();
                 }
             }
-            let dyn_rules = self.core.rules.evaluate_dynamic(&win.app_id, &win.title);
+            let dyn_rules = self.core.rules.evaluate_dynamic(
+                truncate_match_subject(&win.app_id),
+                truncate_match_title(&win.title),
+            );
             if dyn_rules == DynamicRuleOverrides::default() {
                 self.core.rule_overrides.remove(win_id);
             } else {
@@ -700,7 +705,10 @@ impl State {
         match committed_state_size {
             Some(acked_size) => {
                 self.core.clock.sync_live();
-                let dyn_rules = self.core.rules.evaluate_dynamic(&app_id, &title);
+                let dyn_rules = self.core.rules.evaluate_dynamic(
+                    truncate_match_subject(&app_id),
+                    truncate_match_title(&title),
+                );
                 if dyn_rules == DynamicRuleOverrides::default() {
                     self.core.rule_overrides.remove(win_id);
                 } else {
@@ -756,7 +764,10 @@ impl State {
                         .new_toplevel::<Self>(title.clone(), app_id.clone());
                     ft_handle.user_data().insert_if_missing(|| win_id);
 
-                    let static_outcome = self.core.rules.evaluate_static(&app_id, &title);
+                    let static_outcome = self.core.rules.evaluate_static(
+                        truncate_match_subject(&app_id),
+                        truncate_match_title(&title),
+                    );
                     let target_ws = self.resolve_rule_target_workspace(
                         static_outcome.workspace.as_ref(),
                         static_outcome.monitor.as_deref(),
@@ -876,7 +887,10 @@ impl State {
                 }
 
                 if !toplevel.is_initial_configure_sent() {
-                    let static_outcome = self.core.rules.evaluate_static(&app_id, &title);
+                    let static_outcome = self.core.rules.evaluate_static(
+                        truncate_match_subject(&app_id),
+                        truncate_match_title(&title),
+                    );
                     let target_ws = self.resolve_rule_target_workspace(
                         static_outcome.workspace.as_ref(),
                         static_outcome.monitor.as_deref(),
@@ -1003,10 +1017,12 @@ impl State {
         let anims_cfg = &self.core.config.animations;
         let anims_enabled = anims_cfg.enabled;
         let open_dur = Duration::from_millis(u64::from(anims_cfg.window_open.duration_ms));
-        let open_curve = CubicBezier::from_name_or_map(&anims_cfg.window_open.curve, &anims_cfg.curves);
+        let open_curve =
+            CubicBezier::from_name_or_map(&anims_cfg.window_open.curve, &anims_cfg.curves);
         let open_style = PopinStyle::parse(anims_cfg.window_open.style.as_deref());
         let move_dur = Duration::from_millis(u64::from(anims_cfg.window_move.duration_ms));
-        let move_curve = CubicBezier::from_name_or_map(&anims_cfg.window_move.curve, &anims_cfg.curves);
+        let move_curve =
+            CubicBezier::from_name_or_map(&anims_cfg.window_move.curve, &anims_cfg.curves);
         let fade_dur = Duration::from_millis(u64::from(anims_cfg.fade.duration_ms));
         let fade_curve = CubicBezier::from_name_or_map(&anims_cfg.fade.curve, &anims_cfg.curves);
 

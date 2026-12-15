@@ -20,7 +20,11 @@ use crate::render::shaders::GlesRenderBackend;
 pub fn srgb_to_premultiplied_oklab(rgba: [f32; 4]) -> [f32; 4] {
     let [sr, sg, sb, sa] = rgba;
     let to_lin = |c: f32| -> f64 {
-        let clamped = f64::from(if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+        let clamped = f64::from(if c.is_finite() {
+            c.clamp(0.0, 1.0)
+        } else {
+            0.0
+        });
         if clamped <= 0.04045 {
             clamped / 12.92
         } else {
@@ -31,7 +35,11 @@ pub fn srgb_to_premultiplied_oklab(rgba: [f32; 4]) -> [f32; 4] {
     let r = to_lin(sr);
     let g = to_lin(sg);
     let b = to_lin(sb);
-    let alpha = if sa.is_finite() { sa.clamp(0.0, 1.0) } else { 1.0 };
+    let alpha = if sa.is_finite() {
+        sa.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
 
     let l = 0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b;
     let m = 0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b;
@@ -281,7 +289,15 @@ where
         cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
         R::with_gles_frame_damage(frame, dst, damage, |gf| {
-            RenderElement::<GlesRenderer>::draw(&self.0, gf, src, dst, damage, opaque_regions, cache)
+            RenderElement::<GlesRenderer>::draw(
+                &self.0,
+                gf,
+                src,
+                dst,
+                damage,
+                opaque_regions,
+                cache,
+            )
         })
     }
 
@@ -299,9 +315,15 @@ mod tests {
 
     fn oklab_to_srgb_cpu(lab: [f32; 3]) -> [f32; 3] {
         let [big_l, big_a, big_b] = lab;
-        let l_ = f64::from(big_l) + 0.396_337_777_4 * f64::from(big_a) + 0.215_803_757_3 * f64::from(big_b);
-        let m_ = f64::from(big_l) - 0.105_561_345_8 * f64::from(big_a) - 0.063_854_172_8 * f64::from(big_b);
-        let s_ = f64::from(big_l) - 0.089_484_177_5 * f64::from(big_a) - 1.291_485_548_0 * f64::from(big_b);
+        let l_ = f64::from(big_l)
+            + 0.396_337_777_4 * f64::from(big_a)
+            + 0.215_803_757_3 * f64::from(big_b);
+        let m_ = f64::from(big_l)
+            - 0.105_561_345_8 * f64::from(big_a)
+            - 0.063_854_172_8 * f64::from(big_b);
+        let s_ = f64::from(big_l)
+            - 0.089_484_177_5 * f64::from(big_a)
+            - 1.291_485_548_0 * f64::from(big_b);
 
         let l = l_ * l_ * l_;
         let m = m_ * m_ * m_;

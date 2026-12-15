@@ -192,7 +192,6 @@ fn handle_winit_event(state: &mut State, output_id: OutputId, event: WinitEvent)
                     None,
                 );
                 out_rt.output.set_preferred(mode);
-                out_rt.blur_state.mark_xray_dirty();
                 output_logical_rect(&out_rt.output, mode, effective_scale)
             });
 
@@ -396,6 +395,12 @@ fn build_render_and_submit(
                 out_rt.redraw_state = RedrawState::Idle;
                 return None;
             }
+        };
+        // Smithay falls back to full damage for age zero or insufficient history.
+        let age = if std::mem::take(&mut out_rt.blur_state.full_damage_pending) {
+            0
+        } else {
+            age
         };
         out_rt.damage_tracker.render_output(
             renderer,

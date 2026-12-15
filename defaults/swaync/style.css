@@ -1,0 +1,313 @@
+/* Default soopr macOS-style Control Center — imports live semantic tokens from sooprtheme */
+@import url("../../.cache/soopr/theme/swaync.css");
+
+* {
+    font-family: "Inter", "Noto Sans", "JetBrainsMono Nerd Font", sans-serif;
+    font-size: 12px;
+    text-shadow: none;
+}
+
+/* Transparent full-surface layer so only the rounded panel is visible (and blurred by sooprwm). */
+.blank-window,
+.floating-notifications,
+.floating-notifications.background {
+    background: transparent;
+}
+
+/* ---------------------------------------------------------------- Panel */
+/* SwayNC requests 600px even when empty. Paint only the packed widgets,
+   leaving the unused tail transparent to the compositor's alpha mask. */
+.control-center {
+    background: transparent;
+    color: @cc_fg;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+}
+
+.control-center .widgets > * {
+    background: @cc_panel_bg;
+    margin: 0;
+    border: none;
+    border-radius: 0;
+    padding: 6px 14px;
+}
+
+.control-center .widgets > .widget-buttons-grid {
+    border-radius: 18px 18px 0 0;
+    padding-top: 14px;
+}
+
+.control-center .widgets > .widget-notifications {
+    border-radius: 0 0 18px 18px;
+    padding-bottom: 10px;
+    min-height: 90px;
+}
+
+.control-center-list,
+.control-center-list-placeholder {
+    background: transparent;
+}
+
+.control-center-list-placeholder {
+    min-height: 90px;
+    color: @cc_fg_secondary;
+}
+
+/* Collapse the fixed 96px image and the GtkBox's 12px gap. */
+.control-center-list-placeholder > image {
+    opacity: 0;
+    margin: -48px 0;
+}
+
+.control-center-list-placeholder > label {
+    margin-top: -12px;
+    font-weight: 500;
+}
+
+/* Shared glassmorphic card treatment */
+.widget-buttons-grid > flowbox,
+.widget-backlight > box,
+.widget-volume > box,
+.widget-mpris > box {
+    background-color: @cc_card_bg;
+    color: @cc_fg;
+    border: 1px solid @cc_card_border;
+    border-radius: 16px;
+    margin: 0;
+    padding: 10px 12px;
+}
+
+/* ---------------------------------------------------------------- Quick toggles */
+.widget-buttons-grid > flowbox {
+    padding: 4px;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild {
+    padding: 3px;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button {
+    background-color: @cc_card_hover;
+    color: @cc_fg;
+    border: none;
+    border-radius: 12px;
+    min-height: 38px;
+    padding: 0 10px;
+    box-shadow: none;
+    transition: background-color 160ms ease, color 160ms ease;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button label {
+    font-weight: 600;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button:hover {
+    background-color: @cc_card_border;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button.toggle:checked,
+.widget-buttons-grid > flowbox > flowboxchild > button.active {
+    background-color: @cc_accent;
+    color: @cc_accent_fg;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button.toggle:checked:hover,
+.widget-buttons-grid > flowbox > flowboxchild > button.active:hover {
+    background-color: @cc_accent_hover;
+}
+
+/* ---------------------------------------------------------------- Display & Sound sliders */
+.widget-backlight label,
+.widget-volume label {
+    color: @cc_fg_secondary;
+    font-size: 15px;
+    margin-right: 8px;
+}
+
+.widget-backlight scale,
+.widget-volume scale {
+    padding: 0;
+    margin: 0;
+}
+
+.widget-backlight trough,
+.widget-volume trough {
+    background-color: @cc_slider_trough;
+    border: none;
+    border-radius: 12px;
+    min-height: 22px;
+}
+
+.widget-backlight highlight,
+.widget-volume highlight {
+    background-color: @cc_slider_fill;
+    border: none;
+    border-radius: 12px;
+}
+
+.widget-backlight slider,
+.widget-volume slider {
+    background-color: @cc_slider_knob;
+    border: 1px solid @cc_card_border;
+    border-radius: 50%;
+    min-width: 20px;
+    min-height: 20px;
+    margin: -1px;
+    box-shadow: 0 1px 4px @cc_shadow;
+}
+
+/* ---------------------------------------------------------------- Now Playing */
+.widget-mpris {
+    padding: 8px;
+}
+
+.widget-mpris > box > button {
+    background: transparent;
+    border: none;
+    color: @cc_fg_secondary;
+}
+
+.widget-mpris-player {
+    background: transparent;
+    padding: 4px;
+}
+
+.widget-mpris-album-art {
+    border-radius: 10px;
+    min-width: 56px;
+    min-height: 56px;
+    margin-right: 10px;
+}
+
+.widget-mpris-title {
+    color: @cc_fg;
+    font-weight: 700;
+    font-size: 13px;
+}
+
+.widget-mpris-subtitle {
+    color: @cc_fg_muted;
+    font-size: 11px;
+}
+
+.widget-mpris button {
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    color: @cc_fg;
+    padding: 4px 6px;
+    box-shadow: none;
+}
+
+.widget-mpris button:hover {
+    background-color: @cc_card_hover;
+}
+
+.widget-mpris button:disabled {
+    opacity: 0.35;
+}
+
+/* ---------------------------------------------------------------- Notifications header */
+.widget-title {
+    color: @cc_fg;
+    font-weight: 700;
+    font-size: 13px;
+    margin: 10px 8px 4px 8px;
+}
+
+.widget-title > button {
+    background-color: @cc_card_bg;
+    color: @cc_fg_secondary;
+    border: 1px solid @cc_card_border;
+    border-radius: 10px;
+    padding: 2px 10px;
+    box-shadow: none;
+}
+
+.widget-title > button:hover {
+    background-color: @cc_card_hover;
+    color: @cc_fg;
+}
+
+/* ---------------------------------------------------------------- Notification cards */
+.notification-row {
+    background: transparent;
+    outline: none;
+    margin: 3px 4px;
+}
+
+.notification-row:focus,
+.notification-row:hover {
+    background: transparent;
+}
+
+.notification-row .notification-background {
+    background: transparent;
+    padding: 0;
+}
+
+.notification-row .notification-background .notification {
+    background-color: @cc_card_bg;
+    color: @cc_fg;
+    border: 1px solid @cc_card_border;
+    border-radius: 16px;
+    padding: 8px;
+}
+
+.floating-notifications .notification-row .notification-background .notification {
+    background-color: @cc_panel_bg;
+    border-color: @cc_panel_border;
+    box-shadow: 0 8px 24px @cc_shadow;
+}
+
+.notification-row .notification-background .notification.critical {
+    border-color: @cc_urgent;
+}
+
+.notification-default-action,
+.notification-action {
+    background: transparent;
+    border: none;
+    border-radius: 12px;
+    color: @cc_fg;
+}
+
+.notification-default-action:hover,
+.notification-action:hover {
+    background-color: @cc_card_hover;
+}
+
+.notification-content .summary {
+    color: @cc_fg;
+    font-weight: 700;
+}
+
+.notification-content .body {
+    color: @cc_fg_secondary;
+}
+
+.notification-content .time {
+    color: @cc_fg_muted;
+    font-size: 11px;
+}
+
+.notification-content .image {
+    border-radius: 10px;
+}
+
+.close-button {
+    background-color: @cc_card_hover;
+    color: @cc_fg;
+    border: none;
+    border-radius: 50%;
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0;
+    margin: 6px;
+}
+
+.close-button:hover {
+    background-color: @cc_urgent;
+    color: @cc_accent_fg;
+}

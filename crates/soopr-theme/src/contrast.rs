@@ -39,6 +39,45 @@ impl FromStr for PolarityPolicy {
     }
 }
 
+/// Adaptive top-bar polarity policy (`"theme"` follows active theme polarity; `"dark"` forces dark scrim).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarPolarity {
+    #[default]
+    Theme,
+    Dark,
+}
+
+impl BarPolarity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Theme => "theme",
+            Self::Dark => "dark",
+        }
+    }
+
+    #[must_use]
+    pub const fn resolve(self, theme_polarity: ThemePolarity) -> ThemePolarity {
+        match self {
+            Self::Theme => theme_polarity,
+            Self::Dark => ThemePolarity::Dark,
+        }
+    }
+}
+
+impl FromStr for BarPolarity {
+    type Err = ThemeError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "theme" => Ok(Self::Theme),
+            "dark" => Ok(Self::Dark),
+            other => Err(ThemeError::InvalidBarPolarity(other.to_owned())),
+        }
+    }
+}
+
 /// Validated 8-bit nonlinear sRGB color token serialized canonically as `#rrggbb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RgbColor {
@@ -89,6 +128,18 @@ impl RgbColor {
         format!("{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
 
+    /// Formats 8-digit lowercase `rrggbbaa` without a leading `#` (used by `fuzzel.ini`).
+    #[must_use]
+    pub fn hex_rgba(self, alpha: f32) -> String {
+        let clamped = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let a_u8 = (clamped * 255.0).round() as u8;
+        format!("{:02x}{:02x}{:02x}{:02x}", self.r, self.g, self.b, a_u8)
+    }
+
     #[must_use]
     pub fn rgb_css(self) -> String {
         format!("rgb({}, {}, {})", self.r, self.g, self.b)
@@ -107,6 +158,27 @@ impl RgbColor {
             f32::from(self.b) / 255.0,
             alpha,
         ]
+    }
+
+    /// Porter-Duff `SrcOver` composition in nonlinear sRGB space (`c_out = alpha * self + (1 - alpha) * backdrop`).
+    #[must_use]
+    pub fn composite_over_srgb(self, alpha: f32, backdrop: Self) -> Self {
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let inv = 1.0 - a;
+        let r = (a * f32::from(self.r) + inv * f32::from(backdrop.r))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let g = (a * f32::from(self.g) + inv * f32::from(backdrop.g))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let b = (a * f32::from(self.b) + inv * f32::from(backdrop.b))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        Self::new(r, g, b)
     }
 
     #[must_use]
@@ -146,6 +218,34 @@ impl<'de> Deserialize<'de> for RgbColor {
     }
 }
 
+/// IEC 61966-2-1 linear light `[0.0, 1.0]` -> nonlinear sRGB `[0.0, 1.0]` transfer function.
+#[must_use]
+pub fn lin_to_srgb(lin: f32) -> f32 {
+    if !lin.is_finite() {
+        return 0.0;
+    }
+    let x = lin.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// IEC 61966-2-1 nonlinear sRGB `[0.0, 1.0]` -> linear light `[0.0, 1.0]` transfer function.
+#[must_use]
+pub fn srgb_to_lin(srgb: f32) -> f32 {
+    if !srgb.is_finite() {
+        return 0.0;
+    }
+    let c = srgb.clamp(0.0, 1.0);
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// Computes CIE relative luminance `Y = 0.2126 R_lin + 0.7152 G_lin + 0.0722 B_lin` in linear sRGB.
 #[must_use]
 pub fn cie_relative_luminance_lin(lin: LinSrgb<f32>) -> f32 {
@@ -156,6 +256,16 @@ pub fn cie_relative_luminance_lin(lin: LinSrgb<f32>) -> f32 {
 #[must_use]
 pub fn cie_relative_luminance(rgb: RgbColor) -> f32 {
     cie_relative_luminance_lin(rgb.to_lin_srgb())
+}
+
+/// Determines local background polarity (`Dark` when `Y < 0.28`, `Light` otherwise) for pairing `on_accent` / `selection_fg`.
+#[must_use]
+pub fn effective_polarity_for_bg(bg: RgbColor) -> ThemePolarity {
+    if cie_relative_luminance(bg) < 0.28 {
+        ThemePolarity::Dark
+    } else {
+        ThemePolarity::Light
+    }
 }
 
 /// Evaluates average linear relative luminance `Y` across packed RGB8 pixels (`128x128` thumbnail)
@@ -320,6 +430,63 @@ pub fn apca_contrast_lc(fg: RgbColor, bg: RgbColor) -> f32 {
     }
 }
 
+/// Role-tiered dual WCAG 2.2 + APCA-W3 perceptual contrast gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContrastTier {
+    /// Primary body & terminal text (`WCAG >= 4.5 && |APCA Lc| >= 75.0`).
+    BodyText,
+    /// Active UI labels, `on_accent`, and alert text (`WCAG >= 4.5 && |APCA Lc| >= 60.0`).
+    UiText,
+    /// Sub-fluent secondary / subtle text (`WCAG >= 4.5 && |APCA Lc| >= 45.0`).
+    SubFluent,
+    /// Muted / placeholder / spot text (`|APCA Lc| >= 30.0`, `WCAG >= 3.0` Dark or `>= 2.3` Light).
+    SpotMuted,
+    /// Graphical icons, sliders, dots, and window borders (`WCAG >= 3.0 && |APCA Lc| >= 45.0`).
+    Graphical,
+}
+
+impl ContrastTier {
+    /// Returns `(min_wcag, min_apca_abs)` for `self` under `polarity`.
+    #[must_use]
+    pub const fn thresholds(self, polarity: ThemePolarity) -> (f32, f32) {
+        match self {
+            Self::BodyText => (4.5, 75.0),
+            Self::UiText => (4.5, 60.0),
+            Self::SubFluent => (4.5, 45.0),
+            Self::SpotMuted => match polarity {
+                ThemePolarity::Dark => (3.0, 30.0),
+                ThemePolarity::Light => (2.3, 30.0),
+            },
+            Self::Graphical => (3.0, 45.0),
+        }
+    }
+
+    /// Checks whether `fg` over `bg` satisfies both WCAG 2.2 and APCA-W3 minimums for this tier.
+    #[must_use]
+    pub fn is_satisfied(self, fg: RgbColor, bg: RgbColor, polarity: ThemePolarity) -> bool {
+        let (min_wcag, min_apca_abs) = self.thresholds(polarity);
+        wcag_contrast_ratio(fg, bg) >= min_wcag && apca_contrast_lc(fg, bg).abs() >= min_apca_abs
+    }
+
+    /// Converts this role tier into a [`ContrastGate`] specification for the OKLCH solver.
+    #[must_use]
+    pub const fn to_gate(self, polarity: ThemePolarity) -> ContrastGate {
+        let (min_wcag, min_apca_abs) = self.thresholds(polarity);
+        let min_secondary_apca_abs = match self {
+            Self::BodyText | Self::UiText => 60.0,
+            Self::SubFluent => 45.0,
+            Self::SpotMuted | Self::Graphical => 30.0,
+        };
+        ContrastGate {
+            min_wcag,
+            min_apca_abs,
+            max_apca_abs: None,
+            min_secondary_apca_abs,
+        }
+    }
+}
+
 /// Dual WCAG 2.2 + APCA-W3 contrast gate specification (`03_THEME_SPEC.md` §2.2 Stage 6).
 #[derive(Debug, Clone, Copy)]
 pub struct ContrastGate {
@@ -339,20 +506,10 @@ impl ContrastGate {
     };
 
     /// Secondary UI text, icons, accents, and `ansi1..15` (`WCAG >= 4.5`, `|Lc| >= 60` across `bg_base` & `bg_surface0`).
-    pub const UI_AND_ANSI: Self = Self {
-        min_wcag: 4.5,
-        min_apca_abs: 60.0,
-        max_apca_abs: None,
-        min_secondary_apca_abs: 60.0,
-    };
+    pub const UI_AND_ANSI: Self = ContrastTier::UiText.to_gate(ThemePolarity::Dark);
 
     /// Active window decoration borders (`WCAG >= 3.0`, `|Lc| >= 45` on `bg_base`).
-    pub const ACTIVE_BORDER: Self = Self {
-        min_wcag: 3.0,
-        min_apca_abs: 45.0,
-        max_apca_abs: None,
-        min_secondary_apca_abs: 30.0,
-    };
+    pub const ACTIVE_BORDER: Self = ContrastTier::Graphical.to_gate(ThemePolarity::Dark);
 
     #[must_use]
     pub fn check_minimums(
@@ -395,10 +552,8 @@ impl ContrastGate {
     }
 }
 
-/// Iterative dual-gate contrast solver stepping `Delta L = +-0.01` in `Oklch` (max 64 iterations,
-/// bounded termination guaranteed) with hue-preserving sRGB gamut mapping at every step.
 #[must_use]
-pub fn solve_dual_contrast(
+fn solve_oklch_gate_inner(
     seed: Oklch<f32>,
     polarity: ThemePolarity,
     bg_base: RgbColor,
@@ -413,13 +568,21 @@ pub fn solve_dual_contrast(
     let bg_base_l = bg_base.to_oklch().l;
     let bg_s0_l = bg_surface0.map_or(bg_base_l, |s0| s0.to_oklch().l);
 
+    let min_offset = if gate.min_apca_abs >= 60.0 {
+        0.24
+    } else if gate.min_apca_abs >= 45.0 {
+        0.18
+    } else {
+        0.12
+    };
+
     let mut l = match polarity {
         ThemePolarity::Dark => {
-            let floor_l = (bg_base_l.max(bg_s0_l) + 0.24).min(0.94);
+            let floor_l = (bg_base_l.max(bg_s0_l) + min_offset).min(0.94);
             seed.l.clamp(floor_l, 0.98)
         }
         ThemePolarity::Light => {
-            let ceil_l = (bg_base_l.min(bg_s0_l) - 0.24).max(0.06);
+            let ceil_l = (bg_base_l.min(bg_s0_l) - min_offset).max(0.06);
             seed.l.clamp(0.02, ceil_l)
         }
     };
@@ -441,9 +604,7 @@ pub fn solve_dual_contrast(
         }
 
         if meets_min && exceeds_max {
-            // Track closest candidate above the minimum gate in case discrete u8 steps straddle max_lc.
-            let should_replace = best_min_passing
-                .is_none_or(|(prev_lc, _)| lc_base_abs < prev_lc);
+            let should_replace = best_min_passing.is_none_or(|(prev_lc, _)| lc_base_abs < prev_lc);
             if should_replace {
                 best_min_passing = Some((lc_base_abs, candidate));
             }
@@ -481,8 +642,48 @@ pub fn solve_dual_contrast(
 
     // Deterministic achromatic safety net guaranteeing 100% gate compliance even on pathological backgrounds.
     let fallback_l = match polarity {
-        ThemePolarity::Dark => 0.88,
-        ThemePolarity::Light => 0.26,
+        ThemePolarity::Dark => 0.92,
+        ThemePolarity::Light => 0.18,
     };
     gamut_map_oklch_to_rgb(Oklch::new(fallback_l, 0.0, seed.hue))
+}
+
+/// Role-tiered OKLCH contrast solver stepping `Delta L = +-0.01` (`<= 64` steps, 8-iteration
+/// binary-search gamut mapping) to satisfy [`ContrastTier`].
+#[must_use]
+pub fn solve_contrast_tier(
+    seed: Oklch<f32>,
+    polarity: ThemePolarity,
+    bg_base: RgbColor,
+    bg_surface0: Option<RgbColor>,
+    tier: ContrastTier,
+) -> RgbColor {
+    solve_oklch_gate_inner(seed, polarity, bg_base, bg_surface0, tier.to_gate(polarity))
+}
+
+/// Validates an existing 8-bit [`RgbColor`] against [`ContrastTier`] over `bg`, returning it
+/// byte-identically when already compliant (zero float roundtrip drift) and invoking [`solve_contrast_tier`] otherwise.
+#[must_use]
+pub fn solve_contrast_tier_rgb(
+    current: RgbColor,
+    polarity: ThemePolarity,
+    bg: RgbColor,
+    tier: ContrastTier,
+) -> RgbColor {
+    if tier.is_satisfied(current, bg, polarity) {
+        return current;
+    }
+    solve_contrast_tier(current.to_oklch(), polarity, bg, None, tier)
+}
+
+/// Backward-compatible dual-gate solver wrapper (`ContrastTier::BodyText` / `UiText` / `Graphical`).
+#[must_use]
+pub fn solve_dual_contrast(
+    seed: Oklch<f32>,
+    polarity: ThemePolarity,
+    bg_base: RgbColor,
+    bg_surface0: Option<RgbColor>,
+    gate: ContrastGate,
+) -> RgbColor {
+    solve_oklch_gate_inner(seed, polarity, bg_base, bg_surface0, gate)
 }

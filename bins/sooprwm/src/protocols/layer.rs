@@ -19,11 +19,9 @@ use smithay::{
             protocol::{wl_output::WlOutput, wl_surface::WlSurface},
         },
     },
-    utils::{
-        Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
-    },
+    utils::{Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
     wayland::{
-        compositor::{self, BufferAssignment, Damage, SurfaceAttributes, add_destruction_hook},
+        compositor::{self, BufferAssignment, SurfaceAttributes, add_destruction_hook},
         shell::{
             wlr_layer::{
                 KeyboardInteractivity, Layer as WlrLayer, LayerSurface as WlrLayerSurface,
@@ -43,7 +41,7 @@ use soopr_core::{
 use crate::{
     backend::Backend,
     input::KeyboardFocusTarget,
-    render::blur::{CachedBlurElementIds, XrayRebuildPolicy},
+    render::blur::{CachedBlurElementIds, OutputBlurState, XrayRebuildPolicy},
     state::State,
 };
 
@@ -177,7 +175,10 @@ impl WlrLayerShellHandler for State {
         };
 
         self.core.popups.cleanup();
-        if tracked.desktop_layer.layer() == WlrLayer::Background {
+        if matches!(
+            tracked.desktop_layer.layer(),
+            WlrLayer::Background | WlrLayer::Bottom
+        ) {
             self.notify_background_layer_changed(&tracked.output);
         }
         self.sync_output_exclusive_zone(&tracked.output, non_excl_zone);
@@ -203,6 +204,7 @@ impl State {
         let mut need_timer = false;
         for (oid, out_rt) in &mut self.core.outputs {
             if out_rt.output == *output {
+                matched_oid = Some(oid);
                 out_rt.blur_state.on_background_commit(now);
                 if matches!(
                     out_rt.blur_state.detector.evaluate_policy(now, &policy_str),
@@ -211,13 +213,14 @@ impl State {
                 {
                     out_rt.xray_throttle_timer_armed = true;
                     need_timer = true;
-                    matched_oid = Some(oid);
                 }
                 break;
             }
         }
 
-        if need_timer && let Some(out_id) = matched_oid {
+        let Some(out_id) = matched_oid else { return };
+        self.schedule_output_redraw(out_id);
+        if need_timer {
             let _ = self.core.loop_handle.insert_source(
                 Timer::from_duration(Duration::from_millis(34)),
                 move |_, (), state| {
@@ -352,8 +355,18 @@ impl State {
             self.core.focused_on_demand_layer = Some(desktop_layer.clone());
         }
 
-        if desktop_layer.layer() == WlrLayer::Background {
+        if matches!(
+            desktop_layer.layer(),
+            WlrLayer::Background | WlrLayer::Bottom
+        ) {
             self.notify_background_layer_changed(&output);
+        } else if let Some(id) = self
+            .core
+            .outputs
+            .iter()
+            .find_map(|(id, rt)| (rt.output == output).then_some(id))
+        {
+            self.schedule_output_redraw(id);
         }
 
         self.sync_output_exclusive_zone(&output, non_excl_zone);
@@ -488,17 +501,24 @@ impl State {
 
     /// Re-arranges all mapped layer surfaces on `output_id` after an output mode/scale change.
     pub fn rearrange_layers_for_output(&mut self, output_id: OutputId) {
-        let Some(output) = self.core.outputs.get(output_id).map(|rt| rt.output.clone()) else {
+        let Some(rt) = self.core.outputs.get_mut(output_id) else {
             return;
         };
-        let zone = {
+        let output = rt.output.clone();
+        rt.damage_tracker =
+            smithay::backend::renderer::damage::OutputDamageTracker::from_output(&output);
+        let (zone, layers) = {
             let mut map = layer_map_for_output(&output);
             map.cleanup();
             map.arrange();
-            let z = map.non_exclusive_zone();
-            drop(map);
-            z
+            (
+                map.non_exclusive_zone(),
+                map.layers().cloned().collect::<Vec<_>>(),
+            )
         };
+        finish_layer_resize(&mut rt.blur_state, layers, |layer| {
+            layer.layer_surface().send_configure();
+        });
         self.sync_output_exclusive_zone(&output, zone);
     }
 
@@ -606,7 +626,7 @@ where
         };
 
         if is_shm_new {
-            let (wl_buf, buffer_scale, buffer_transform, raw_damage) = {
+            let (wl_buf, buffer_scale, buffer_transform) = {
                 let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
                 let attrs = attrs_guard.current();
                 let Some(BufferAssignment::NewBuffer(buf)) = attrs.buffer.take() else {
@@ -614,8 +634,8 @@ where
                 };
                 let scale = attrs.buffer_scale.max(1);
                 let transform: Transform = attrs.buffer_transform.into();
-                let dmg: Vec<Damage> = std::mem::take(&mut attrs.damage);
-                (buf, scale, transform, dmg)
+                attrs.damage.clear();
+                (buf, scale, transform)
             };
 
             let Some(dims) = buffer_dimensions(&wl_buf) else {
@@ -633,33 +653,17 @@ where
             let (src_logical, dst_logical) = resolve_viewport_geometry(states, surface_size);
 
             let full_buf_rect = Rectangle::from_size(dims);
-            let mut buffer_damage: Vec<Rectangle<i32, BufferCoord>> = raw_damage
-                .into_iter()
-                .filter_map(|d| match d {
-                    Damage::Buffer(r) => r.intersection(full_buf_rect),
-                    Damage::Surface(r) => {
-                        let local_rect =
-                            map_dst_rect_to_surface_local(r, src_logical, dst_logical, surface_size);
-                        local_rect
-                            .to_i32_up()
-                            .to_buffer(buffer_scale, buffer_transform, &surface_size)
-                            .intersection(full_buf_rect)
-                    }
-                })
-                .collect();
-
-            if buffer_damage.is_empty() {
-                buffer_damage.push(full_buf_rect);
-            }
-
-            match renderer.import_shm_buffer(&wl_buf, Some(states), &buffer_damage) {
+            // This path consumes the attachment before Smithay can invalidate its
+            // surface texture cache. Import the complete, current-sized buffer.
+            match renderer.import_shm_buffer(&wl_buf, None, &[full_buf_rect]) {
                 Ok(tex) => {
                     if let Some(slot) = states.data_map.get::<FastShmUserData<R::TextureId>>()
                         && let Ok(mut guard) = slot.lock()
                     {
                         match guard.as_mut() {
                             Some(existing)
-                                if existing.context_id == ctx_id && existing.buffer_dims == dims =>
+                                if existing.context_id == ctx_id
+                                    && existing.buffer_dims == dims =>
                             {
                                 existing.texture = tex;
                                 existing.buffer_scale = buffer_scale;
@@ -667,7 +671,7 @@ where
                                 existing.src_logical = src_logical;
                                 existing.dst_logical = dst_logical;
                                 existing.is_opaque = is_opaque;
-                                existing.damage_bag.add(buffer_damage);
+                                existing.damage_bag.add([full_buf_rect]);
                             }
                             _ => {
                                 let mut bag = DamageBag::default();
@@ -799,7 +803,14 @@ where
             fast.buffer_scale,
             fast.buffer_transform,
             Some(alpha),
-            fast.src_logical,
+            // While a resize configure is outstanding, sample only the committed buffer.
+            Some(fast.src_logical.unwrap_or_else(|| {
+                Rectangle::from_size(
+                    fast.buffer_dims
+                        .to_logical(fast.buffer_scale, fast.buffer_transform)
+                        .to_f64(),
+                )
+            })),
             Some(fast.dst_logical),
             opaque_regions,
             fast.damage_bag.snapshot(),
@@ -914,16 +925,32 @@ fn resolve_viewport_geometry(
     (src, Size::from((dst.w.max(1), dst.h.max(1))))
 }
 
-fn map_dst_rect_to_surface_local(
-    rect: Rectangle<i32, Logical>,
-    src: Option<Rectangle<f64, Logical>>,
-    dst: Size<i32, Logical>,
-    surface_size: Size<i32, Logical>,
-) -> Rectangle<f64, Logical> {
-    let src_rect = src.unwrap_or_else(|| Rectangle::from_size(surface_size.to_f64()));
-    let sx = (f64::from(dst.w.max(1)) / src_rect.size.w.max(1.0)).max(1e-4);
-    let sy = (f64::from(dst.h.max(1)) / src_rect.size.h.max(1.0)).max(1e-4);
-    let mut out = rect.to_f64().downscale(Scale::from((sx, sy)));
-    out.loc += src_rect.loc;
-    out
+fn finish_layer_resize<T>(
+    blur: &mut OutputBlurState,
+    layers: impl IntoIterator<Item = T>,
+    configure: impl FnMut(T),
+) {
+    blur.on_output_resize();
+    layers.into_iter().for_each(configure);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, OutputBlurState, finish_layer_resize};
+
+    #[test]
+    fn background_commit_and_resize_force_damage_and_reconfigure_layers() {
+        let mut blur = OutputBlurState::default();
+        blur.on_background_commit(Duration::ZERO);
+        assert!(blur.xray_dirty && blur.full_damage_pending);
+
+        blur.full_damage_pending = false;
+        blur.xray_dirty = false;
+        blur.xray_has_valid_cache = true;
+        let mut configured = Vec::new();
+        let layers = ["awww", "waybar", "swaync"];
+        finish_layer_resize(&mut blur, layers, |layer| configured.push(layer));
+        assert_eq!(configured, layers);
+        assert!(blur.full_damage_pending && blur.xray_dirty && !blur.xray_has_valid_cache);
+    }
 }

@@ -367,8 +367,10 @@ impl WaylandProtocolStates {
             IdleNotifierState::<State>::new(display_handle, loop_handle.clone());
         let idle_inhibit_state = IdleInhibitManagerState::new::<State>(display_handle);
         let image_capture_source_state = ImageCaptureSourceState::new();
-        let output_capture_source_state =
-            OutputCaptureSourceState::new_with_filter::<State, _>(display_handle, client_is_trusted);
+        let output_capture_source_state = OutputCaptureSourceState::new_with_filter::<State, _>(
+            display_handle,
+            client_is_trusted,
+        );
         let toplevel_capture_source_state = ToplevelCaptureSourceState::new_with_filter::<State, _>(
             display_handle,
             client_is_trusted,

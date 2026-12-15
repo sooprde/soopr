@@ -21,3 +21,6 @@ soopr-ipc.workspace = true
 soopr-theme.workspace = true
 tracing = { workspace = true, features = ["max_level_trace", "release_max_level_debug"] }
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+image.workspace = true

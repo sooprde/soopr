@@ -1,4 +1,5 @@
-/* Generated atomically by sooprtheme — import from ~/.config/waybar/style.css */
+/* Generated atomically by sooprtheme (imported from ~/.config/waybar/style.css) */
+@define-color bg_crust {{ colors.bg_crust.hex }};
 @define-color bg_mantle {{ colors.bg_mantle.hex }};
 @define-color bg_base {{ colors.bg_base.hex }};
 @define-color bg_surface0 {{ colors.bg_surface0.hex }};
@@ -10,36 +11,33 @@
 @define-color fg_secondary {{ colors.fg_secondary.hex }};
 @define-color fg_muted {{ colors.fg_muted.hex }};
 @define-color accent_primary {{ colors.accent_primary.hex }};
+@define-color on_accent {{ colors.on_accent.hex }};
 @define-color accent_secondary {{ colors.accent_secondary.hex }};
+@define-color on_accent_secondary {{ colors.on_accent_secondary.hex }};
 @define-color border_active {{ colors.border_active.hex }};
 @define-color border_inactive {{ colors.border_inactive.hex }};
 @define-color border_urgent {{ colors.border_urgent.hex }};
 @define-color status_ok {{ colors.status_ok.hex }};
 @define-color status_warn {{ colors.status_warn.hex }};
 @define-color status_error {{ colors.status_error.hex }};
+@define-color error_text {{ colors.error_text.hex }};
 @define-color status_info {{ colors.status_info.hex }};
 
+/* Bidirectional sRGB adaptive top-bar scrim & crisp typography (bar_bg_alpha = {{ bar_bg_alpha }}) */
+@define-color bar_bg_base {{ bar_bg_base.hex }};
+@define-color bar_bg {{ bar_bg }};
+@define-color bar_fg {{ bar_fg.hex }};
+{% if is_light %}
+@define-color bar_fg_dim {{ bar_fg | alpha(0.72) }};
+@define-color bar_hover {{ bar_fg | alpha(0.10) }};
+@define-color bar_border {{ bar_fg | alpha(0.10) }};
+{% else %}
+@define-color bar_fg_dim {{ bar_fg | alpha(0.68) }};
+@define-color bar_hover {{ bar_fg | alpha(0.12) }};
+@define-color bar_border {{ bar_fg | alpha(0.12) }};
+{% endif %}
+
 window#waybar {
-    background-color: {{ colors.bg_base | alpha(0.85) }};
-    color: {{ colors.fg_primary.hex }};
-    border-bottom: 1px solid {{ colors.border_inactive | alpha(0.65) }};
-}
-
-window#waybar > box {
-    padding: 2px 8px;
-}
-
-#workspaces button {
-    color: {{ colors.fg_secondary.hex }};
-    background-color: transparent;
-}
-
-#workspaces button.active {
-    color: {{ colors.bg_base.hex }};
-    background-color: {{ colors.accent_primary.hex }};
-}
-
-#workspaces button.urgent {
-    color: {{ colors.bg_base.hex }};
-    background-color: {{ colors.border_urgent.hex }};
+    background-color: @bar_bg;
+    color: @bar_fg;
 }

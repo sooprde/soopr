@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Transient Wayland wallpaper chooser for soopr."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+os.environ["GTK_USE_PORTAL"] = "0"
+# GTK 4 can still select the desktop portal when a session bus is present.
+os.environ["GDK_DEBUG"] = ",".join(filter(None, (os.getenv("GDK_DEBUG"), "no-portals")))
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+
+APP_ID = "soopr-wallpaper-picker"
+ROOT = Path(GLib.get_user_cache_dir()) / "soopr"
+THEME = ROOT / "theme"
+LIBRARY = Path(GLib.get_user_config_dir()) / "soopr/wallpapers"
+WIDTH, HEIGHT, GAP = 216, 122, 12
+THUMB_W, THUMB_H = WIDTH * 2, HEIGHT * 2
+MAX_BYTES = 64 * 1024 * 1024
+FORMATS = {"png": (".png",), "jpeg": (".jpg", ".jpeg"), "webp": (".webp",)}
+CSS = """
+@define-color accent @accent_bg_color;
+@define-color on_accent @accent_fg_color;
+window.picker { background: @window_bg_color; color: @window_fg_color; border-radius: 18px; }
+.picker button { padding: 0; margin: 0; border: none; background: none;
+    min-height: 0; min-width: 0; box-shadow: none; color: inherit; }
+.picker .heading { font-weight: 700; font-size: 16px; }
+.picker .close { border-radius: 50%; font-size: 19px; color: alpha(@window_fg_color, .75); }
+.picker .close:hover { background: alpha(@window_fg_color, .09); }
+.picker .tile { background: @card_bg_color; border-radius: 12px; }
+.picker .upload { background: alpha(@window_fg_color, .065); font-size: 32px;
+    box-shadow: inset 0 0 0 1px alpha(@window_fg_color, .12); }
+.picker .ring { border-radius: 12px; }
+.picker .tile:hover .ring, .picker .upload:hover { box-shadow: inset 0 0 0 2px alpha(@accent, .65); }
+.picker .tile .ring.active { box-shadow: inset 0 0 0 2px @accent; }
+.picker .pill { background: @accent; color: @on_accent; border-radius: 20px;
+    font-size: 11px; font-weight: 700; padding: 3px 9px; margin: 8px; }
+.picker .fab { background: @accent; color: @on_accent; font-size: 26px;
+    border-radius: 50%; box-shadow: 0 3px 10px alpha(black, .24); }
+.picker .fab:hover { background: shade(@accent, 1.08); }
+"""
+
+
+def dimensions(path):
+    if not path.is_file() or not 0 < path.stat().st_size <= MAX_BYTES:
+        raise ValueError("Choose an image up to 64 MiB.")
+    fmt, w, h = GdkPixbuf.Pixbuf.get_file_info(str(path))
+    if not fmt or path.suffix.lower() not in FORMATS.get(fmt.get_name(), ()):
+        raise ValueError("Choose a valid PNG, JPEG or WebP image.")
+    if min(w, h) < 1 or max(w, h) > 8192:
+        raise ValueError("Image dimensions must not exceed 8192 pixels per side.")
+    return w, h
+
+
+def thumbnail(path):
+    stat = path.stat()
+    key = hashlib.sha256(f"{path}:{stat.st_mtime_ns}:{stat.st_size}".encode()).hexdigest()
+    cache = ROOT / "wallpaper-thumbs" / (key + ".png")
+    if cache.is_file():
+        try:
+            return GdkPixbuf.Pixbuf.new_from_file(str(cache))
+        except GLib.Error:
+            pass
+    w, h = dimensions(path)
+    # Avoid allocating an enormous intermediate for very thin panoramas.
+    scale = min(1.0, max(THUMB_W / w, THUMB_H / h))
+    pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+        str(path), math.ceil(w * scale), math.ceil(h * scale), False)
+    width, height = min(THUMB_W, pix.get_width()), min(THUMB_H, pix.get_height())
+    crop = pix.new_subpixbuf((pix.get_width() - width) // 2,
+                             (pix.get_height() - height) // 2, width, height)
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache.parent) as folder:
+            temp = Path(folder) / cache.name
+            crop.savev(str(temp), "png", [], [])
+            temp.replace(cache)
+    except (OSError, GLib.Error) as err:
+        print(f"Thumbnail cache: {err}", file=sys.stderr)
+    return crop
+
+
+def import_image(source):
+    dimensions(source)
+    LIBRARY.mkdir(parents=True, exist_ok=True)
+    # Validate the copied bytes before publishing under an exclusive name.
+    with tempfile.NamedTemporaryFile(dir=LIBRARY, suffix=source.suffix) as tmp:
+        with source.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                if tmp.tell() + len(chunk) > MAX_BYTES:
+                    raise ValueError("Image exceeds 64 MiB.")
+                tmp.write(chunk)
+        tmp.flush()
+        dimensions(Path(tmp.name))
+        GdkPixbuf.Pixbuf.new_from_file(str(tmp.name))
+        dest = LIBRARY / source.name
+        number = 1
+        while True:
+            try:
+                os.link(tmp.name, dest)
+                return dest
+            except FileExistsError:
+                number += 1
+                dest = LIBRARY / f"{source.stem}-{number}{source.suffix}"
+
+
+def list_images():
+    try:
+        saved = json.loads((THEME / "state.json").read_text()).get("wallpaper")
+        active = Path(saved).resolve() if saved else None
+    except (OSError, ValueError):
+        active = None
+    files = json.loads(subprocess.check_output(
+        ["sooprtheme", "--json", "wallpapers"], timeout=10))
+    return [(Path(name), Path(name).resolve() == active) for name in files]
+
+
+def set_wallpaper(path):
+    result = subprocess.run(["sooprtheme", "--json", "wallpaper", "--", str(path)],
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode or json.loads(result.stdout).get("wallpaper_applied") is not True:
+        raise RuntimeError(result.stderr.strip() or f"Could not apply {path}")
+
+
+def close_panel():
+    try:
+        subprocess.run(["swaync-client", "-cp"], timeout=2, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+class Picker(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Wallpaper", decorated=False,
+                         resizable=False, default_width=740, default_height=480)
+        self.work = ThreadPoolExecutor(max_workers=2)
+        self.thumbs = ThreadPoolExecutor(max_workers=4)
+        self.pending = set()
+        self.list_job = None
+        self.closed = False
+        self.connect("close-request", self.shutdown)
+        self.work.submit(close_panel)
+        self.add_css_class("picker")
+        self.connect("realize", self.set_app_id)
+        for file in (THEME / "gtk4.css", None):
+            provider = Gtk.CssProvider()
+            if file:
+                if not file.exists():
+                    continue
+                provider.load_from_path(str(file))
+            else:
+                provider.load_from_string(CSS)
+            Gtk.StyleContext.add_provider_for_display(
+                self.get_display(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.key_pressed)
+        self.add_controller(keys)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_child(body)
+        header = Gtk.Box(height_request=46, margin_start=34, margin_end=26)
+        header.append(Gtk.Label(label="Wallpaper", xalign=0, hexpand=True, css_classes=["heading"]))
+        close = Gtk.Button(label="×", css_classes=["close"], tooltip_text="Close",
+                           width_request=28, height_request=28, valign=Gtk.Align.CENTER)
+        close.set_cursor_from_name("pointer")
+        close.connect("clicked", lambda *_: self.close())
+        header.append(close)
+        body.append(header)
+        overlay = Gtk.Overlay(vexpand=True)
+        body.append(overlay)
+        self.scroll = Gtk.ScrolledWindow(kinetic_scrolling=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        overlay.set_child(self.scroll)
+        self.fab = Gtk.Button(label="+", css_classes=["fab"], tooltip_text="Add wallpaper",
+                              width_request=44, height_request=44, visible=False,
+                              halign=Gtk.Align.END, valign=Gtk.Align.END,
+                              margin_bottom=20, margin_end=20)
+        self.fab.set_cursor_from_name("pointer")
+        self.fab.connect("clicked", self.choose)
+        overlay.add_overlay(self.fab)
+        self.adjustment = self.scroll.get_vadjustment()
+        self.adjustment.connect("changed", self.update_fab)
+        self.adjustment.connect("value-changed", self.update_fab)
+        self.show_grid([(None, False)] * 9)
+        self.reload()
+
+    def shutdown(self, *_):
+        self.closed = True
+        for pool in (self.work, self.thumbs):
+            pool.shutdown(wait=False, cancel_futures=True)
+        return False
+
+    def set_app_id(self, *_):
+        surface = self.get_surface()
+        if hasattr(surface, "set_application_id"):
+            surface.set_application_id(APP_ID)
+
+    def key_pressed(self, _keys, key, *_):
+        if key == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def update_fab(self, *_):
+        adj = self.adjustment
+        if adj.get_step_increment() != 36:
+            adj.set_step_increment(36)
+        page = adj.get_page_size()
+        top = self.upload.get_allocation().y
+        self.fab.set_visible(page > 0 and adj.get_upper() > page and top >= adj.get_value() + page)
+        return False
+
+    def reload(self):
+        self.list_job = self.work.submit(list_images)
+        self.list_job.add_done_callback(
+            lambda job: GLib.idle_add(self.loaded, job))
+
+    def loaded(self, job):
+        if self.closed or job is not self.list_job:
+            return
+        try:
+            files = job.result()
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
+            self.error(str(err))
+            files = []
+        self.show_grid(files)
+
+    def show_grid(self, files):
+        for job in self.pending:
+            job.cancel()
+        self.pending.clear()
+        self.badges = {}
+        grid = Gtk.Grid(column_spacing=GAP, row_spacing=GAP, margin_bottom=20,
+                        halign=Gtk.Align.CENTER, valign=Gtk.Align.START)
+        self.upload = Gtk.Button(label="+", css_classes=["tile", "upload"],
+                                 tooltip_text="Add wallpaper", width_request=WIDTH, height_request=HEIGHT)
+        self.upload.set_cursor_from_name("pointer")
+        self.upload.connect("clicked", self.choose)
+        for index, (path, active) in enumerate(files):
+            if path is None:
+                grid.attach(Gtk.Box(css_classes=["tile"], width_request=WIDTH,
+                                    height_request=HEIGHT), index % 3, index // 3, 1, 1)
+                continue
+            tile = Gtk.Button(css_classes=["tile"], tooltip_text=path.name,
+                              width_request=WIDTH, height_request=HEIGHT, overflow=Gtk.Overflow.HIDDEN)
+            tile.set_cursor_from_name("pointer")
+            tile.connect("clicked", self.apply, path)
+            frame = Gtk.Overlay()
+            tile.set_child(frame)
+            picture = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+            frame.set_child(Gtk.Box())
+            frame.add_overlay(picture)
+            ring = Gtk.Box(css_classes=["ring"], can_target=False)
+            frame.add_overlay(ring)
+            pill = Gtk.Label(label="Active", css_classes=["pill"], visible=active,
+                             halign=Gtk.Align.START, valign=Gtk.Align.START)
+            frame.add_overlay(pill)
+            self.badges[path] = ring, pill
+            if active:
+                ring.add_css_class("active")
+            grid.attach(tile, index % 3, index // 3, 1, 1)
+            job = self.thumbs.submit(thumbnail, path)
+            job.add_done_callback(lambda done, pic=picture, button=tile:
+                                  GLib.idle_add(self.load_picture, done, pic, button))
+            self.pending.add(job)
+        grid.attach(self.upload, len(files) % 3, len(files) // 3, 1, 1)
+        self.scroll.set_child(grid)
+        self.adjustment.set_value(0)
+        GLib.idle_add(self.update_fab)
+
+    def load_picture(self, job, picture, tile):
+        self.pending.discard(job)
+        if not self.closed and not job.cancelled() and tile.get_root() == self:
+            try:
+                picture.set_paintable(Gdk.Texture.new_for_pixbuf(job.result()))
+            except (GLib.Error, OSError, ValueError):
+                tile.set_sensitive(False)
+                tile.set_tooltip_text("Unreadable image")
+        return False
+
+    def choose(self, *_):
+        images = Gtk.FileFilter(name="Images (PNG, JPEG, WebP)")
+        for extensions in FORMATS.values():
+            for extension in extensions:
+                images.add_suffix(extension.lstrip("."))
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(images)
+        dialog = Gtk.FileDialog(title="Add Wallpaper", modal=True, filters=filters, default_filter=images)
+        dialog.open(self, None, self.chosen)
+
+    def chosen(self, dialog, result):
+        try:
+            path = dialog.open_finish(result).get_path()
+            if not path:
+                raise ValueError("Choose a local image.")
+            self.get_child().set_sensitive(False)
+            self.work.submit(import_image, Path(path)).add_done_callback(
+                lambda job: GLib.idle_add(self.imported, job))
+        except GLib.Error as err:
+            if not (err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED)
+                    or err.matches(Gtk.DialogError.quark(), Gtk.DialogError.CANCELLED)
+                    or err.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED)):
+                self.error(str(err))
+        except ValueError as err:
+            self.error(str(err))
+
+    def imported(self, job):
+        if self.closed:
+            return
+        try:
+            dest = job.result()
+        except (GLib.Error, OSError, ValueError) as err:
+            self.get_child().set_sensitive(True)
+            self.error(str(err))
+            return
+        self.reload()
+        self.apply(None, dest)
+
+    def apply(self, _button, path):
+        self.get_child().set_sensitive(False)
+        self.work.submit(set_wallpaper, path).add_done_callback(
+            lambda job: GLib.idle_add(self.applied, job, path))
+
+    def applied(self, job, path):
+        if self.closed:
+            return
+        self.get_child().set_sensitive(True)
+        try:
+            job.result()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+            self.error(str(err))
+            return
+        if path not in self.badges:
+            self.reload()
+            return
+        for image, (ring, pill) in self.badges.items():
+            pill.set_visible(image == path)
+            if image == path:
+                ring.add_css_class("active")
+            else:
+                ring.remove_css_class("active")
+
+    def error(self, message):
+        print(f"{APP_ID}: {message}", file=sys.stderr)
+        Gtk.AlertDialog(message="Wallpaper", detail=message).show(self)
+
+
+def main():
+    GLib.set_prgname(APP_ID)
+    app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
+    app.connect("activate", lambda app: Picker(app).present())
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
