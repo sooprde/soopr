@@ -1,0 +1,278 @@
+"""Shared GTK shell, desktop catalog and vector artwork for transient soopr tools."""
+import fcntl
+import math
+import os
+from pathlib import Path
+import signal
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkWayland", "4.0")
+gi.require_version("GioUnix", "2.0")
+from gi.repository import Gdk, GdkWayland, Gio, GioUnix, GLib, Gtk
+
+THEME = Path(GLib.get_user_cache_dir()) / "soopr/theme/gtk4.css"
+FALLBACK = """
+@define-color window_bg_color #1e1e2e;
+@define-color window_fg_color #f4f5ff;
+@define-color accent_bg_color #89b4fa;
+@define-color soopr_panel_bg alpha(@window_bg_color, .48);
+@define-color soopr_card_bg alpha(@window_fg_color, .10);
+@define-color soopr_panel_border alpha(@window_fg_color, .18);
+"""
+BASE = """
+window.shell { background: transparent; color: @window_fg_color; box-shadow: none; }
+.shell button { box-shadow: none; outline: none; border: none; color: inherit; }
+.shell label { color: inherit; }
+popover { background: transparent; color: @window_fg_color; }
+popover > contents, popover arrow {
+    background: mix(@window_bg_color, @soopr_panel_bg, .34);
+    color: @window_fg_color;
+    border: 1px solid @soopr_panel_border;
+}
+popover > contents {
+    border-radius: 14px;
+    box-shadow: 0 6px 20px alpha(black, .20);
+    padding: 6px;
+}
+popover button, popover modelbutton {
+    color: @window_fg_color;
+    background: transparent;
+    border: none;
+    border-radius: 9px;
+    padding: 7px 10px;
+    box-shadow: none;
+    text-shadow: none;
+    transition: background-color 140ms ease-out;
+}
+popover button:hover, popover button:focus-visible,
+popover modelbutton:hover, popover modelbutton:focus-visible {
+    background: alpha(@window_fg_color, .12);
+}
+popover button:active, popover modelbutton:active { background: alpha(@accent_bg_color, .24); }
+popover button label, popover modelbutton label { color: inherit; }
+popover separator { background: @soopr_panel_border; min-height: 1px; }
+popover entry {
+    background: alpha(@window_fg_color, .08);
+    border: 1px solid @soopr_panel_border;
+    color: @window_fg_color;
+}
+"""
+SYSTEM = {"soopr-" + key: name for key, name in (
+    ("settings", "Settings"), ("monitor", "Monitor"), ("wallpaper-picker", "Wallpaper"),
+    ("clock", "Clock"), ("power", "Power Menu"), ("launcher", "Launcher"))}
+
+
+def style(window, css):
+    try:
+        theme = THEME.read_text()
+    except OSError:
+        theme = ""
+    # Scope this override to the transient process. Global GTK CSS can otherwise
+    # replace both the active palette and the dock's exact button dimensions.
+    provider = Gtk.CssProvider()
+    provider.load_from_string(FALLBACK + theme + BASE + css)
+    Gtk.StyleContext.add_provider_for_display(window.get_display(), provider,
+                                               Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+
+def desktop_apps(directories=None):
+    """Honor XDG overrides (including Hidden), then check unexported Flatpak roots."""
+    if directories is None:
+        directories = [Path(p) / "applications" for p in
+                       (GLib.get_user_data_dir(), *GLib.get_system_data_dirs())]
+        directories += [Path(GLib.get_user_data_dir()) / "flatpak/exports/share/applications",
+                        Path("/var/lib/flatpak/exports/share/applications")]
+    seen = set()
+    for directory in dict.fromkeys(directories):
+        for path in directory.rglob("*.desktop"):
+            ident = "-".join(path.relative_to(directory).parts).removesuffix(".desktop")
+            if ident in seen:
+                continue
+            seen.add(ident)
+            try:
+                app = GioUnix.DesktopAppInfo.new_from_filename(str(path))
+            except TypeError:  # Invalid entry or unavailable TryExec
+                continue
+            if app and not app.get_is_hidden():
+                yield ident, app
+
+
+def aliases(ident, app):
+    for key in (ident, app.get_startup_wm_class(), app.get_executable(), app.get_display_name()):
+        if key:
+            yield Path(key).name.casefold()
+
+
+def system_id(name):
+    key = name.removesuffix(".desktop").casefold()
+    if key.startswith("org.soopr."):
+        key = "soopr-" + key.rsplit(".", 1)[-1]
+    return key if key in SYSTEM else None
+
+
+def draw_symbol(cr, key, rgb):
+    cr.set_line_width(1.8)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    cr.set_source_rgb(*rgb)
+
+    def line(x, y, *points):
+        cr.move_to(x, y)
+        for end in points:
+            cr.line_to(*end)
+        cr.stroke()
+
+    def circle(x, y, r, start=0, end=math.tau):
+        cr.arc(x, y, r, start, end)
+        cr.stroke()
+
+    if key in ("soopr-power", "Shutdown"):
+        circle(12, 12, 9, -0.85, math.pi + 0.85)
+        line(12, 2, (12, 11))
+    elif key == "Lock":
+        circle(12, 10, 5, math.pi, math.tau)
+        cr.rectangle(5, 10, 14, 11)
+        cr.stroke()
+        line(12, 14, (12, 17))
+    elif key == "Hibernate":
+        cr.arc(12, 12, 9, 0.22, 4.45)
+        cr.arc_negative(18, 5, 9, 3.31, 1.23)
+        cr.close_path()
+        cr.stroke()
+    elif key == "Reboot":
+        circle(12, 12, 9, -2.4, 2.7)
+        line(5, 1.5, (5, 6.5), (10, 6.5))
+    elif key == "soopr-settings":
+        for y, x in ((5, 8), (12, 16), (19, 10)):
+            line(3, y, (x - 2, y))
+            circle(x, y, 2)
+            line(x + 2, y, (21, y))
+    elif key == "soopr-clock":
+        circle(12, 12, 9)
+        line(12, 6, (12, 12), (16, 14))
+    elif key == "soopr-launcher":
+        for x in (7, 17):
+            for y in (7, 17):
+                circle(x, y, 3.5)
+    elif key == "add":
+        line(5, 12, (19, 12))
+        line(12, 5, (12, 19))
+    elif key == "pin":
+        line(8, 3, (16, 3), (15, 10), (19, 14), (5, 14), (9, 10), (8, 3))
+        line(12, 14, (12, 21))
+    elif key == "search":
+        circle(10, 10, 7)
+        line(15, 15, (21, 21))
+    elif key == "folder":
+        line(2, 6, (9, 6), (11, 9), (22, 9), (22, 20), (2, 20), (2, 6))
+    else:
+        cr.rectangle(3, 4, 18, 16)
+        cr.stroke()
+        if key == "soopr-wallpaper-picker":
+            circle(8, 9, 1.5)
+            line(3, 18, (10, 13), (13, 16), (17, 10), (21, 15))
+        elif key == "soopr-monitor":
+            line(5, 13, (9, 13), (11, 8), (14, 16), (16, 12), (19, 12))
+        else:
+            line(3, 9, (21, 9))
+
+
+def vector(key, size):
+    def draw(widget, cr, width, height):
+        color = widget.get_color()
+        cr.translate((width - size) / 2, (height - size) / 2)
+        cr.scale(size / 24, size / 24)
+        draw_symbol(cr, key, (color.red, color.green, color.blue))
+
+    area = Gtk.DrawingArea(content_width=size, content_height=size)
+    area.set_draw_func(draw)
+    return area
+
+
+def icon(name, app, size):
+    key = system_id(name)
+    if key:
+        return vector(key, size)
+    theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+    value = app.get_string("Icon") if app else None
+    for candidate in (value, name, name.casefold()):
+        if not candidate:
+            continue
+        try:
+            if os.path.isabs(candidate):
+                paint = Gdk.Texture.new_from_filename(candidate)
+            elif theme.has_icon(candidate.removesuffix("-symbolic")):
+                paint = theme.lookup_icon(candidate.removesuffix("-symbolic"), None,
+                                          max(48, size), 1, Gtk.TextDirection.NONE,
+                                          Gtk.IconLookupFlags.FORCE_REGULAR)
+            else:
+                continue
+            image = Gtk.Image.new_from_paintable(paint)
+            image.set_pixel_size(size)
+            return image
+        except GLib.Error:
+            continue
+    return vector("window", size)
+
+
+def button(**kwargs):
+    widget = Gtk.Button(**kwargs)
+    widget.set_cursor_from_name("pointer")
+    return widget
+
+
+def outside(window, x, y, protected):
+    target = window.pick(x, y, Gtk.PickFlags.DEFAULT)
+    while target:
+        if isinstance(target, Gtk.Button) or target in protected:
+            return False
+        target = target.get_parent()
+    return True
+
+
+def run(app_id, build, *, fullscreen=True):
+    """Hold the lock until all windows have closed. A second invocation toggles off."""
+    GLib.set_prgname(app_id)
+    app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
+    with (Path(GLib.get_user_runtime_dir()) / (app_id + ".pid")).open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            pid = lock.read().strip()
+            if pid.isdecimal() and int(pid) > 1:
+                try:
+                    os.kill(int(pid), signal.SIGUSR1)
+                except ProcessLookupError:
+                    pass
+            return 0
+
+        def quit_app():
+            app.quit()
+            return GLib.SOURCE_REMOVE
+
+        def activate(application):
+            window = Gtk.ApplicationWindow(application=application, decorated=False,
+                                           title=app_id, css_classes=["shell"])
+            window.connect("realize", lambda w: w.get_surface().set_application_id(app_id)
+                           if isinstance(w.get_surface(), GdkWayland.WaylandToplevel) else None)
+            if fullscreen:
+                window.fullscreen()
+            build(window)
+            window.present()
+
+        app.connect("activate", activate)
+        source = GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, quit_app)
+        lock.truncate(0)
+        lock.write(str(os.getpid()))
+        lock.flush()
+        try:
+            return app.run([])
+        finally:
+            lock.truncate(0)
+            if GLib.MainContext.default().find_source_by_id(source):
+                GLib.source_remove(source)

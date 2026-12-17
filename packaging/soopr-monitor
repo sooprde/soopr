@@ -1,0 +1,1452 @@
+#!/usr/bin/env python3
+"""Transient system monitor for soopr. --self-test includes GTK smoke tests with a display."""
+from collections import deque
+from dataclasses import dataclass
+import fcntl
+import json
+from math import pi
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import signal
+import socket
+import sys
+import tempfile
+from threading import Thread
+import time
+import tomllib
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkWayland", "4.0")
+from gi.repository import Gdk, GdkWayland, Gio, GLib, Gtk, Pango
+
+APP_ID = "soopr-monitor"
+CONFIG = Path(GLib.get_user_config_dir())
+THEME = Path(GLib.get_user_cache_dir()) / "soopr/theme"
+PROC = Path("/proc")
+SYS = Path("/sys")
+GIB = 1024 ** 3
+MIB = 1024 ** 2
+TICKS = os.sysconf("SC_CLK_TCK")
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+
+
+def read(path, default=""):
+    try:
+        return path.read_text(errors="replace").strip()
+    except OSError:
+        return default
+
+
+def number(path):
+    try:
+        return int(read(path))
+    except ValueError:
+        return None
+
+
+def amount(value):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{value:.0f} B"
+        value /= 1024
+
+
+def cpu_times(text):
+    result = {}
+    for line in text.splitlines():
+        if not line.startswith("cpu"):
+            break
+        name, *fields = line.split()
+        # Guest ticks are already included in user and nice.
+        ticks = list(map(int, fields[:8]))
+        result[name] = sum(ticks), sum(ticks[3:5])
+    return result
+
+
+def cpu_usage(old, new):
+    result = {}
+    for name, (total, idle) in new.items():
+        prev, prev_idle = old.get(name, (total, idle))
+        elapsed = total - prev
+        share = 100 * (1 - (idle - prev_idle) / elapsed) if elapsed > 0 else 0
+        result[name] = min(100, max(0, share))
+    return result
+
+
+def memory(text):
+    values = {name: int(kb) * 1024 for name, kb in
+              re.findall(r"^(\w+):\s+(\d+) kB", text, re.M)}
+    total, free = values["MemTotal"], values["MemFree"]
+    available = values.get("MemAvailable")
+    if available is None:
+        # Older kernels lack the estimate of immediately reclaimable memory.
+        cache = values.get("Cached", 0) + values.get("Buffers", 0)
+        cache += values.get("SReclaimable", 0) - values.get("Shmem", 0)
+        available = free + max(0, cache)
+    # Under pressure, kernel reserves can make MemAvailable smaller than MemFree.
+    available = min(total, available)
+    free = min(free, available)
+    used, cache = total - available, available - free
+    swap = values.get("SwapTotal", 0)
+    return used, cache, free, swap - values.get("SwapFree", 0), swap
+
+
+def disk_counters(text, devices):
+    # Only whole drives, avoiding duplicate accounting for partitions and LVM.
+    return {f[2]: (int(f[5]) * 512, int(f[9]) * 512)
+            for f in map(str.split, text.splitlines()) if len(f) >= 10 and f[2] in devices}
+
+
+def network_counters(text):
+    result = {}
+    for line in text.splitlines():
+        name, sep, values = line.partition(":")
+        fields = values.split()
+        if sep and name.strip() != "lo" and len(fields) >= 9:
+            result[name.strip()] = int(fields[0]), int(fields[8])
+    return result
+
+
+class Flow:
+    def __init__(self):
+        self.previous = {}
+        self.session = [0, 0]
+
+    def update(self, counters, seconds):
+        delta = [0, 0]
+        for name, current in counters.items():
+            for i, before in enumerate(self.previous.get(name, current)):
+                step = max(0, current[i] - before)
+                delta[i] += step
+                self.session[i] += step
+        self.previous = counters
+        return tuple(n / seconds for n in delta), tuple(self.session)
+
+
+@dataclass
+class Process:
+    pid: int
+    name: str
+    state: str
+    parent: int
+    threads: int
+    start: int
+    ticks: int
+    rss: int
+    cpu: float = 0
+
+    @property
+    def identity(self):
+        return self.pid, self.start
+
+
+def parse_process(text):
+    # comm can itself contain whitespace and closing parentheses.
+    head, _, tail = text.rpartition(")")
+    pid, _, name = head.partition("(")
+    f = tail.split()
+    return Process(int(pid), name.replace("\n", " "), f[0], int(f[1]), int(f[17]),
+                   int(f[19]), int(f[11]) + int(f[12]), max(0, int(f[21])) * PAGE_SIZE)
+
+
+def process_table(previous, seconds):
+    rows = {}
+    for path in PROC.iterdir():
+        if not path.name.isdecimal():
+            continue
+        try:
+            row = parse_process(read(path / "stat"))
+        except (ValueError, IndexError):
+            continue  # Exited during enumeration or hidden by hidepid.
+        old = previous.get(row.identity)
+        if old:
+            row.cpu = 100 * max(0, row.ticks - old.ticks) / (seconds * TICKS)
+        rows[row.identity] = row
+    return rows
+
+
+def send_action(row, sig):
+    if row.pid in (1, os.getpid()) or row.name == "sooprwm":
+        raise ValueError("This process is protected.")
+    # Pin the task before rechecking its start time, even if a PID is reused.
+    fd = os.pidfd_open(row.pid)
+    try:
+        path = PROC / str(row.pid)
+        current = parse_process((path / "stat").read_text(errors="replace"))
+        if current.identity != row.identity:
+            raise ValueError("That process has exited.")
+        if current.name == "sooprwm" or (path / "exe").readlink().name.removesuffix(" (deleted)") == "sooprwm":
+            raise ValueError("The compositor is protected.")
+        signal.pidfd_send_signal(fd, sig)
+    finally:
+        os.close(fd)
+
+
+def temperature(paths):
+    for path in paths:
+        value = number(path)
+        if value is not None and 0 < value <= 150000:
+            return f"{value / 1000:.0f} °C"
+    return ""
+
+
+def cpu_sensors():
+    for device in (SYS / "class/hwmon").glob("hwmon*"):
+        if read(device / "name") in ("k10temp", "zenpower", "coretemp", "cpu_thermal"):
+            yield device / "temp1_input"
+    for zone in (SYS / "class/thermal").glob("thermal_zone*"):
+        if read(zone / "type").lower().startswith(("cpu", "x86_pkg_temp", "soc_thermal")):
+            yield zone / "temp"
+
+
+def gpu_info():
+    cards = []
+    for dev in sorted((SYS / "class/drm").glob("card[0-9]*/device")):
+        if "-" in dev.parent.name:
+            continue
+        vendor = {"0x1002": "AMD", "0x8086": "Intel", "0x10de": "NVIDIA"}.get(read(dev / "vendor"))
+        if not vendor:
+            continue
+        driver = (dev / "driver").resolve().name
+        device = read(dev / "product_name") or read(dev / "device")
+        fields = [f"{vendor} {device} ({driver})"]
+        busy = number(dev / "gpu_busy_percent")
+        if busy is not None:
+            fields.append(f"{busy}% busy")
+        vram = number(dev / "mem_info_vram_total")
+        used = number(dev / "mem_info_vram_used")
+        if vram and used is not None:
+            fields.append(f"VRAM {amount(used)} / {amount(vram)}")
+        temp = temperature(dev.glob("hwmon/hwmon*/temp1_input"))
+        cards.append("   ·   ".join(filter(None, fields + [temp])))
+    return "   /   ".join(cards) or "Telemetry unavailable"
+
+
+def system_info(model, cores, mem, zram, gpu):
+    try:
+        distro = platform.freedesktop_os_release()["PRETTY_NAME"]
+    except (OSError, KeyError):
+        distro = platform.system()
+    minutes = int(float(read(PROC / "uptime").split()[0])) // 60
+    used, cache, free, swap, capacity = mem
+    rows = [
+        ("Operating system", distro), ("Kernel", platform.release()),
+        ("Uptime", f"{minutes // 1440} d  {minutes // 60 % 24} h  {minutes % 60} min"),
+        ("Processor", model), ("Topology", cores),
+        ("Memory", f"{amount(used)} used of {amount(used + cache + free)}"),
+        ("Swap", f"{amount(swap)} used of {amount(capacity)}{zram}"), ("Graphics", gpu),
+    ]
+    seen = set()
+    for line in read(PROC / "self/mounts").splitlines():
+        source, mount, fs, *_ = line.split()
+        if mount != "/" and (not source.startswith("/dev/") or fs in ("tmpfs", "devtmpfs")):
+            continue
+        mount = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), mount)
+        try:
+            dev = os.stat(mount).st_dev
+            if dev in seen:
+                continue
+            disk = os.statvfs(mount)
+            seen.add(dev)
+            rows.append((mount, f"{amount(disk.f_bavail * disk.f_frsize)} free of "
+                                f"{amount(disk.f_blocks * disk.f_frsize)}   ·   {fs}"))
+        except OSError:
+            continue
+    for dev in sorted((SYS / "class/power_supply").glob("*")):
+        level, online = number(dev / "capacity"), number(dev / "online")
+        if level is not None:
+            rows.append((dev.name, f"{level}%   {read(dev / 'status')}"))
+        elif online is not None:
+            rows.append((dev.name, "Connected" if online else "Disconnected"))
+    return rows
+
+
+class Sampler:
+    """Owned by one worker at a time. No GTK object is touched by a probe."""
+    def __init__(self):
+        self.last = self.last_process = time.monotonic()
+        self.cpu = {}
+        self.tasks = {}
+        self.disk, self.net = Flow(), Flow()
+        self.sensors = None
+
+    def sample(self, page):
+        now = time.monotonic()
+        seconds = max(now - self.last, 0.001)
+        self.last = now
+        ticks = cpu_times(read(PROC / "stat"))
+        usage = cpu_usage(self.cpu, ticks)
+        self.cpu = ticks
+        info = read(PROC / "cpuinfo")
+        if self.sensors is None:
+            self.sensors = list(cpu_sensors())
+            self.model = next(iter(re.findall(r"^model name\s*:\s*(.+)", info, re.M)), platform.machine())
+            ids = set()
+            for block in info.split("\n\n"):
+                fields = dict(re.findall(r"^(physical id|core id)\s*:\s*(\d+)", block, re.M))
+                if "core id" in fields:
+                    ids.add((fields.get("physical id"), fields["core id"]))
+            self.core_count = len(ids)
+        threads = max(1, len(usage) - 1)
+        cores = f"{self.core_count or threads} cores  /  {threads} threads"
+        mhz = [float(x) for x in re.findall(r"^cpu MHz\s*:\s*([\d.]+)", info, re.M)]
+        freq = f"{sum(mhz) / len(mhz) / 1000:.2f} GHz" if mhz else ""
+        load = "   ".join(read(PROC / "loadavg").split()[:3])
+        mem = memory(read(PROC / "meminfo"))
+        zram = "   ·   zram active" if "/dev/zram" in read(PROC / "swaps") else ""
+        devices = {p.name for p in (SYS / "block").glob("*")
+                   if not p.name.startswith(("loop", "ram", "zram", "dm-", "md"))}
+        disk = self.disk.update(disk_counters(read(PROC / "diskstats"), devices), seconds)
+        net = network_counters(read(PROC / "net/dev"))
+        active = {n: values for n, values in net.items()
+                  if read(SYS / "class/net" / n / "operstate") in ("up", "unknown")}
+        network = self.net.update(active, seconds)
+        gpu = gpu_info()
+        result = dict(cpu=usage, load=load, cores=cores, freq=freq, temp=temperature(self.sensors),
+                      memory=mem, zram=zram, gpu=gpu, disk=disk, network=network,
+                      interfaces=", ".join(active) or "Offline", drives=", ".join(sorted(devices)))
+        if page == "Processes":
+            self.tasks = process_table(self.tasks, max(0.001, now - self.last_process))
+            self.last_process = now
+            result["tasks"] = self.tasks
+        else:
+            self.tasks = {}
+        if page == "System":
+            result["system"] = system_info(self.model, cores, mem, zram, gpu)
+        return result
+
+
+@dataclass
+class Startup:
+    source: str
+    name: str
+    command: str
+    enabled: bool
+    key: object
+
+
+def atomic_write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+            if path.exists():
+                tmp.chmod(path.stat().st_mode & 0o777)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def locate_commands(text):
+    """Locate the real array, even when a shell script contains brackets or section names."""
+    data = tomllib.loads(text)
+    commands = data.get("autostart", {}).get("commands")
+    for match in re.finditer(r"^[ \t]*(?:autostart\.)?commands\s*=\s*\[", text, re.M):
+        try:
+            probe = tomllib.loads(text[:match.end()] + "]")
+        except ValueError:
+            continue
+        if probe.get("autostart", {}).get("commands") != []:
+            continue
+        for end in re.finditer(r"\]", text[match.end():]):
+            stop = match.end() + end.end()
+            try:
+                if tomllib.loads("v=[" + text[match.end():stop])["v"] == commands:
+                    return match.end(), stop - 1
+            except ValueError:
+                continue
+    if commands is not None:
+        raise ValueError("Could not safely edit the autostart array.")
+    return None
+
+
+def entries(text):
+    bounds = locate_commands(text)
+    if not bounds:
+        return
+    pos, end = bounds
+    name = ""
+    while pos < end:
+        if text[pos] == "#":
+            stop = text.index("\n", pos)
+            comment = text[pos:stop]
+            if comment.startswith("# soopr-name "):
+                name = json.loads(comment.removeprefix("# soopr-name "))
+            elif comment.startswith("# soopr-off "):
+                raw = json.loads(comment.removeprefix("# soopr-off "))
+                args = tomllib.loads("v=" + raw.rstrip().removesuffix(","))["v"]
+                # Undo the exact line break and indent added when disabling.
+                if text.startswith("\n    ", stop):
+                    stop += 5
+                yield name, args, False, (pos, stop, raw)
+                name = ""
+            pos = stop
+        elif text[pos] == "[":
+            # Only tomllib decides where a possibly multiline argv ends.
+            for closing in re.finditer(r"\][ \t]*,?", text[pos:end]):
+                raw = text[pos:pos + closing.end()]
+                try:
+                    args = tomllib.loads("v=" + raw.removesuffix(","))["v"]
+                    break
+                except ValueError:
+                    continue
+            else:
+                raise ValueError("Invalid startup command.")
+            stop = pos + len(raw)
+            yield name, args, True, (pos, stop, raw)
+            pos, name = stop, ""
+        else:
+            pos += 1
+
+
+DESKTOP_PROGRAMS = {
+    "sooprtheme", "sooprwm", "sooprctl", "wallpaper", "awww", "awww-daemon",
+    "swww", "swww-daemon", "waybar", "swaync", "hypridle", "hyprlock",
+}
+DESKTOP_PREFIXES = ("polkit", "xdg-desktop-portal", "pipewire", "wireplumber",
+                    "at-spi", "gnome-keyring", "geoclue")
+
+
+def startup_name(name, args, desktop_id=""):
+    """Filter executable identities, leaving ordinary apps and their arguments alone."""
+    if not args:
+        return None
+    program = Path(args[0]).name
+    if program in ("sh", "bash", "dash", "zsh") and len(args) >= 3 and "c" in args[1]:
+        script = args[2]
+        if (re.search(r"(?:^|[;&|\n])\s*(?:exec\s+)?(?:\S*/)?[as]www-daemon\b", script)
+                or "wl-paste" in script and "--watch cliphist store" in script):
+            return None
+        try:
+            args = shlex.split(script)
+        except ValueError:
+            return name or program
+    for arg in args:
+        if arg in ("exec", "env", "/usr/bin/env", "nohup") or arg.startswith("-") or "=" in arg:
+            continue
+        program = Path(arg).name
+        break
+    if program == "soopr-check-updates":
+        return "Update Checker"
+    if name.casefold() == "wallpaper" and program in ("sh", "bash", "dash", "zsh"):
+        return None
+    for identity in (program.lower(), desktop_id.lower()):
+        if identity in DESKTOP_PROGRAMS or identity.startswith(DESKTOP_PREFIXES):
+            return None
+    return name or program
+
+
+class StartupFiles:
+    def __init__(self, root=CONFIG, system=None):
+        self.config = root / "soopr/soopr.toml"
+        self.user = root / "autostart"
+        dirs = os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg"
+        self.system = system if system is not None else [Path(d) / "autostart" for d in dirs.split(":") if d]
+
+    def text(self):
+        try:
+            return self.config.read_bytes().decode("utf-8")
+        except FileNotFoundError:
+            return ""
+
+    def list(self):
+        text = self.text()
+        rows = []
+        for name, args, enabled, key in entries(text):
+            title = startup_name(name, args)
+            if title:
+                rows.append(Startup("soopr", title, shlex.join(args), enabled, key))
+        seen = set()
+        for folder in [self.user, *self.system]:
+            for path in sorted(folder.glob("*.desktop")):
+                if path.name in seen:
+                    continue
+                seen.add(path.name)
+                key = GLib.KeyFile()
+                group = "Desktop Entry"
+                try:
+                    key.load_from_file(str(path), GLib.KeyFileFlags.NONE)
+                    keys = key.get_keys(group)[0]
+                    hidden = "Hidden" in keys and key.get_boolean(group, "Hidden")
+                    # A user override can contain just Hidden=true. Restore the
+                    # system entry in that case, never write into /etc.
+                    if hidden and "Exec" not in keys and folder == self.user:
+                        base = next((d / path.name for d in self.system if (d / path.name).is_file()), None)
+                        if base:
+                            path = base
+                            key.load_from_file(str(base), GLib.KeyFileFlags.NONE)
+                    name = key.get_locale_string(group, "Name", None) or path.stem
+                    command = key.get_string(group, "Exec")
+                    try:
+                        args = shlex.split(command)
+                    except ValueError:
+                        args = command.split()
+                    title = startup_name(name, args, path.stem)
+                    if title:
+                        rows.append(Startup("XDG", title, command, not hidden, path))
+                except GLib.Error:
+                    continue
+        return rows
+
+    def save(self, original, edited):
+        def protected(text):
+            return [(name, enabled, raw) for name, args, enabled, (_, _, raw) in entries(text)
+                    if startup_name(name, args) is None]
+
+        if protected(original) != protected(edited):
+            raise ValueError("This edit would change a session service.")
+        if original != self.text():
+            raise ValueError("Configuration changed. Reopen Startup Apps.")
+        atomic_write(self.config.resolve(), edited)
+
+    def toggle(self, row):
+        if row.source == "XDG":
+            path = row.key
+            key = GLib.KeyFile()
+            key.load_from_file(str(path), GLib.KeyFileFlags.KEEP_COMMENTS | GLib.KeyFileFlags.KEEP_TRANSLATIONS)
+            key.set_boolean("Desktop Entry", "Hidden", row.enabled)
+            atomic_write(self.user / path.name, key.to_data()[0])
+            return
+        text = self.text()
+        for _, args, enabled, key in entries(text):
+            if key != row.key or enabled != row.enabled or shlex.join(args) != row.command:
+                continue
+            start, end, raw = key
+            replacement = "# soopr-off " + json.dumps(raw, ensure_ascii=False) + "\n    " if enabled else raw
+            edited = text[:start] + replacement + text[end:]
+            self.save(text, edited)
+            return
+        raise ValueError("Startup list changed. Reopen Startup Apps.")
+
+    def add(self, name, command):
+        args = shlex.split(command)
+        if not name.strip() or not args or not args[0] or "\0" in command:
+            raise ValueError("Enter a name and a command.")
+        if startup_name(name, args) is None:
+            raise ValueError("This command is managed by the desktop session.")
+        original = text = self.text()
+        bounds = locate_commands(text)
+        if not bounds:
+            if "autostart" in tomllib.loads(text):
+                header = re.search(r"(?m)^\s*\[autostart\][^\n]*", text)
+                if not header:
+                    raise ValueError("No editable autostart section.")
+                pos = header.end()
+                text = text[:pos] + "\ncommands = []" + text[pos:]
+            else:
+                text += "\n[autostart]\ncommands = []\n"
+            bounds = locate_commands(text)
+        # Insert before the first item so a trailing comma is never required on existing items.
+        pos, _ = bounds
+        line = ("\n    # soopr-name " + json.dumps(name.strip(), ensure_ascii=False)
+                + "\n    " + json.dumps(args, ensure_ascii=False) + ",\n")
+        self.save(original, text[:pos] + line + text[pos:])
+
+
+CSS = """
+window.monitor { background: transparent; border: none; box-shadow: none;
+    color: @window_fg_color; font-family: Inter, "Noto Sans", sans-serif;
+    font-size: 13px; font-variant-numeric: tabular-nums; }
+.monitor .panel { background: @soopr_panel_bg; border-radius: 18px;
+    border: 1px solid @soopr_panel_border; }
+.monitor .header { padding: 0 16px 0 20px; min-height: 52px;
+    border-bottom: 1px solid @soopr_panel_border; }
+.monitor .sidebar { background: @soopr_card_bg; padding: 16px 10px;
+    border-right: 1px solid @soopr_panel_border; }
+.monitor .page { padding: 14px 16px; }
+.monitor .card { padding: 10px 13px; background: @soopr_card_bg;
+    border: 1px solid @soopr_panel_border; border-radius: 14px; }
+.monitor .title { font-weight: 700; font-size: 16px; }
+.monitor .bold { font-weight: 650; }
+.monitor .small { font-size: 11px; color: alpha(@window_fg_color, .82); }
+.monitor .plot { color: @accent; }
+.monitor .value { font-size: 16px; font-weight: 700; color: @accent; }
+.monitor .badge { background: alpha(@accent, .16); border-radius: 7px;
+    padding: 3px 7px; font-size: 11px; font-weight: 600; }
+.monitor .notice { color: @warning_color; font-size: 12px; }
+.monitor button, .monitor entry, .monitor searchentry { color: @window_fg_color;
+    background: alpha(@window_fg_color, .08); padding: 6px 10px; border: none;
+    min-height: 20px; border-radius: 10px; box-shadow: none; }
+.monitor button.nav { background: transparent; padding: 10px 12px; }
+.monitor button.nav:checked { background: @accent_bg_color; color: @accent_fg_color; font-weight: 650; }
+.monitor button.circle { min-height: 28px; min-width: 28px; padding: 0; border-radius: 50%; }
+.monitor button.danger { background: alpha(@destructive_bg_color, .22); }
+.monitor button.primary { background: @accent_bg_color; color: @accent_fg_color; }
+.monitor button:hover { background: alpha(@accent, .32); color: @window_fg_color; }
+.monitor button.circle:hover { background: alpha(@window_fg_color, .16); }
+.monitor button.danger:hover { background: @destructive_bg_color; color: @destructive_fg_color; }
+.monitor button:disabled { opacity: .5; }
+.monitor .column { border-radius: 6px; padding: 3px 0; font-size: 12px; }
+.monitor listview, .monitor listview row { background: transparent; color: @window_fg_color; }
+.monitor listview row { padding: 0; border-radius: 8px; }
+.monitor listview row:hover { background: alpha(@window_fg_color, .06); }
+.monitor listview row:selected { background: alpha(@accent, .22); }
+.monitor .process { padding: 7px 0; }
+.monitor .item { padding: 7px 0; }
+.monitor .item + .item { border-top: 1px solid alpha(@window_fg_color, .10); }
+"""
+FALLBACK = """
+@define-color window_bg_color #1e1e2e;
+@define-color window_fg_color #cdd6f4;
+@define-color accent #89b4fa;
+@define-color accent_bg_color @accent;
+@define-color accent_fg_color #11111b;
+@define-color warning_color #fab387;
+@define-color destructive_bg_color #f38ba8;
+@define-color destructive_fg_color #11111b;
+@define-color soopr_panel_bg alpha(@window_bg_color, .48);
+@define-color soopr_card_bg rgba(255,255,255,.08);
+@define-color soopr_panel_border rgba(255,255,255,.16);
+"""
+
+
+def box(*children, vertical=False, gap=8, **kwargs):
+    widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL,
+                     spacing=gap, **kwargs)
+    for child in children:
+        widget.append(child)
+    return widget
+
+
+def label(text="", style="", expand=False, **kwargs):
+    w = Gtk.Label(label=text, xalign=0, hexpand=expand, css_classes=style.split(), **kwargs)
+    if expand:
+        w.set_ellipsize(Pango.EllipsizeMode.END)
+    return w
+
+
+def pointer(widget):
+    widget.set_cursor_from_name("pointer")
+    return widget
+
+
+def button(text, action, style=""):
+    w = pointer(Gtk.Button(css_classes=style.split(), valign=Gtk.Align.CENTER))
+    w.set_label(text)
+    w.connect("clicked", lambda _: action())
+    return w
+
+
+def scroll(child):
+    return Gtk.ScrolledWindow(child=child, vexpand=True, hexpand=True,
+                              hscrollbar_policy=Gtk.PolicyType.NEVER)
+
+
+def clear(widget):
+    while child := widget.get_first_child():
+        widget.remove(child)
+
+
+def color(widget):
+    rgb = widget.get_color()
+    return rgb.red, rgb.green, rgb.blue
+
+
+class Chart(Gtk.DrawingArea):
+    __gtype_name__ = "SooprMonitorChart"
+
+    def __init__(self, dual=False, height=48):
+        super().__init__(content_height=height, hexpand=True, vexpand=True, css_classes=["plot"])
+        self.data = deque(maxlen=60)
+        self.dual = dual
+        self.set_draw_func(self.paint)
+
+    def update(self, point):
+        self.data.append(point)
+        self.queue_draw()
+
+    def paint(self, widget, cr, width, height):
+        ink, accent = color(widget.get_parent()), color(widget)
+        cr.set_antialias(cairo.ANTIALIAS_BEST)
+        cr.set_line_width(1)
+        cr.set_source_rgba(*ink, .10)
+        for i in range(1, 4):
+            y = int(height * i / 4) + .5
+            cr.move_to(0, y)
+            cr.line_to(width, y)
+        cr.stroke()
+        if not self.data:
+            return
+        peak = max(1, max(map(max, self.data)) * 1.12) if self.dual else 100
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        for index, rgb in enumerate((accent, ink) if self.dual else (accent,)):
+            x0 = (60 - len(self.data)) * width / 59
+            for i, point in enumerate(self.data):
+                x = x0 + i * width / 59
+                y = height - 2 - (height - 4) * point[index] / peak
+                cr.line_to(x, y)
+            path = cr.copy_path()
+            cr.line_to(width, height)
+            cr.line_to(x0, height)
+            gradient = cairo.LinearGradient(0, 0, 0, height)
+            gradient.add_color_stop_rgba(0, *rgb, .27 if index == 0 else .10)
+            gradient.add_color_stop_rgba(1, *rgb, .01)
+            cr.set_source(gradient)
+            cr.fill()
+            cr.append_path(path)
+            cr.set_source_rgba(*rgb, 1 if index == 0 else .75)
+            cr.set_line_width(1.9 if index == 0 else 1.4)
+            cr.stroke()
+
+
+class Bars(Gtk.DrawingArea):
+    __gtype_name__ = "SooprMonitorBars"
+
+    def __init__(self, cores=False):
+        super().__init__(content_height=8, hexpand=True, css_classes=["plot"])
+        self.cores, self.values = cores, []
+        self.set_draw_func(self.paint)
+
+    def update(self, values):
+        self.values = values
+        if self.cores:
+            self.set_content_height(16 * ((len(values) + 7) // 8))
+        self.queue_draw()
+
+    def paint(self, widget, cr, width, height):
+        ink, accent = color(widget.get_parent()), color(widget)
+        cr.set_line_width(5)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+
+        def bar(x, y, length, rgb, opacity):
+            if length > 0:
+                cr.set_source_rgba(*rgb, opacity)
+                cr.move_to(x, y)
+                cr.line_to(x + length, y)
+                cr.stroke()
+
+        if self.cores:
+            cr.set_font_size(10)
+            cell = width / min(8, max(1, len(self.values)))
+            for i, value in enumerate(self.values):
+                x, y = i % 8 * cell, i // 8 * 16 + 8
+                cr.set_source_rgba(*ink, .84)
+                cr.move_to(x, y + 3)
+                cr.show_text(str(i + 1))
+                bar(x + 21, y, cell - 33, ink, .13)
+                bar(x + 21, y, (cell - 33) * value / 100, accent, 1)
+        else:
+            x = 3
+            for value, rgb, opacity in zip(self.values, (accent, accent, ink), (1, .47, .15)):
+                length = value / max(1, sum(self.values)) * width
+                bar(x, height / 2, length - 7, rgb, opacity)
+                x += length
+
+
+class Performance:
+    def __init__(self):
+        self.charts = {k: Chart(k in ("disk", "network"), h) for k, h in
+                       (("cpu", 56), ("memory", 38), ("disk", 48), ("network", 48))}
+        self.stats = {}
+        self.cores = Bars(True)
+        self.ram = Bars()
+
+        def field(name, style="small", expand=True):
+            self.stats[name] = label("", style, expand)
+            return self.stats[name]
+
+        def card(*children):
+            return box(*children, vertical=True, gap=5, css_classes=["card"])
+
+        cpu = card(box(label("CPU", "bold"), field("clock"), field("cpu", "value", False)),
+                   self.charts["cpu"], self.cores, field("load"))
+        memory_card = card(box(label("Memory", "bold"), field("swap"), field("ram", "value", False)),
+                           self.charts["memory"], self.ram, field("segments"))
+
+        def traffic(key, title):
+            return card(box(label(title, "bold"), field(key + "_device")),
+                        field(key + "_rate", "bold"), self.charts[key], field(key + "_total"))
+
+        io = box(traffic("disk", "Disk"), traffic("network", "Network"), homogeneous=True)
+        self.widget = scroll(box(cpu, memory_card, io, box(label("GPU", "bold"), field("gpu")),
+                                 vertical=True, gap=10, css_classes=["page"]))
+
+    def update(self, sample):
+        def show(name, text):
+            self.stats[name].set_text(text)
+            self.stats[name].set_tooltip_text(text)
+
+        usage = sample["cpu"]
+        total = usage.get("cpu", 0)
+        self.charts["cpu"].update((total,))
+        self.cores.update([v for k, v in usage.items() if k != "cpu"])
+        show("cpu", f"{total:.1f}%")
+        show("clock", "   ·   ".join(filter(None, (sample["freq"], sample["temp"]))))
+        show("load", f"{sample['cores']}      Load  1 / 5 / 15 min     {sample['load']}")
+        used, cache, free, swap, capacity = sample["memory"]
+        size = used + cache + free
+        self.charts["memory"].update((100 * used / max(size, 1),))
+        self.ram.update((used, cache, free))
+        show("ram", f"{used/GIB:.2f} / {size/GIB:.2f} GiB")
+        show("swap", f"Swap  {swap/GIB:.1f} / {capacity/GIB:.1f} GiB{sample['zram']}")
+        show("segments", f"Used   {used/GIB:.2f} GiB       Cached   {cache/GIB:.2f} GiB"
+                         f"       Free   {free/GIB:.2f} GiB")
+        for name, a, b, device in (("disk", "Read", "Write", "drives"), ("network", "Down", "Up", "interfaces")):
+            rate, session = sample[name]
+            self.charts[name].update(rate)
+            show(name + "_device", sample[device])
+            show(name + "_rate", f"{a}  {amount(rate[0])}/s     {b}  {amount(rate[1])}/s")
+            show(name + "_total", f"Session   {a} {amount(session[0])}   {b} {amount(session[1])}")
+        show("gpu", sample["gpu"])
+
+
+class Processes:
+    columns = (("Name", "name", -1), ("PID", "pid", 74), ("CPU %", "cpu", 80),
+               ("RAM MiB", "rss", 92), ("Status", "state", 92))
+    states = {"S": "Sleeping", "I": "Idle", "D": "Waiting", "R": "Running", "Z": "Zombie",
+              "T": "Stopped", "t": "Traced", "X": "Dead"}
+
+    def __init__(self, window):
+        self.window = window
+        self.tasks, self.rows = {}, []
+        self.sort, self.reverse = "cpu", True
+        self.current = None
+        self.search = Gtk.SearchEntry(placeholder_text="Search by name or PID", hexpand=True)
+        self.search.connect("search-changed", lambda *_: self.refresh())
+        self.headers = {}
+        heading = box()
+        for title, key, width in self.columns:
+            w = button(title, lambda k=key: self.order(k), "column")
+            w.set_size_request(width, -1)
+            w.set_hexpand(width < 0)
+            self.headers[key] = w
+            heading.append(w)
+        self.model = Gtk.StringList()
+        self.selection = Gtk.SingleSelection(model=self.model, autoselect=False, can_unselect=True)
+        self.selection.connect("notify::selected", self.select)
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self.setup)
+        factory.connect("bind", self.bind)
+        view = Gtk.ListView(model=self.selection, factory=factory)
+        self.info = label("Select a process to view details", "bold", True)
+        self.command = label("", "small", True, selectable=True)
+        self.pause = button("Pause", self.toggle_pause)
+        self.end = button("End Task", lambda: self.action(signal.SIGTERM))
+        self.kill = button("Force Kill", lambda: self.action(signal.SIGKILL), "danger")
+        self.count = label("", "small", True)
+        actions = box(self.count, self.pause, self.end, self.kill)
+        self.widget = box(self.search, heading, scroll(view),
+                          box(self.info, self.command, actions, vertical=True, css_classes=["card"]),
+                          vertical=True, css_classes=["page"])
+        self.refresh()
+
+    def setup(self, _factory, item):
+        row = pointer(box(css_classes=["process"]))
+        row.cells = []
+        for _, _, width in self.columns:
+            cell = label("", expand=width < 0)
+            cell.set_size_request(width, -1)
+            if width > 0:
+                cell.set_xalign(.5)
+                cell.set_ellipsize(Pango.EllipsizeMode.END)
+            else:
+                cell.set_margin_start(8)
+            row.cells.append(cell)
+            row.append(cell)
+        item.set_child(row)
+
+    def bind(self, _factory, item):
+        row = self.rows[item.get_position()]
+        for cell, text in zip(item.get_child().cells, (
+                row.name, str(row.pid), f"{row.cpu:.1f}", f"{row.rss/MIB:.1f}",
+                self.states.get(row.state, row.state))):
+            cell.set_text(text)
+
+    def order(self, key):
+        self.reverse = not self.reverse if key == self.sort else key in ("cpu", "rss")
+        self.sort = key
+        self.refresh()
+
+    def refresh(self):
+        for title, key, _ in self.columns:
+            suffix = (" ↓" if self.reverse else " ↑") if key == self.sort else ""
+            self.headers[key].set_label(title + suffix)
+        query = self.search.get_text().casefold().strip()
+        self.rows = [p for p in self.tasks.values() if query in p.name.casefold() or query in str(p.pid)]
+        self.rows.sort(key=lambda p: p.name.casefold() if self.sort == "name" else getattr(p, self.sort),
+                       reverse=self.reverse)
+        selected = self.current.identity if self.current else None
+        index = next((i for i, p in enumerate(self.rows) if p.identity == selected), Gtk.INVALID_LIST_POSITION)
+        self.model.splice(0, self.model.get_n_items(), [str(p.pid) for p in self.rows])
+        self.selection.set_selected(index)
+        self.count.set_text(f"{len(self.rows)} processes")
+        self.select()
+
+    def select(self, *_):
+        i = self.selection.get_selected()
+        row = self.rows[i] if i < len(self.rows) else None
+        self.current = row
+        for action in (self.pause, self.end, self.kill):
+            action.set_sensitive(row is not None)
+        self.pause.set_label("Resume" if row and row.state == "T" else "Pause")
+        if row:
+            self.info.set_text(f"{row.name}    PID {row.pid}    PPID {row.parent}    Threads {row.threads}")
+            cmd = read(PROC / str(row.pid) / "cmdline").rstrip("\0").replace("\0", " ") or row.name
+        else:
+            self.info.set_text("Select a process to view details")
+            cmd = ""
+        self.command.set_text(cmd)
+        self.command.set_tooltip_text(cmd or None)
+
+    def toggle_pause(self):
+        self.action(signal.SIGCONT if self.current and self.current.state == "T" else signal.SIGSTOP)
+
+    def action(self, sig):
+        if not self.current:
+            return
+        try:
+            send_action(self.current, sig)
+            self.window.message(f"{sig.name} sent to {self.current.name}")
+        except (OSError, ValueError, IndexError) as error:
+            self.window.message(str(error) or "Process unavailable.")
+
+
+class StartupPage:
+    def __init__(self, window, files):
+        self.window, self.files = window, files
+        self.rows = box(vertical=True)
+        self.name = Gtk.Entry(placeholder_text="Name", width_chars=12)
+        self.command = Gtk.Entry(placeholder_text="Command and arguments", hexpand=True)
+        self.form = box(self.name, self.command, button("Save", self.add, "primary"), visible=False)
+        self.widget = box(box(label("Start at login", "bold", True),
+                              button("+ Add Startup App", self.show_form)), self.form,
+                          scroll(self.rows), vertical=True, css_classes=["page"])
+
+    def show_form(self):
+        self.form.set_visible(not self.form.get_visible())
+        if self.form.get_visible():
+            self.name.grab_focus()
+
+    def add(self):
+        name, command = self.name.get_text(), self.command.get_text()
+        self.load(lambda: self.files.add(name, command), True)
+
+    def load(self, change=None, adding=False):
+        if not self.widget.get_sensitive():
+            return
+        self.widget.set_sensitive(False)
+
+        def work():
+            try:
+                if change:
+                    change()
+                rows = self.files.list()
+                GLib.idle_add(self.display, rows, adding, "")
+            except (OSError, ValueError, GLib.Error, TypeError) as error:
+                GLib.idle_add(self.display, [], False, str(error))
+
+        # Finish an atomic edit even if the window closes immediately.
+        Thread(target=work, daemon=change is None).start()
+
+    def display(self, rows, added, error):
+        self.widget.set_sensitive(True)
+        if error:
+            self.window.message(error)
+            return
+        if added:
+            self.name.set_text("")
+            self.command.set_text("")
+            self.form.set_visible(False)
+        clear(self.rows)
+        if not rows:
+            self.rows.append(label("No startup applications found.", "small"))
+        elif len(rows) == 1 and rows[0].name == "Update Checker":
+            self.rows.append(label("Check for available updates when you sign in.", "small"))
+        for row in rows:
+            toggle = pointer(Gtk.Switch(active=row.enabled, valign=Gtk.Align.CENTER))
+            toggle.connect("state-set", self.toggle, row)
+            name = box(label(row.name, "bold", True), label(row.source, "badge"))
+            details = label(" ".join(row.command.split()), "small", True)
+            details.set_tooltip_text(row.command)
+            info = box(name, details, gap=4, vertical=True, hexpand=True)
+            self.rows.append(box(info, toggle, gap=18, css_classes=["card"]))
+
+    def toggle(self, _switch, _state, row):
+        self.load(lambda: self.files.toggle(row))
+        return True
+
+
+PAGES = (("Performance", "gauge"),
+         ("Processes", "processes"), ("Startup Apps", "startup"),
+         ("System", "system"))
+
+
+def rounded_rect(cr, x, y, width, height, radius):
+    cr.new_sub_path()
+    for i, (cx, cy) in enumerate(((x + width - radius, y + radius),
+                                  (x + width - radius, y + height - radius),
+                                  (x + radius, y + height - radius),
+                                  (x + radius, y + radius))):
+        cr.arc(cx, cy, radius, (i - 1) * pi / 2, i * pi / 2)
+    cr.close_path()
+
+
+def cpu(cr):
+    rounded_rect(cr, 4, 4, 10, 10, 2)
+    rounded_rect(cr, 7, 7, 4, 4, 0.8)
+    for pin in (7, 11):
+        for edge, end in ((4, 1.5), (14, 16.5)):
+            cr.move_to(pin, edge)
+            cr.line_to(pin, end)
+            cr.move_to(edge, pin)
+            cr.line_to(end, pin)
+
+
+def gauge(cr):
+    cr.arc(9, 10, 7.3, 0.78 * pi, 2.22 * pi)
+    cr.move_to(9, 10)
+    cr.line_to(12.4, 6.6)
+    cr.new_sub_path()
+    cr.arc(9, 10, 0.85, 0, 2 * pi)
+
+
+def processes(cr):
+    for y in (4, 9, 14):
+        cr.move_to(2, y)
+        cr.line_to(2.6, y)
+        cr.move_to(6, y)
+        cr.line_to(16, y)
+
+
+def startup(cr):
+    cr.arc(9, 9.5, 6.8, -0.3 * pi, 1.3 * pi)
+    cr.move_to(9, 1.5)
+    cr.line_to(9, 8)
+
+
+def system(cr):
+    rounded_rect(cr, 2, 2, 14, 14, 3)
+    cr.move_to(9, 5.5)
+    cr.line_to(9, 5.7)
+    cr.move_to(9, 9)
+    cr.line_to(9, 12.5)
+
+
+ICON_PATHS = {"cpu": cpu, "gauge": gauge, "processes": processes,
+              "startup": startup, "system": system}
+
+
+class ForegroundIcon(Gtk.DrawingArea):
+    # GTK caches drawing area snapshots even when the inherited color changes.
+    def do_css_changed(self, change):
+        Gtk.DrawingArea.do_css_changed(self, change)
+        self.queue_draw()
+
+
+def paint_control(widget, cr, width, height, close):
+    Gdk.cairo_set_source_rgba(cr, widget.get_color())
+    cr.translate(width / 2, height / 2)
+    cr.set_line_width(1.65)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    if close:
+        cr.move_to(-4, -4)
+        cr.line_to(4, 4)
+        cr.move_to(4, -4)
+        cr.line_to(-4, 4)
+    else:
+        cr.move_to(-4.7, 2)
+        cr.line_to(4.7, 2)
+    cr.stroke()
+
+
+def control_icon(close):
+    icon = ForegroundIcon(content_width=12, content_height=12)
+    icon.set_draw_func(paint_control, close)
+    return icon
+
+
+def paint_icon(widget, cr, width, height, path):
+    # Inherit the button foreground, including the selected accent foreground.
+    Gdk.cairo_set_source_rgba(cr, widget.get_color())
+    cr.translate((width - 18) / 2, (height - 18) / 2)
+    cr.set_line_width(1.8)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    path(cr)
+    cr.stroke()
+
+
+def outline_icon(name):
+    icon = ForegroundIcon(content_width=18, content_height=18, valign=Gtk.Align.CENTER)
+    icon.set_draw_func(paint_icon, ICON_PATHS[name])
+    return icon
+
+
+class Monitor(Gtk.ApplicationWindow):
+    __gtype_name__ = "SooprMonitorMonitor"
+
+    def __init__(self, app, files=None, theme=THEME, polling=True):
+        super().__init__(application=app, title="System Monitor", decorated=False,
+                         default_width=860, default_height=580, css_classes=["monitor"])
+        self.closed = self.busy = False
+        self.polling = polling
+        self.page = "Performance"
+        self.timer = self.notice_timer = 0
+        self.theme = theme
+        self.provider = Gtk.CssProvider()
+        self.css_errors = []
+        self.provider.connect("parsing-error", lambda _, _section, e: self.css_errors.append(str(e)))
+        Gtk.StyleContext.add_provider_for_display(self.get_display(), self.provider,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        self.load_style()
+        self.watch = Gio.File.new_for_path(str(theme)).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+        self.watch.connect("changed", self.theme_changed)
+        self.connect("realize", self.identify)
+        self.connect("close-request", self.shutdown)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.key)
+        self.add_controller(keys)
+        self.title_label = label(self.page, "title", True)
+        handle = Gtk.WindowHandle(hexpand=True)
+        handle.set_child(box(outline_icon("cpu"),
+                             label("System Monitor", "bold", width_chars=17), self.title_label))
+        header = box(handle, gap=6, css_classes=["header"])
+        for tooltip, action in (("Minimize", self.minimize), ("Close", self.close)):
+            control = button("", action, "circle")
+            control.set_child(control_icon(tooltip == "Close"))
+            control.set_tooltip_text(tooltip)
+            header.append(control)
+        self.sampler = Sampler()
+        self.performance = Performance()
+        self.process = Processes(self)
+        self.startup = StartupPage(self, files or StartupFiles())
+        self.system = box(vertical=True, gap=0, css_classes=["card"], valign=Gtk.Align.START)
+        self.system_rows = []
+        self.stack = Gtk.Stack(hexpand=True, vexpand=True, hhomogeneous=False, vhomogeneous=False)
+        self.nav = {}
+        sidebar = box(vertical=True, gap=5, css_classes=["sidebar"], width_request=166)
+        for (name, icon), widget in zip(PAGES, (self.performance.widget, self.process.widget,
+                                                 self.startup.widget, scroll(box(self.system, css_classes=["page"])))):
+            self.stack.add_named(widget, name)
+            nav = pointer(Gtk.ToggleButton(css_classes=["nav"]))
+            nav.set_child(box(outline_icon(icon), label(name)))
+            nav.connect("clicked", lambda _, page=name: self.show_page(page))
+            self.nav[name] = nav
+            sidebar.append(nav)
+        self.notice = label("", "notice", True, visible=False, margin_start=16, margin_end=16)
+        sidebar.append(Gtk.Box(vexpand=True))
+        sidebar.append(label("  Live   ·   1 second", "small", margin_bottom=4))
+        content = box(self.notice, self.stack, vertical=True, gap=0, hexpand=True)
+        panel = box(header, box(sidebar, content, gap=0), vertical=True, gap=0,
+                    css_classes=["panel"], overflow=Gtk.Overflow.HIDDEN)
+        self.set_child(panel)
+        self.show_page(self.page)
+        if polling:
+            self.timer = GLib.timeout_add(1000, self.poll)
+
+    def identify(self, *_):
+        surface = self.get_surface()
+        if isinstance(surface, GdkWayland.WaylandToplevel):
+            surface.set_application_id(APP_ID)
+
+    def key(self, _controller, key, *_):
+        if key == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def theme_changed(self, _monitor, file, other, *_):
+        if any(f and f.get_basename() in ("gtk.css", "gtk4.css") for f in (file, other)):
+            self.load_style()
+
+    def load_style(self):
+        theme = read(self.theme / "gtk4.css")
+        if "@define-color soopr_panel_bg " not in theme:
+            theme = read(self.theme / "gtk.css")
+        self.provider.load_from_string(FALLBACK + theme + "\n" + CSS)
+        self.queue_draw()
+
+    def message(self, text):
+        self.notice.set_text(text.replace("\n", " "))
+        self.notice.set_tooltip_text(text)
+        self.notice.set_visible(True)
+        if self.notice_timer:
+            GLib.source_remove(self.notice_timer)
+
+        def hide():
+            self.notice_timer = 0
+            self.notice.set_visible(False)
+            return GLib.SOURCE_REMOVE
+        self.notice_timer = GLib.timeout_add(4000, hide)
+
+    def show_page(self, name):
+        self.page = name
+        self.title_label.set_text(name)
+        self.stack.set_visible_child_name(name)
+        for key, nav in self.nav.items():
+            nav.set_active(key == name)
+            nav.queue_draw()
+        if name == "Startup Apps":
+            self.startup.load()
+        if name != "Processes":
+            self.process.tasks = {}
+            self.process.refresh()
+        if self.polling:
+            self.poll()
+
+    def poll(self):
+        if self.busy or self.closed:
+            return not self.closed
+        self.busy = True
+        page = self.page
+
+        def work():
+            try:
+                result = self.sampler.sample(page)
+                GLib.idle_add(self.update_data, result)
+            except (OSError, ValueError, IndexError, KeyError) as error:
+                GLib.idle_add(self.update_data, None, str(error))
+        Thread(target=work, daemon=True).start()
+        return GLib.SOURCE_CONTINUE
+
+    def update_data(self, result, error=None):
+        self.busy = False
+        if self.closed:
+            return
+        if error:
+            self.message(error)
+            return
+        self.performance.update(result)
+        if self.page == "Processes" and "tasks" in result:
+            self.process.tasks = result["tasks"]
+            self.process.refresh()
+        if self.page == "System" and "system" in result:
+            rows = result["system"]
+            if len(self.system_rows) != len(rows):
+                clear(self.system)
+                self.system_rows = []
+                for _ in rows:
+                    key, value = label("", "bold", width_chars=17, max_width_chars=17,
+                                       ellipsize=Pango.EllipsizeMode.END), label("", expand=True)
+                    self.system_rows.append((key, value))
+                    self.system.append(box(key, value, css_classes=["item"]))
+            for (key, value), (name, text) in zip(self.system_rows, rows):
+                key.set_text(name)
+                key.set_tooltip_text(name)
+                value.set_text(text)
+                value.set_tooltip_text(text)
+
+    def shutdown(self, *_):
+        self.closed = True
+        for timer in (self.timer, self.notice_timer):
+            if timer:
+                GLib.source_remove(timer)
+        self.watch.cancel()
+        Gtk.StyleContext.remove_provider_for_display(self.get_display(), self.provider)
+        return False
+
+
+def run_monitor():
+    GLib.set_prgname(APP_ID)
+    runtime = Path(GLib.get_user_runtime_dir())
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    address = str(runtime / f"{APP_ID}.sock")
+    # Keep a stable lock inode. A stale PID is never used as a signal target.
+    with (runtime / f"{APP_ID}.pid").open("a+") as lock, socket.socket(
+            socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            for _ in range(20):
+                try:
+                    channel.sendto(b"close", address)
+                    return 0
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(.01)
+            return 1
+        Path(address).unlink(missing_ok=True)
+        channel.bind(address)
+        lock.truncate(0)
+        lock.write(str(os.getpid()))
+        lock.flush()
+        app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
+        app.connect("activate", lambda app: Monitor(app).present())
+
+        def toggle(*_):
+            if channel.recv(32) == b"close":
+                for window in app.get_windows():
+                    window.close()
+                app.quit()
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        GLib.io_add_watch(channel.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, toggle)
+        try:
+            return app.run([])
+        finally:
+            Path(address).unlink(missing_ok=True)
+            lock.truncate(0)
+
+
+def self_test():
+    import unittest
+
+    class Tests(unittest.TestCase):
+        def test_memory_available(self):
+            sample = ("MemTotal: 4000000 kB\nMemAvailable: 3440000 kB\nMemFree: 2100000 kB\n"
+                      "Cached: 1700000 kB\nBuffers: 32000 kB\nSReclaimable: 42000 kB\n")
+            for shmem in (0, 204800):
+                used, cache, free, *_ = memory(sample + f"Shmem: {shmem} kB\n")
+                self.assertEqual(used, (4000000 - 3440000) * 1024)
+                self.assertEqual(cache, (3440000 - 2100000) * 1024)
+                self.assertEqual(free, 2100000 * 1024)
+                self.assertEqual(used + cache + free, 4000000 * 1024)
+            exhausted = memory(sample.replace("3440000", "0"))
+            self.assertEqual(exhausted[:3], (4000000 * 1024, 0, 0))
+
+        def test_counters(self):
+            before = cpu_times("cpu 10 0 5 70 5 0 0 0 2 0\ncpu0 5 0 2 35 0")
+            after = cpu_times("cpu 14 0 6 75 5 0 0 0 4 0\ncpu0 7 0 2 35 0")
+            self.assertEqual(cpu_usage(before, after), {"cpu": 50., "cpu0": 100.})
+            self.assertEqual(cpu_usage(after, after)["cpu"], 0)
+            mem = memory("MemTotal: 100 kB\nMemFree: 20 kB\nCached: 25 kB\nBuffers: 5 kB\n"
+                         "SwapTotal: 80 kB\nSwapFree: 30 kB")
+            self.assertEqual(mem, tuple(n * 1024 for n in (50, 30, 20, 50, 80)))
+            disks = disk_counters("8 0 sda 0 0 3 0 0 0 7\n8 1 sda1 0 0 3 0 0 0 7", {"sda"})
+            self.assertEqual(disks, {"sda": (1536, 3584)})
+            net = network_counters("lo: 9 0 0 0 0 0 0 0 0\nwlan0: 30 0 0 0 0 0 0 0 70")
+            self.assertEqual(net, {"wlan0": (30, 70)})
+            flow = Flow()
+            flow.update(net, 1)
+            self.assertEqual(flow.update({"wlan0": (60, 80)}, 2), ((15., 5.), (30, 10)))
+            self.assertEqual(flow.update(net, 1)[0], (0, 0))
+
+        def test_process(self):
+            row = parse_process("123 (abc ) def) S 45 0 0 0 0 0 0 0 0 0 11 12 0 0 0 0 7 0 500 0 3")
+            self.assertEqual((row.name, row.parent, row.threads, row.ticks, row.start, row.rss),
+                             ("abc ) def", 45, 7, 23, 500, PAGE_SIZE * 3))
+            for pid, name in ((1, "init"), (os.getpid(), "monitor"), (123, "sooprwm")):
+                row.pid, row.name = pid, name
+                with self.assertRaises(ValueError):
+                    send_action(row, 0)
+
+        def test_startup_filters(self):
+            for program in (*DESKTOP_PROGRAMS, *(p + "-agent" for p in DESKTOP_PREFIXES)):
+                self.assertIsNone(startup_name("Service", ["env", "LANG=C", "/usr/bin/" + program]))
+            self.assertIsNone(startup_name("", ["sh", "-c", "exec awww-daemon --no-cache"]))
+            self.assertEqual(startup_name("", ["soopr-check-updates"]), "Update Checker")
+            self.assertEqual(startup_name("Notes", ["editor", "waybar"]), "Notes")
+
+        def test_startup(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                system = root / "system"
+                system.mkdir()
+                desktop = system / "demo.desktop"
+                source = "[Desktop Entry]\nType=Application\nName=Test\nName[id]=Uji\nExec=demo %U\n"
+                desktop.write_text(source)
+                store = StartupFiles(root, [system])
+                store.config.parent.mkdir()
+                script = "'''\necho '[ok]'\necho app\n'''"
+                store.config.write_text(f"[autostart]\ncommands = [[\"sh\", \"-c\", {script}], ['waybar'], ['soopr-check-updates'], ['hypridle']]\n"
+                                        "# keep\n[theme]\npreset = 'dark'\n")
+                original = store.text()
+                with self.assertRaises(ValueError):
+                    store.save(original, original.replace("['waybar'],", ""))
+                self.assertEqual(store.text(), original)
+                (system / "portal.desktop").write_text(source.replace("demo %U", "/usr/lib/xdg-desktop-portal-gtk"))
+                store.add("A Test", 'demo "a b"')
+                rows = store.list()
+                self.assertEqual([r.source for r in rows], ["soopr"] * 3 + ["XDG"])
+                self.assertEqual(rows[0].name, "A Test")
+                self.assertEqual(rows[2].name, "Update Checker")
+                self.assertEqual(rows[2].command, "soopr-check-updates")
+                previous = store.text()
+                self.assertIn(original.split("commands = [", 1)[1], previous)
+                for i in (0, 1, 2, 3):
+                    store.toggle(store.list()[i])
+                    self.assertFalse(store.list()[i].enabled)
+                    store.toggle(store.list()[i])
+                    self.assertTrue(store.list()[i].enabled)
+                self.assertEqual(store.text(), previous)
+                self.assertIn("# keep", store.text())
+                self.assertIn(script, store.text())
+                self.assertEqual(desktop.read_text(), source)
+                override = store.user / desktop.name
+                self.assertIn("Hidden=false", override.read_text())
+                override.write_text("[Desktop Entry]\nHidden=true\n")
+                row = store.list()[-1]
+                self.assertFalse(row.enabled)
+                store.toggle(row)
+                self.assertIn("Exec=demo %U", override.read_text())
+                self.assertTrue(store.list()[-1].enabled)
+
+        @unittest.skipUnless(Gdk.Display.get_default(), "requires a GTK display")
+        def test_icons(self):
+            for name in ["cpu", *(icon for _, icon in PAGES)]:
+                icon = outline_icon(name)
+                self.assertIsInstance(icon, Gtk.DrawingArea)
+                surface = cairo.ImageSurface(cairo.FORMAT_A8, 18, 18)
+                paint_icon(icon, cairo.Context(surface), 18, 18, ICON_PATHS[name])
+                self.assertGreater(sum(surface.get_data()), 0)
+                self.assertLess(sum(surface.get_data()), 18 * 18 * 255 / 2)
+
+        @unittest.skipUnless(Gdk.Display.get_default(), "requires a GTK display")
+        def test_window(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
+                app.register(None)
+                window = Monitor(app, StartupFiles(root, []), root, polling=False)
+                window.present()
+                self.assertTrue(window.get_realized())
+                self.assertFalse(window.css_errors)
+                header = window.get_child().get_first_child()
+                controls = [w for w in header if isinstance(w, Gtk.Button)]
+                self.assertEqual([w.get_tooltip_text() for w in controls], ["Minimize", "Close"])
+                for control in controls:
+                    glyph = control.get_child()
+                    self.assertIsInstance(glyph, Gtk.DrawingArea)
+                    self.assertTrue(glyph.is_visible())
+                    self.assertGreater(glyph.get_color().alpha, 0)
+                    self.assertEqual(glyph.get_content_width(), 12)
+                    surface = cairo.ImageSurface(cairo.FORMAT_A8, 12, 12)
+                    close = control.get_tooltip_text() == "Close"
+                    paint_control(glyph, cairo.Context(surface), 12, 12, close)
+                    mask = surface.get_data()
+                    self.assertEqual(mask[6 * 12 + 6] > 128, close)
+                    self.assertEqual(mask[8 * 12 + 6] > 128, not close)
+                for name, _ in PAGES:
+                    window.show_page(name)
+                    self.assertTrue(window.nav[name].get_active())
+                    result = window.sampler.sample(name)
+                    self.assertEqual("tasks" in result, name == "Processes")
+                    window.update_data(result)
+                    if name == "Processes":
+                        window.process.selection.set_selected(0)
+                        self.assertIsNotNone(window.process.current)
+                        window.process.order("name")
+                    self.assertEqual(window.stack.get_visible_child_name(), name)
+                ctx = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 300, 56))
+                perf = window.performance
+                sample = window.sampler.sample("Performance")
+                sample["memory"] = memory("MemTotal: 4000000 kB\nMemAvailable: 3440000 kB\n"
+                                          "MemFree: 2100000 kB\nShmem: 204800 kB")
+                perf.update(sample)
+                self.assertEqual(perf.stats["ram"].get_text(), "0.53 / 3.81 GiB")
+                self.assertIn("Used   0.53 GiB", perf.stats["segments"].get_text())
+                self.assertEqual(perf.ram.values, sample["memory"][:3])
+                self.assertEqual(perf.charts["memory"].data[-1], (14.0,))
+                for chart in (*perf.charts.values(), perf.cores, perf.ram):
+                    chart.paint(chart, ctx, 300, 56)
+                window.close()
+                self.assertTrue(window.closed)
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
+    return int(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+
+
+if __name__ == "__main__":
+    sys.exit(self_test() if sys.argv[1:] == ["--self-test"] else run_monitor())

@@ -1,0 +1,1890 @@
+#!/usr/bin/env python3
+"""Transient GTK 4 settings for soopr. All configuration writes go through sooprctl."""
+import argparse
+import codecs
+from datetime import datetime
+import json
+from math import pi
+import os
+from pathlib import Path
+import platform
+from queue import Queue
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import time
+import tomllib
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+APP_ID = "soopr-settings"
+CONFIG = Path(GLib.get_user_config_dir()) / "soopr/soopr.toml"
+THEME = Path(GLib.get_user_cache_dir()) / "soopr/theme"
+LOCK_TIMEOUTS = {
+    300: "5 minutes", 600: "10 minutes", 900: "15 minutes", 1200: "20 minutes",
+    1800: "30 minutes", 2700: "45 minutes", 3600: "1 hour", 7200: "2 hours",
+    10800: "3 hours", 21600: "6 hours", 43200: "12 hours", 0: "Never",
+}
+PRESETS = {"dark": "Dark", "light": "Light", "catppuccin-mocha": "Catppuccin Mocha",
+           "catppuccin-latte": "Catppuccin Latte"}
+PRESET_POLARITY = {"dark": "dark", "light": "light",
+                   "catppuccin-mocha": "dark", "catppuccin-latte": "light"}
+AUTO_OPACITY = {"dark": {"glass": 0.48, "frosted": 0.74, "solid": 1.0},
+                "light": {"glass": 0.62, "frosted": 0.80, "solid": 1.0}}
+CATEGORIES = (
+    ("Appearance", "appearance"),
+    ("Display & Input", "display"),
+    ("Workspaces", "workspaces"),
+    ("Date & Time", "clock"),
+    ("Connectivity", "connectivity"),
+    ("Security", "security"),
+    ("System & Updates", "updates"),
+)
+
+
+def auto_opacity(preset, style):
+    values = AUTO_OPACITY[PRESET_POLARITY.get(preset, "dark")]
+    return values.get(style, values["glass"])
+
+
+def rounded_rect(cr, x, y, width, height, radius):
+    cr.new_sub_path()
+    for i, (cx, cy) in enumerate(((x + width - radius, y + radius),
+                                  (x + width - radius, y + height - radius),
+                                  (x + radius, y + height - radius),
+                                  (x + radius, y + radius))):
+        cr.arc(cx, cy, radius, (i - 1) * pi / 2, i * pi / 2)
+    cr.close_path()
+
+
+def appearance(cr):
+    cr.move_to(9, 1.5)
+    cr.curve_to(7, 4.5, 3.5, 7.5, 3.5, 11)
+    cr.curve_to(3.5, 18.3, 14.5, 18.3, 14.5, 11)
+    cr.curve_to(14.5, 7.5, 11, 4.5, 9, 1.5)
+    cr.close_path()
+    cr.move_to(6.5, 11)
+    cr.curve_to(6.5, 12.2, 7.3, 13.2, 8.4, 13.4)
+
+
+def display(cr):
+    rounded_rect(cr, 1.5, 2.5, 15, 10, 2)
+    cr.move_to(9, 12.5)
+    cr.line_to(9, 15.5)
+    cr.move_to(6, 15.5)
+    cr.line_to(12, 15.5)
+
+
+def workspaces(cr):
+    for x in (2, 11):
+        for y in (2, 11):
+            rounded_rect(cr, x, y, 5, 5, 1.3)
+
+
+def clock(cr):
+    cr.arc(9, 9, 7.2, 0, 2 * pi)
+    cr.move_to(9, 5)
+    cr.line_to(9, 9)
+    cr.line_to(12, 11)
+
+
+def connectivity(cr):
+    for radius in (11, 7.5, 4):
+        cr.new_sub_path()
+        cr.arc(9, 15, radius, -0.75 * pi, -0.25 * pi)
+    cr.move_to(9, 15)
+    cr.line_to(9, 15.2)
+
+
+def security(cr):
+    cr.move_to(9, 1.5)
+    cr.line_to(15, 4)
+    cr.line_to(15, 8)
+    cr.curve_to(15, 12, 12.5, 14.6, 9, 16.5)
+    cr.curve_to(5.5, 14.6, 3, 12, 3, 8)
+    cr.line_to(3, 4)
+    cr.close_path()
+    cr.move_to(6.5, 8.5)
+    cr.line_to(8.4, 10.4)
+    cr.line_to(11.8, 6.8)
+
+
+def updates(cr):
+    cr.translate(9, 9)
+    for _ in range(2):
+        cr.new_sub_path()
+        cr.arc(0, 0, 7, -0.91 * pi, -0.10 * pi)
+        cr.line_to(3, -2.2)
+        cr.move_to(6.65, -2.2)
+        cr.line_to(6.65, -5.9)
+        cr.rotate(pi)
+
+
+ICON_PATHS = {"appearance": appearance, "display": display, "workspaces": workspaces,
+              "clock": clock, "connectivity": connectivity, "security": security,
+              "updates": updates}
+
+
+class ForegroundIcon(Gtk.DrawingArea):
+    # GTK caches drawing area snapshots even when the inherited color changes.
+    def do_css_changed(self, change):
+        Gtk.DrawingArea.do_css_changed(self, change)
+        self.queue_draw()
+
+
+def paint_icon(widget, cr, width, height, path):
+    # Inherit the button foreground, including the selected accent foreground.
+    Gdk.cairo_set_source_rgba(cr, widget.get_color())
+    cr.translate((width - 18) / 2, (height - 18) / 2)
+    cr.set_line_width(1.8)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    path(cr)
+    cr.stroke()
+
+
+def outline_icon(name):
+    icon = ForegroundIcon(content_width=18, content_height=18, valign=Gtk.Align.CENTER)
+    icon.set_draw_func(paint_icon, ICON_PATHS[name])
+    return icon
+
+
+CSS = """
+window.settings { background: transparent; box-shadow: none; color: @window_fg_color;
+    font-family: Inter, "Noto Sans", sans-serif; font-size: 13px; }
+.settings .panel { background: @soopr_panel_bg; border: 1px solid @soopr_panel_border;
+    border-radius: 18px; }
+.settings .header { border-bottom: 1px solid @soopr_panel_border; padding: 0 16px 0 22px; }
+.settings .heading { font-weight: 700; font-size: 16px; }
+.settings .sidebar { background: @soopr_card_bg; border-right: 1px solid @soopr_panel_border;
+    padding: 16px 10px; }
+.settings .page { padding: 18px 22px 24px; }
+.settings .section { font-size: 13px; font-weight: 700; margin: 0 0 2px 4px; }
+.settings .card { border-radius: 14px; border: 1px solid @soopr_panel_border;
+    background: @soopr_card_bg; padding: 2px 14px; }
+.settings .row { min-height: 44px; padding: 2px 0; }
+.settings .row + .row { border-top: 1px solid alpha(@window_fg_color, .12); }
+.settings .detail { color: alpha(@window_fg_color, .82); font-size: 12px; }
+.settings .time { font-size: 30px; font-weight: 700; font-feature-settings: "tnum"; }
+.settings .clock { padding: 12px 0; }
+.settings .error { color: @error_color; }
+.settings button { background: alpha(@window_fg_color, .08); color: @window_fg_color;
+    border-radius: 9px; min-height: 28px; min-width: 0; padding: 1px 11px;
+    box-shadow: none; text-shadow: none; border: none; font-weight: 500; }
+.settings button.nav { background: transparent; min-height: 36px; padding: 1px 10px; }
+.settings button.close { padding: 0; border-radius: 50%; font-size: 18px; min-width: 28px; }
+.settings button:hover { background: alpha(@window_fg_color, .16); }
+.settings button.selected { background: @accent_bg_color; color: @accent_fg_color; }
+.settings .presets button { padding: 1px 7px; }
+.settings button.reset { color: @error_color; }
+.settings .badge { color: @accent; background: alpha(@accent, .15);
+    border-radius: 8px; font-size: 11px; font-weight: 600; padding: 1px 7px; }
+.settings .segments { background: alpha(@window_fg_color, .07); border-radius: 10px; padding: 3px; }
+.settings .segments button { border-radius: 7px; min-height: 26px; padding: 0 10px; }
+.settings .segments button:not(.selected):not(:hover) { background: transparent; }
+.settings button.refresh { font-size: 12px; min-height: 24px; }
+.settings scale { padding: 8px; }
+.settings scale trough { background: alpha(@window_fg_color, .17); min-height: 6px; border: none; }
+.settings scale highlight, .settings switch:checked { background: @accent_bg_color; }
+.settings scale slider { min-height: 16px; min-width: 16px; margin: -5px;
+    border: none; background: white; box-shadow: 0 1px 4px alpha(black, .25); }
+.settings switch { border: none; }
+.settings .panel.auth { padding: 22px; background: mix(@window_bg_color, @soopr_panel_bg, .55); }
+.settings .packages, .settings .output, .settings .output text {
+    font-family: "JetBrains Mono", monospace; font-size: 12px;
+    font-variant-numeric: tabular-nums; background: transparent; color: @window_fg_color;
+}
+.settings expander > title { padding: 8px 0; }
+.settings .output { padding: 8px; border-radius: 8px; background: alpha(@window_fg_color, .06); }
+.settings progressbar progress { background: @accent_bg_color; }
+.settings button:disabled { opacity: .52; }
+popover, dropdown popover, dropdown popover scrolledwindow,
+dropdown popover listview, dropdown popover listview row {
+    background: transparent;
+    color: @window_fg_color;
+}
+popover > contents, popover > arrow {
+    background: mix(@window_bg_color, @soopr_panel_bg, .34);
+    color: @window_fg_color;
+    border: 1px solid @soopr_panel_border;
+}
+popover > contents {
+    border-radius: 14px;
+    box-shadow: 0 6px 20px alpha(black, .20);
+    padding: 6px;
+}
+dropdown popover listview row {
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+dropdown popover listview row:hover { background: alpha(@accent, .16); }
+dropdown popover listview row:selected { background: alpha(@accent, .30); }
+popover entry, popover search, popover searchentry, .settings passwordentry {
+    background: alpha(@window_fg_color, .08);
+    color: @window_fg_color;
+    border: 1px solid @soopr_panel_border;
+    border-radius: 10px;
+    padding: 6px 9px;
+    box-shadow: none;
+}
+popover entry:focus-within, popover search:focus-within,
+.settings passwordentry:focus-within { border-color: @accent; }
+popover text, popover search > text { background: transparent; color: @window_fg_color; }
+
+"""
+
+
+def run(*args, timeout=8, codes=(0,)):
+    result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=timeout, env=dict(os.environ, LC_ALL="C"))
+    if result.returncode not in codes:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or f"{args[0]} failed")
+    return result.stdout.strip()
+
+
+def launch(*args):
+    subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def terminal(*args):
+    for term in ("kitty", "alacritty", os.getenv("TERMINAL"), "foot", "x-terminal-emulator"):
+        if term and shutil.which(term):
+            launch(term, *([] if term in ("kitty", "foot") else ["-e"]), *args)
+            return
+    raise RuntimeError("No terminal is available.")
+
+
+def persist(key, value):
+    run("sooprctl", "set-config", key, json.dumps(value), "--persist", timeout=4)
+
+
+def hypridle_config(seconds, source=""):
+    """Replace only the automatic lock and DPMS listeners, preserving other idle actions."""
+    if not 0 <= seconds <= 43200:
+        raise ValueError("Invalid idle timeout")
+    if not re.search(r"(?m)^\s*general\s*\{", source):
+        source = """# Default soopr hypridle configuration (powered by ext-idle-notify-v1 + sooprctl DPMS)
+general {
+    lock_cmd = pidof hyprlock || hyprlock
+    before_sleep_cmd = loginctl lock-session
+    after_sleep_cmd = sooprctl dispatch dpms on
+    ignore_dbus_inhibit = false
+    ignore_systemd_inhibit = false
+}
+
+""" + source
+    managed = r"(?m)^[ \t]*on-timeout\s*=\s*(?:loginctl lock-session|hyprlock|sooprctl dispatch dpms off)\s*(?:#.*)?$"
+    source = re.sub(r"(?ms)^[ \t]*listener\s*\{.*?^[ \t]*\}[ \t]*\n?",
+                    lambda m: "" if re.search(managed, m[0]) else m[0], source).rstrip()
+    if not seconds:
+        return source + "\n"
+    return source + f"""
+
+listener {{
+    timeout = {seconds}
+    on-timeout = loginctl lock-session
+}}
+
+listener {{
+    timeout = {seconds + max(1, seconds // 2)}
+    on-timeout = sooprctl dispatch dpms off
+    on-resume = sooprctl dispatch dpms on
+}}
+"""
+
+
+def sync_hypridle(seconds):
+    path = CONFIG.parent.parent / "hypr/hypridle.conf"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = hypridle_config(seconds, path.read_text() if path.exists() else "")
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(content)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+    # Wait only on the edit worker. Do not race the exiting daemon for its D-Bus name.
+    match = ("-u", str(os.getuid()), "-x", "hypridle")
+    run("pkill", *match, codes=(0, 1))
+    if seconds:
+        deadline = time.monotonic() + 2
+        while run("pgrep", *match, codes=(0, 1)):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("hypridle did not stop")
+            time.sleep(.05)
+        launch("hypridle")
+
+
+def waybar_clock(source, use_24h, seconds):
+    # Blank comments without moving JSON offsets or altering quoted URLs/format strings.
+    clean = re.sub(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*.*?\*/',
+                   lambda m: m[0] if m[0].startswith('"') else " " * len(m[0]), source, flags=re.S)
+    clean = re.sub(r'"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])',
+                   lambda m: " " if m[0] == "," else m[0], clean)
+    json.loads(clean)
+    clock_time = "%H:%M" if use_24h else "%I:%M"
+    suffix = "" if use_24h else " %p"
+    bar = clock_time + (":%S" if seconds else "") + suffix
+    tooltip = clock_time + ":%S" + suffix
+    # Keep the rest of the JSONC (including other modules and comments) verbatim.
+    for match in reversed(list(re.finditer(r'"clock"\s*:\s*(?=\{)', clean))):
+        start = match.end()
+        clock, end = json.JSONDecoder().raw_decode(clean, start)
+        clock.pop("calendar", None)
+        actions = clock.get("actions")
+        if isinstance(actions, dict):
+            for key, action in list(actions.items()):
+                if action in ("shift_up", "shift_down", "mode"):
+                    del actions[key]
+            if not actions:
+                del clock["actions"]
+        clock.update({"format": "{:%a " + bar + "}", "interval": 1, "tooltip": True,
+                      "tooltip-format": "{:%A, %d %B %Y\n" + tooltip + "}",
+                      "on-click": "soopr-clock"})
+        indent = re.match(r"[ \t]*", source[source.rfind("\n", 0, start) + 1:]).group()
+        updated = json.dumps(clock, indent=4, ensure_ascii=False).replace("\n", "\n" + indent)
+        source = source[:start] + updated + source[end:]
+    return source
+
+
+def sync_waybar_clock():
+    path = (Path(GLib.get_user_config_dir()) / "waybar/config.jsonc").resolve()
+    if not path.is_file():
+        return
+    settings = tomllib.loads(CONFIG.read_text()).get("clock", {})
+    source = path.read_text()
+    updated = waybar_clock(source, settings.get("use_24h", False), settings.get("show_seconds", False))
+    if updated != source:
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            pending = Path(folder) / path.name
+            pending.write_text(updated)
+            shutil.copymode(path, pending)
+            os.replace(pending, path)
+    reload_waybar()
+
+
+def time_property(name):
+    try:
+        return run("timedatectl", "show", "-p", name, "--value", timeout=3)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return ""
+
+
+def time_status():
+    zone = time_property("Timezone")
+    if not zone:
+        try:
+            zone = str(Path("/etc/localtime").resolve(strict=True).relative_to("/usr/share/zoneinfo"))
+        except (OSError, ValueError, RuntimeError):
+            pass
+    flags = {"yes": True, "no": False, "true": True, "false": False}
+    return (zone, flags.get(time_property("NTP").lower()),
+            flags.get(time_property("NTPSynchronized").lower()))
+
+
+def timezones():
+    try:
+        zones = run("timedatectl", "list-timezones", timeout=5).splitlines()
+        if zones:
+            return zones
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    zones = {"UTC"}
+    for line in Path("/usr/share/zoneinfo/zone1970.tab").read_text().splitlines():
+        if line and not line.startswith("#"):
+            fields = line.split("\t")
+            if len(fields) >= 3:
+                zones.add(fields[2])
+    return sorted(zones)
+
+
+def timezone_selector():
+    """Exercise the actual popover model, including GtkSearchEntry debounce.
+
+    >>> selector = timezone_selector()
+    >>> selector.set_model(Gtk.StringList.new(["Africa/Abidjan", "Asia/Jakarta"]))
+    >>> def children(widget):
+    ...     yield widget
+    ...     child = widget.get_first_child()
+    ...     while child:
+    ...         yield from children(child)
+    ...         child = child.get_next_sibling()
+    >>> search = next(w for w in children(selector) if isinstance(w, Gtk.SearchEntry))
+    >>> search.set_text("jakarta")
+    >>> loop = GLib.MainLoop()
+    >>> _ = GLib.timeout_add(search.get_search_delay() + 100, loop.quit)
+    >>> loop.run()
+    >>> model = next(w for w in children(selector) if isinstance(w, Gtk.ListView)).get_model()
+    >>> [item.get_string() for item in model]
+    ['Asia/Jakarta']
+    >>> errors, provider = [], Gtk.CssProvider()
+    >>> _ = provider.connect("parsing-error", lambda *args: errors.append(str(args[-1])))
+    >>> provider.load_from_string(CSS)
+    >>> errors
+    []
+    """
+    selector = pointer(Gtk.DropDown(enable_search=True, sensitive=False, valign=Gtk.Align.CENTER))
+    selector.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+    selector.set_search_match_mode(Gtk.StringFilterMatchMode.SUBSTRING)
+    return selector
+
+
+def set_time_property(action, value):
+    try:
+        run("timedatectl", action, value, "--no-ask-password", timeout=5)
+    except RuntimeError as error:
+        if any(word in str(error).lower() for word in
+               ("authenticat", "authoriz", "access denied", "permission", "not permitted", "polkit")):
+            return False
+        raise
+    return True
+
+
+def reload_waybar():
+    run("pkill", "-USR2", "-u", str(os.getuid()), "-x", "waybar", codes=(0, 1), timeout=3)
+
+
+def privileged(args, password, output):
+    """Run only fixed system commands. Return False to request credentials."""
+    cached = password is None
+    if cached:
+        probe = subprocess.run(["/usr/bin/sudo", "-n", "true"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        if probe.returncode:
+            return False
+        command = ["/usr/bin/sudo", "-n", *args]
+    else:
+        command = ["/usr/bin/sudo", "-S", "-p", "", *args]
+    env = dict(os.environ, LC_ALL="C")
+    if output is None:
+        result = subprocess.run(command, input=password or b"", capture_output=True,
+                                env=env, timeout=15)
+        code, diagnostic = result.returncode, result.stderr.decode(errors="replace")
+    else:
+        # Do not interrupt a package transaction with a UI timeout.
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, env=env) as process:
+            try:
+                if password:
+                    process.stdin.write(password)
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            password = None
+            diagnostic = ""
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            while chunk := process.stdout.read1(4096):
+                text = decoder.decode(chunk).replace("\r", "\n")
+                diagnostic = (diagnostic + text)[-4096:]
+                GLib.idle_add(output, text)
+            if tail := decoder.decode(b"", final=True):
+                GLib.idle_add(output, tail)
+            code = process.wait()
+    if code:
+        if cached and "a password is required" in diagnostic.lower():
+            return False
+        if any(part in diagnostic.lower() for part in
+               ("sorry, try again", "incorrect password", "authentication failure")):
+            raise RuntimeError("Incorrect password. Please try again.")
+        if output is None:
+            raise RuntimeError(diagnostic.strip() or "Unable to apply time settings.")
+        raise RuntimeError(f"System update failed (exit {code}). See output for details.")
+    return True
+
+
+def toggle_radio(kind, enabled):
+    state = "on" if enabled else "off"
+    if kind == "Wi-Fi":
+        run("nmcli", "radio", "wifi", state)
+    else:
+        run("bluetoothctl", "power", state)
+
+
+def radio_status(kind):
+    try:
+        if kind == "Wi-Fi":
+            if "wifi" not in run("nmcli", "-t", "-f", "TYPE", "device", timeout=3).splitlines():
+                return None
+            status = run("nmcli", "radio", "wifi", timeout=3)
+            return {"enabled": True, "disabled": False}.get(status)
+        status = run("bluetoothctl", "show", timeout=3)
+        for line in status.splitlines():
+            if line.strip().startswith("Powered:"):
+                return {"yes": True, "no": False}.get(line.split(":")[-1].strip())
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def lock_screen(config):
+    for binding in config.get("bind", []):
+        action = binding.get("action")
+        if (binding.get("key", "").lower() == "l" and binding.get("mods") == ["SUPER"]
+                and isinstance(action, dict)):
+            command = action.get("spawn", [])
+            if command and Path(command[0]).name in ("swaylock", "hyprlock", "gtklock"):
+                launch(*command)
+                return
+    launch("swaylock" if shutil.which("swaylock") else "hyprlock")
+
+
+def socket_status():
+    path = os.getenv("SOOPR_SOCKET")
+    if not path:
+        return "Socket path unavailable"
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return "Unavailable"
+    if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid():
+        mode = stat.S_IMODE(info.st_mode)
+        return "0600 · current user" if mode == 0o600 else f"{mode:04o} · check permissions"
+    return "Check socket ownership"
+
+
+def system_info():
+    try:
+        distro = platform.freedesktop_os_release().get("PRETTY_NAME", "Linux")
+    except OSError:
+        distro = "Linux"
+    try:
+        mem = {line.split(":")[0]: int(line.split()[1])
+               for line in Path("/proc/meminfo").read_text().splitlines()}
+        total = mem["MemTotal"] / 1048576
+        memory = f"{total - mem['MemAvailable'] / 1048576:.1f} of {total:.1f} GiB used"
+    except (OSError, KeyError, ValueError, IndexError):
+        memory = "Unavailable"
+    try:
+        version = run("sooprwm", "--version", timeout=3)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        try:
+            version = json.loads(run("sooprctl", "--json", "version")).get("version", "Unavailable")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            version = "Unavailable"
+    return distro, platform.release(), memory, version
+
+
+def reset_defaults():
+    run("sooprctl", "init", "--force", timeout=60)
+    run("sooprctl", "reload")
+    run("sooprtheme", "set", "dark", timeout=50)
+    if shutil.which("swaync-client"):
+        run("swaync-client", "-R", "-sw", codes=(0, 1))
+
+
+def pointer(widget):
+    widget.set_cursor_from_name("pointer")
+    return widget
+
+
+def button(title, action, style=None):
+    widget = pointer(Gtk.Button(label=title, valign=Gtk.Align.CENTER))
+    if style:
+        widget.add_css_class(style)
+    widget.connect("clicked", lambda *_: action())
+    return widget
+
+
+def label(text, style=None, **kwargs):
+    widget = Gtk.Label(label=text, xalign=0, **kwargs)
+    if style:
+        widget.add_css_class(style)
+    return widget
+
+
+def column(spacing=0, **kwargs):
+    return Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing, **kwargs)
+
+
+def worker(queue):
+    while (job := queue.get()) is not None:
+        task, done = job
+        try:
+            result = task()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            GLib.idle_add(done, None, str(error))
+        else:
+            GLib.idle_add(done, result, None)
+
+
+class UpdatePanel(Gtk.Box):
+    """Keep a single transaction and log alive across page changes."""
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.window = window
+        self.upgrading = False
+        self.timer = None
+        self.summary = label("", hexpand=True)
+        self.timestamp = label("", "detail")
+        header = column(3)
+        header.append(self.summary)
+        header.append(self.timestamp)
+        self.details = pointer(Gtk.Expander(label_widget=header))
+        self.append(self.details)
+        self.packages = label("", "packages", selectable=True, valign=Gtk.Align.START)
+        self.package_list = Gtk.ScrolledWindow(child=self.packages, min_content_height=144)
+        controls = Gtk.Box(spacing=8, css_classes=["row"])
+        self.check = button("Check for Updates", self.refresh)
+        self.upgrade = button("Run System Update", self.start_upgrade, "selected")
+        controls.append(self.check)
+        controls.append(self.upgrade)
+        self.append(controls)
+        self.progress = Gtk.ProgressBar(visible=False, show_text=True)
+        self.append(self.progress)
+        self.log = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                                wrap_mode=Gtk.WrapMode.CHAR, css_classes=["output"])
+        self.output = pointer(Gtk.Expander(label="Update output", visible=False))
+        self.output.set_child(Gtk.ScrolledWindow(child=self.log, min_content_height=155))
+        self.append(self.output)
+        self.load()
+
+    def load(self):
+        self.details.set_expanded(False)
+        self.details.set_child(None)
+        self.timestamp.set_text("")
+        self.packages.set_text("")
+        self.summary.remove_css_class("error")
+        try:
+            cache = json.loads((Path.home() / ".cache/soopr/updates.json").read_text())
+            checked = datetime.fromisoformat(cache["checked_at"]).astimezone()
+            self.timestamp.set_text(f"Last checked {checked:%d %b %Y · %H:%M}")
+            if cache["status"] != "ok":
+                self.summary.add_css_class("error")
+                self.summary.set_text("Offline · Try again later" if cache["status"] == "offline"
+                                      else "Update check failed")
+                return
+            packages = cache["packages"]
+            if not isinstance(packages, list) or len(packages) != cache["count"]:
+                raise ValueError("Invalid update count")
+            lines = [f"{pkg['name']:<24}  {pkg['old_version']} → {pkg['new_version']}"
+                     for pkg in packages]
+            self.packages.set_text("\n".join(lines))
+            count = len(lines)
+            if count:
+                self.details.set_child(self.package_list)
+                self.summary.set_text("1 update available" if count == 1 else f"{count} updates available")
+            else:
+                self.summary.set_text("System is up to date")
+        except FileNotFoundError:
+            self.summary.set_text("No update check yet")
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            self.summary.add_css_class("error")
+            self.summary.set_text("Unable to read update information")
+
+    def busy(self, text=None):
+        self.check.set_sensitive(not text)
+        self.upgrade.set_sensitive(not text)
+        self.progress.set_visible(bool(text))
+        self.progress.set_text(text)
+        if text and not self.timer:
+            self.timer = GLib.timeout_add(100, self.pulse)
+        elif not text and self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+
+    def pulse(self):
+        self.progress.pulse()
+        return True
+
+    def refresh(self):
+        self.busy("Checking for updates…")
+
+        def done(*_):
+            self.load()
+            self.busy()
+
+        self.window.submit(lambda: run("soopr-check-updates", timeout=60), done,
+                           queue=self.window.updates, on_error=done)
+
+    def append_log(self, text):
+        if self.window.closed:
+            return
+        buffer = self.log.get_buffer()
+        buffer.insert(buffer.get_end_iter(), text)
+        if buffer.get_char_count() > 128_000:
+            cutoff = buffer.get_iter_at_offset(buffer.get_char_count() - 112_000)
+            buffer.delete(buffer.get_start_iter(), cutoff)
+        self.log.scroll_to_iter(buffer.get_end_iter(), 0, False, 0, 0)
+
+    def start_upgrade(self):
+        if self.upgrading:
+            return
+        self.upgrading = True
+        self.busy("Updating system…")
+        self.log.get_buffer().set_text("")
+        self.output.set_visible(True)
+        self.output.set_expanded(True)
+
+        def finished(success):
+            self.upgrading = False
+            if success:
+                self.window.message("System update complete")
+                self.refresh()
+            else:
+                self.busy()
+
+        self.window.authorize("Run System Update", ("/usr/bin/pacman", "-Syu", "--noconfirm"),
+                              finished, self.append_log)
+
+
+def control_icon(close):
+    def paint(widget, cr, width, height):
+        Gdk.cairo_set_source_rgba(cr, widget.get_color())
+        cr.translate(width / 2, height / 2)
+        cr.set_line_width(1.65)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        if close:
+            cr.move_to(-4, -4)
+            cr.line_to(4, 4)
+            cr.move_to(4, -4)
+            cr.line_to(-4, 4)
+        else:
+            cr.move_to(-4.7, 2)
+            cr.line_to(4.7, 2)
+        cr.stroke()
+
+    icon = ForegroundIcon(content_width=12, content_height=12)
+    icon.set_draw_func(paint)
+    return icon
+
+
+class Settings(Gtk.ApplicationWindow):
+    def __init__(self, app, tab=None):
+        super().__init__(application=app, title="Settings", decorated=False, resizable=False,
+                         default_width=840, default_height=560, css_classes=["settings"])
+        self.closed = False
+        self.pending = {}
+        self.theme_jobs = 0
+        self.clock_timer = None
+        self.tick_clock = None
+        self.connect("notify::is-active", self.update_clock_timer)
+        # Drain short IPC edits on close, without waiting for slow probes or theme sync.
+        self.edits = Queue()
+        self.actions = Queue()
+        self.reads = Queue()
+        self.updates = Queue()
+        self.update_panel = UpdatePanel(self)
+        self.connect("close-request", self.shutdown)
+        self.connect("realize", self.set_app_id)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.key_pressed)
+        self.add_controller(keys)
+        self.provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), self.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        # Follow dconf even on compositors without a GTK settings portal.
+        schemas = Gio.SettingsSchemaSource.get_default()
+        interface = schemas.lookup("org.gnome.desktop.interface", True) if schemas else None
+        if interface and interface.has_key("cursor-theme") and interface.has_key("cursor-size"):
+            self.interface = Gio.Settings.new_full(interface, None, None)
+            settings = self.get_settings()
+            self.interface.bind("cursor-theme", settings, "gtk-cursor-theme-name",
+                                Gio.SettingsBindFlags.GET)
+            self.interface.bind("cursor-size", settings, "gtk-cursor-theme-size",
+                                Gio.SettingsBindFlags.GET)
+        self.monitor = Gio.File.new_for_path(str(THEME)).monitor_directory(
+            Gio.FileMonitorFlags.NONE, None)
+        self.monitor.connect("changed", self.theme_changed)
+        body = column(css_classes=["panel"], overflow=Gtk.Overflow.HIDDEN)
+        self.set_child(body)
+        header = Gtk.Box(spacing=14, height_request=46, css_classes=["header"])
+        header.append(label("Settings", "heading"))
+        self.notice = label("", "detail", hexpand=True)
+        self.notice.set_xalign(1)
+        self.notice.set_ellipsize(Pango.EllipsizeMode.END)
+        header.append(self.notice)
+        controls = Gtk.Box(spacing=6)
+        for tooltip, action in (("Minimize", self.minimize), ("Close", self.close)):
+            control = button("", action, "close")
+            control.set_child(control_icon(tooltip == "Close"))
+            control.set_tooltip_text(tooltip)
+            controls.append(control)
+        header.append(controls)
+        body.append(header)
+        main = Gtk.Box(vexpand=True)
+        body.append(main)
+        sidebar = column(4, width_request=205, css_classes=["sidebar"])
+        main.append(sidebar)
+        self.nav = []
+        for index, (name, icon) in enumerate(CATEGORIES):
+            item = button("", lambda i=index: self.show_page(i), "nav")
+            content = Gtk.Box(spacing=10)
+            content.append(outline_icon(icon))
+            content.append(label(name))
+            item.set_child(content)
+            sidebar.append(item)
+            self.nav.append(item)
+        self.scroll = Gtk.ScrolledWindow(hexpand=True, kinetic_scrolling=True,
+                                         hscrollbar_policy=Gtk.PolicyType.NEVER)
+        pointer(self.scroll.get_vscrollbar())
+        adj = self.scroll.get_vadjustment()
+        adj.connect("changed", self.scroll_step)
+        main.append(self.scroll)
+        self.read_config()
+        self.load_style()
+        self.show_page({"workspaces": 2, "date-time": 3, "security": 5}.get(tab, 0))
+        for queue in (self.edits, self.actions, self.reads, self.updates):
+            Thread(target=worker, args=(queue,), daemon=queue is not self.edits).start()
+
+    def set_app_id(self, *_):
+        surface = self.get_surface()
+        if hasattr(surface, "set_application_id"):
+            surface.set_application_id(APP_ID)
+
+    def key_pressed(self, _keys, key, *_):
+        if key == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def scroll_step(self, adj):
+        if adj.get_step_increment() != 36:
+            adj.set_step_increment(36)
+
+    def shutdown(self, *_):
+        if self.update_panel.upgrading:
+            self.message("Wait for the system update to finish", True)
+            return True
+        self.update_panel.busy()
+        self.closed = True
+        self.tick_clock = None
+        self.update_clock_timer()
+        self.monitor.cancel()
+        self.flush_sliders()
+        for queue in (self.edits, self.actions, self.reads, self.updates):
+            queue.put(None)
+        return False
+
+    def read_config(self):
+        try:
+            self.config = tomllib.loads(CONFIG.read_text())
+        except (OSError, ValueError) as error:
+            self.config = {}
+            self.message(str(error), True)
+
+    def active_preset(self):
+        try:
+            active = json.loads((THEME / "state.json").read_text()).get("preset")
+        except (OSError, ValueError):
+            active = None
+        if not active:
+            active = self.value("theme.preset", "dark")
+        return "dark" if active in ("adaptive", "rose-pine") else active
+
+    def theme_changed(self, _monitor, file, other, *_):
+        changed = {f.get_basename() for f in (file, other) if f}
+        if "gtk4.css" in changed:
+            self.load_style()
+        if "state.json" in changed and not self.theme_jobs:
+            self.read_config()
+            self.sync_surface()
+
+    def sync_surface(self):
+        if self.index != 0 or "theme.glass_opacity" in self.pending:
+            return
+        active = self.active_preset()
+        if self.surface_style != self.value("theme.surface_style", "glass"):
+            self.show_page(0)
+            return
+        self.surface_preset = active
+        for name, item in zip(PRESETS, self.presets):
+            if name == active:
+                item.add_css_class("selected")
+            else:
+                item.remove_css_class("selected")
+        override = self.value("theme.glass_opacity", None)
+        self.opacity_auto = override is None
+        self.set_opacity(auto_opacity(active, self.surface_style) if self.opacity_auto else override)
+
+    def load_style(self, *_):
+        try:
+            theme = (THEME / "gtk4.css").read_text()
+        except OSError:
+            theme = ""
+        if "@define-color soopr_panel_bg " not in theme:
+            style = self.value("theme.surface_style", "glass")
+            opacity = self.value("theme.glass_opacity", auto_opacity(self.active_preset(), style))
+            theme += f"""
+@define-color soopr_panel_bg alpha(@window_bg_color, {opacity});
+@define-color soopr_card_bg rgba(255,255,255,.08);
+@define-color soopr_panel_border rgba(255,255,255,.16);
+"""
+        if "@define-color accent " not in theme:
+            theme += "\n@define-color accent @accent_bg_color;"
+        self.provider.load_from_string(theme + "\n" + CSS)
+
+    def message(self, text, error=False):
+        self.notice.set_text(text.replace("\n", " "))
+        self.notice.set_tooltip_text(text or None)
+        if error:
+            self.notice.add_css_class("error")
+        else:
+            self.notice.remove_css_class("error")
+
+    def submit(self, task, callback=None, *, queue=None, control=None, on_error=None):
+        if control:
+            control.set_sensitive(False)
+
+        def done(result, error):
+            if self.closed:
+                return
+            if control:
+                control.set_sensitive(True)
+            if error:
+                self.message(error, True)
+                if on_error:
+                    on_error()
+            elif callback:
+                callback(result)
+
+        (queue or self.actions).put((task, done))
+
+    def authorize(self, title, args, finished, output=None):
+        def attempt(secret=None):
+            def task():
+                nonlocal secret
+                try:
+                    return privileged(args, secret, output)
+                finally:
+                    secret = None
+
+            def checked(success):
+                if success:
+                    finished(True)
+                else:
+                    self.prompt_password(title, attempt, cancelled)
+
+            self.submit(task, checked, queue=self.updates if output else self.actions,
+                        on_error=lambda: finished(False))
+
+        def cancelled():
+            self.message("Authorization cancelled", True)
+            finished(False)
+
+        attempt()
+
+    def prompt_password(self, title, accepted, cancelled):
+        dialog = Gtk.Window(title=title, transient_for=self, modal=True, decorated=False,
+                            resizable=False, default_width=360, css_classes=["settings"])
+        # Keep the transient out of the 840 × 560 Settings window rule.
+        def identify(widget):
+            surface = widget.get_surface()
+            if hasattr(surface, "set_application_id"):
+                surface.set_application_id("soopr-settings-auth")
+
+        dialog.connect("realize", identify)
+        body = column(12, css_classes=["panel", "auth"])
+        dialog.set_child(body)
+        body.append(label(title, "heading"))
+        body.append(label("Enter your password to continue.", "detail"))
+        entry = Gtk.PasswordEntry(placeholder_text="Password", activates_default=True)
+        body.append(entry)
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        body.append(buttons)
+
+        def cancel(*_):
+            entry.set_text("")
+            dialog.destroy()
+            cancelled()
+            return True
+
+        def confirm():
+            if not entry.get_text():
+                return
+            secret = (entry.get_text() + "\n").encode()
+            entry.set_text("")
+            dialog.destroy()
+            accepted(secret)
+
+        buttons.append(button("Cancel", cancel))
+        submit = button("Authenticate", confirm, "selected")
+        buttons.append(submit)
+        dialog.set_default_widget(submit)
+        dialog.connect("close-request", cancel)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _, key, *_args: key == Gdk.KEY_Escape and cancel())
+        dialog.add_controller(keys)
+        entry.grab_focus()
+        dialog.present()
+
+    def show_page(self, index):
+        self.flush_sliders()
+        self.index = index
+        for i, item in enumerate(self.nav):
+            if i == index:
+                item.add_css_class("selected")
+            else:
+                item.remove_css_class("selected")
+        self.page = column(16, css_classes=["page"])
+        self.scroll.set_child(self.page)
+        self.scroll.get_vadjustment().set_value(0)
+        self.tick_clock = None
+        (self.appearance, self.display, self.workspaces, self.date_time, self.connectivity,
+         self.security, self.system)[index]()
+        self.update_clock_timer()
+
+    def group(self, title):
+        group = column(6)
+        group.append(label(title, "section"))
+        self.card = column(css_classes=["card"])
+        group.append(self.card)
+        self.page.append(group)
+
+    def row(self, title, widget, detail=None):
+        row = Gtk.Box(spacing=10, css_classes=["row"])
+        text = column(2, hexpand=True, valign=Gtk.Align.CENTER)
+        text.append(label(title))
+        if detail:
+            text.append(label(detail, "detail", wrap=True))
+        row.append(text)
+        row.append(widget)
+        self.card.append(row)
+
+    def value(self, key, default):
+        value = self.config
+        for part in key.split("."):
+            if not isinstance(value, dict) or part not in value:
+                return default
+            value = value[part]
+        return value
+
+    def change(self, key, value):
+        self.message("Saving…")
+        page = self.page
+        theme_edit = key.startswith("theme.")
+        if theme_edit:
+            self.theme_jobs += 1
+        if key == "theme.glass_opacity":
+            self.opacity_auto = value == "auto"
+
+        def revert():
+            if theme_edit:
+                self.theme_jobs -= 1
+            self.read_config()
+            if self.page == page and not self.pending and not self.theme_jobs:
+                self.show_page(self.index)
+
+        def write():
+            if key == "theme.surface_style":
+                # A manual slider override must not mask the newly selected style.
+                persist("theme.glass_opacity", "auto")
+            persist(key, value)
+            if key in ("clock.use_24h", "clock.show_seconds"):
+                sync_waybar_clock()
+            elif key == "idle.lock_timeout_secs":
+                sync_hypridle(value)
+
+        def saved(_):
+            self.read_config()
+            if key.startswith("clock.") and self.tick_clock and self.is_active():
+                self.tick_clock()
+            if theme_edit:
+                self.submit(lambda: run("sooprtheme", "reload", timeout=50),
+                            self.theme_applied, on_error=revert)
+            else:
+                self.message("Saved")
+
+        self.submit(write, saved, queue=self.edits, on_error=revert)
+
+    def theme_applied(self, _):
+        self.theme_jobs -= 1
+        if self.theme_jobs:
+            return
+        self.read_config()
+        self.sync_surface()
+        self.load_style()
+        self.message("Applied")
+
+    def choices(self, options, active, select):
+        box = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER)
+        items = {}
+
+        def mark(value):
+            for key, item in items.items():
+                if key == value:
+                    item.add_css_class("selected")
+                else:
+                    item.remove_css_class("selected")
+
+        def choose(key):
+            mark(key)
+            select(key)
+
+        for key, title in options.items():
+            items[key] = button(title, lambda value=key: choose(value))
+            box.append(items[key])
+        mark(active)
+        return box
+
+    def commit_slider(self, key):
+        _, value = self.pending.pop(key)
+        self.change(key, value)
+        return False
+
+    def flush_sliders(self):
+        for key, (timer, _) in list(self.pending.items()):
+            GLib.source_remove(timer)
+            self.commit_slider(key)
+
+    def slider(self, title, key, low, high, default, unit="", step=1):
+        box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        scale = pointer(Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, low, high, step))
+        scale.set_size_request(196, -1)
+        scale.set_draw_value(False)
+        scale.set_round_digits(2 if step < 1 else 0)
+        scale.set_value(self.value(key, default))
+        number = label("", "detail", width_chars=7)
+        number.set_xalign(1)
+
+        def update(widget, write=True):
+            raw = widget.get_value()
+            value = round(raw, 2) if isinstance(default, float) else round(raw)
+            number.set_text(f"{value:.0%}" if step < 1 else f"{value:.0f}{unit}")
+            if write:
+                if key in self.pending:
+                    GLib.source_remove(self.pending.pop(key)[0])
+                self.pending[key] = (GLib.timeout_add(250, self.commit_slider, key), value)
+
+        update(scale, False)
+        handler = scale.connect("value-changed", update)
+
+        def set_value(value):
+            # Previewing Auto must never schedule a manual override.
+            with scale.handler_block(handler):
+                scale.set_value(value)
+            update(scale, False)
+
+        box.append(scale)
+        box.append(number)
+        self.row(title, box)
+        return box, set_value
+
+    def switch(self, title, key, default, detail=None):
+        toggle = pointer(Gtk.Switch(active=self.value(key, default), valign=Gtk.Align.CENTER))
+        toggle.connect("notify::active", lambda widget, *_: self.change(key, widget.get_active()))
+        self.row(title, toggle, detail)
+
+    def appearance(self):
+        self.surface_preset = self.active_preset()
+        self.surface_style = self.value("theme.surface_style", "glass")
+        key = "theme.glass_opacity"
+        self.opacity_auto = self.value(key, None) is None
+        self.group("Theme")
+
+        def failed():
+            self.theme_jobs -= 1
+            if not self.theme_jobs and self.index == 0 and not self.pending:
+                self.show_page(0)
+
+        def preset(name):
+            self.flush_sliders()
+            self.surface_preset = name
+            if self.opacity_auto:
+                self.set_opacity(auto_opacity(name, self.surface_style))
+            self.message("Applying theme…")
+            self.theme_jobs += 1
+            self.submit(lambda: run("sooprtheme", "set", name, timeout=50),
+                        self.theme_applied, on_error=failed)
+
+        def style(name):
+            self.surface_style = name
+            reset_opacity(change_style=True)
+            self.flush_sliders()
+
+        self.presets = self.choices(PRESETS, self.surface_preset, preset)
+        self.presets.add_css_class("presets")
+        self.row("Theme Preset", self.presets)
+        self.row("Surface Style", self.choices(
+            {"glass": "Glass", "frosted": "Frosted", "solid": "Solid"}, self.surface_style, style))
+        opacity_box, self.set_opacity = self.slider(
+            "Surface Opacity", key, 0.25, 1.0,
+            auto_opacity(self.surface_preset, self.surface_style), step=0.01)
+
+        def reset_opacity(change_style=False):
+            if key in self.pending:
+                GLib.source_remove(self.pending.pop(key)[0])
+            self.opacity_auto = True
+            self.set_opacity(auto_opacity(self.surface_preset, self.surface_style))
+            if change_style or self.value("theme.surface_style", None) is None:
+                self.change("theme.surface_style", self.surface_style)
+            else:
+                self.change(key, "auto")
+
+        opacity_box.prepend(button("Auto", reset_opacity))
+        self.row("Wallpaper", button("Choose Wallpaper...", lambda: self.submit(
+            lambda: launch("soopr-wallpaper-picker"))))
+        self.group("Desktop")
+        self.slider("Blur Passes", "decoration.blur.passes", 1, 8, 5)
+        self.slider("Corner Radius", "decoration.corner_radius", 0, 24, 10.0, " px")
+        self.slider("Window Gaps", "general.gaps_in", 0, 32, 5.0, " px")
+        self.slider("Cursor Size", "theme.cursor_size", 16, 48, 24, " px")
+
+    def display(self):
+        self.group("Displays")
+        card = self.card
+        status = label("Detecting displays…", "detail", height_request=44)
+        card.append(status)
+
+        def monitors():
+            try:
+                return json.loads(run("sooprctl", "--json", "monitors"))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return []
+
+        def loaded(outputs):
+            if card.get_root() != self:
+                return
+            saved = {entry["match_name"]: entry.get("scale", 1.0)
+                     for entry in self.config.get("output", [])}
+            displays = {o["name"]: saved.get(o["name"], o["scale"]) for o in outputs} or saved
+            if not displays:
+                status.set_text("Display Scale · No connected display found")
+                return
+            card.remove(status)
+            for name, scale in displays.items():
+                choices = self.choices({1.0: "1.0x", 1.25: "1.25x", 1.5: "1.5x", 2.0: "2.0x"},
+                                       scale, lambda v, n=name: self.change(f"output.{n}.scale", v))
+                row = Gtk.Box(spacing=8, css_classes=["row"])
+                row.append(label("Display Scale", hexpand=True))
+                row.append(label(name, "detail"))
+                row.append(choices)
+                card.append(row)
+
+        self.submit(monitors, loaded, queue=self.reads)
+        self.group("Keyboard")
+        self.slider("Keyboard Repeat Rate", "input.repeat_rate_hz", 1, 200, 35, " Hz")
+        self.slider("Repeat Delay", "input.repeat_delay_ms", 50, 5000, 220, " ms", 10)
+        self.group("Touchpad")
+        self.switch("Natural Scroll", "input.natural_scroll_touchpad", True)
+        self.switch("Tap to Click", "input.tap_to_click", True)
+
+    def workspaces(self):
+        page = self.page
+        modes = {"tiling": "Tiling", "floating": "Floating"}
+        self.group("Default Layout for New Workspaces")
+        layout = self.card
+        self.group("Open Workspaces")
+        opened = self.card
+        header = Gtk.Box(spacing=10, css_classes=["row"])
+        status = label("Loading workspaces…", "detail", hexpand=True, wrap=True)
+        header.append(status)
+        header.append(button("Refresh", lambda: refresh(), "refresh"))
+        opened.append(header)
+        rows = column()
+        opened.append(rows)
+
+        def segments(active, select):
+            def choose(mode):
+                if mode != active:
+                    select(mode)
+
+            box = self.choices(modes, active, choose)
+            box.add_css_class("segments")
+            return box
+
+        def query():
+            try:
+                data = json.loads(run("sooprctl", "workspace-modes", "--json", timeout=3))
+                if not isinstance(data, dict) or data.get("default_mode") not in ("tiling", "floating"):
+                    return None
+                items = data.get("workspaces")
+                if not isinstance(items, list) or not all(
+                    isinstance(ws, dict) and isinstance(ws.get("id"), int)
+                    and isinstance(ws.get("name"), str)
+                    and ws.get("effective_mode") in ("tiling", "floating")
+                    and ws.get("mode_override") in (None, "tiling", "floating")
+                    for ws in items
+                ):
+                    return None
+                return data
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                return None
+
+        def apply(mode, workspace=None):
+            def write():
+                if workspace is None:
+                    persist("workspace.default_mode", mode)
+                else:
+                    run("sooprctl", "dispatch", "set-workspace-mode", str(workspace), mode, timeout=3)
+
+            def saved(_):
+                if workspace is None:
+                    self.read_config()
+                if page == self.page:
+                    self.message("Saved" if workspace is None else "Workspace updated")
+                    refresh()
+
+            self.submit(write, saved, queue=self.edits, control=page, on_error=refresh)
+
+        def loaded(data):
+            if page != self.page:
+                return
+            for container in (rows, layout):
+                while child := container.get_first_child():
+                    container.remove(child)
+            default = data["default_mode"] if data else self.value("workspace.default_mode", "tiling")
+            options = segments(default, apply)
+            options.set_sensitive(data is not None)
+            self.card = layout
+            self.row("Layout", options, "Also applies to workspaces that follow the default.")
+            layout.append(label("Popups and dialogs always float above workspace windows.",
+                                "detail", wrap=True, margin_bottom=12))
+            self.card = opened
+            if data is None:
+                status.set_text("No sooprwm session available. Start sooprwm, then refresh.")
+                return
+            if not data["workspaces"]:
+                status.set_text("No open workspaces.")
+                return
+            status.set_text("Choose a layout for each workspace.")
+            for ws in data["workspaces"]:
+                row = Gtk.Box(spacing=10, css_classes=["row"])
+                text = column(2, hexpand=True, valign=Gtk.Align.CENTER)
+                title = Gtk.Box(spacing=7)
+                title.append(label(f"Workspace {ws['name']}", ellipsize=Pango.EllipsizeMode.END))
+                if ws.get("active"):
+                    title.append(label("Active", "badge"))
+                text.append(title)
+                text.append(label("Follows default" if ws.get("mode_override") is None
+                                  else "Custom layout", "detail"))
+                row.append(text)
+                row.append(segments(ws["effective_mode"],
+                                    lambda mode, wid=ws["id"]: apply(mode, wid)))
+                rows.append(row)
+
+        def refresh():
+            if page == self.page:
+                self.submit(query, loaded, queue=self.reads, control=page)
+
+        refresh()
+
+    def update_clock_timer(self, *_):
+        if self.clock_timer:
+            GLib.source_remove(self.clock_timer)
+            self.clock_timer = None
+        if self.tick_clock and self.is_active():
+            self.tick_clock()
+            self.clock_timer = GLib.timeout_add(1000, self.tick_clock)
+
+    def date_time(self):
+        page = self.page
+        self.group("System Clock")
+        face = column(3, css_classes=["clock"])
+        clock = label("", "time")
+        date = label("")
+        status = label("Checking time zone and synchronization…", "detail")
+        for item in (clock, date, status):
+            face.append(item)
+        self.card.append(face)
+
+        self.group("Clock Format")
+        self.switch("24-Hour Clock", "clock.use_24h", False)
+        self.switch("Show Seconds", "clock.show_seconds", False, "Include seconds in the top bar.")
+
+        self.group("Time Zone & Synchronization")
+        selector = timezone_selector()
+        self.row("Time Zone", selector)
+        ntp = pointer(Gtk.Switch(sensitive=False, valign=Gtk.Align.CENTER))
+        self.row("Automatic Time Sync", ntp, "Keep the system clock in sync using NTP.")
+
+        zone = ""
+        local_time = None
+        zones = []
+        revision = 0
+        checking = False
+        busy = False
+        last_check = 0
+
+        def select_zone():
+            selector.handler_block(zone_handler)
+            if zones and zone and zone not in zones:
+                zones.append(zone)
+                selector.get_model().append(zone)
+            position = zones.index(zone) if zone in zones else Gtk.INVALID_LIST_POSITION
+            selector.set_selected(position)
+            selector.handler_unblock(zone_handler)
+            selector.set_sensitive(bool(zones) and not busy)
+
+        def loaded(items):
+            if self.page != page:
+                return
+            zones.extend(items)
+            selector.handler_block(zone_handler)
+            selector.set_model(Gtk.StringList.new(zones))
+            selector.handler_unblock(zone_handler)
+            select_zone()
+
+        def display_time():
+            now = datetime.now(local_time)
+            clock.set_text(now.strftime("%H:%M:%S" if self.value("clock.use_24h", False)
+                                        else "%I:%M:%S %p"))
+            date.set_text(now.strftime("%A, %B %-d, %Y"))
+
+        def refresh():
+            nonlocal checking, last_check
+            if checking or busy or self.page != page:
+                return
+            checking = True
+            last_check = GLib.get_monotonic_time()
+            current = revision
+
+            def updated(result):
+                nonlocal zone, local_time, checking
+                checking = False
+                if self.page != page or current != revision:
+                    return
+                zone, enabled, synced = result
+                try:
+                    local_time = ZoneInfo(zone) if zone else None
+                except (OSError, ZoneInfoNotFoundError, ValueError):
+                    local_time = None
+                sync = {True: "Synchronized", False: "Not synchronized", None: "Unknown"}[synced]
+                mode = {True: "On", False: "Off", None: "Unavailable"}[enabled]
+                status.set_text(f"{zone or 'Local time'}  ·  NTP {mode}  ·  {sync}")
+                select_zone()
+                ntp.handler_block(ntp_handler)
+                ntp.set_active(bool(enabled))
+                ntp.handler_unblock(ntp_handler)
+                ntp.set_sensitive(enabled is not None)
+                display_time()
+
+            self.submit(time_status, updated, queue=self.reads)
+
+        def apply(action, value):
+            nonlocal busy, revision, checking
+            busy = True
+            revision += 1
+            checking = False
+            selector.set_sensitive(False)
+            ntp.set_sensitive(False)
+            self.message("Applying time settings…")
+
+            def finished(success=False):
+                nonlocal busy, zone, local_time
+                busy = False
+                if success:
+                    time.tzset()
+                    if action == "set-timezone":
+                        zone = value
+                        try:
+                            local_time = ZoneInfo(value)
+                        except (OSError, ZoneInfoNotFoundError, ValueError):
+                            local_time = None
+                        status.set_text(zone)
+                        display_time()
+                    self.message("Saved")
+                    self.submit(reload_waybar)
+                if self.page == page:
+                    refresh()
+                elif self.tick_clock:
+                    self.show_page(self.index)
+
+            def attempted(applied):
+                if applied:
+                    finished(True)
+                else:
+                    self.message("Authorization required")
+                    self.authorize("Change time settings",
+                                   ("/usr/bin/timedatectl", action, value), finished)
+
+            self.submit(lambda: set_time_property(action, value), attempted, on_error=finished)
+
+        def change_zone(widget, *_):
+            selected = widget.get_selected_item()
+            if selected and selected.get_string() != zone:
+                apply("set-timezone", selected.get_string())
+
+        def tick():
+            display_time()
+            if GLib.get_monotonic_time() - last_check >= 30 * GLib.USEC_PER_SEC:
+                refresh()
+            return True
+
+        zone_handler = selector.connect("notify::selected", change_zone)
+        ntp_handler = ntp.connect("notify::active", lambda widget, *_:
+                                  apply("set-ntp", str(widget.get_active()).lower()))
+        self.tick_clock = tick
+        refresh()
+        self.submit(timezones, loaded, queue=self.reads)
+
+    def connectivity(self):
+        self.group("Wireless")
+        page = self.page
+
+        def radio(kind):
+            box = Gtk.Box(spacing=12)
+            status = label("Checking…", "detail")
+            toggle = pointer(Gtk.Switch(sensitive=False, valign=Gtk.Align.CENTER))
+            box.append(status)
+            box.append(toggle)
+            self.row(kind, box)
+
+            timer = None
+            revision = 0
+
+            def update(value):
+                nonlocal timer
+                if self.closed or self.page != page:
+                    return
+                status.set_text("Unavailable" if value is None else ("On" if value else "Off"))
+                toggle.handler_block(handler)
+                toggle.set_active(bool(value))
+                toggle.handler_unblock(handler)
+                toggle.set_sensitive(value is not None)
+                timer = GLib.timeout_add_seconds(5, poll)
+
+            def poll():
+                nonlocal timer
+                timer = None
+                if not self.closed and self.page == page:
+                    current = revision
+                    self.submit(lambda: radio_status(kind),
+                                lambda value: update(value) if current == revision else None,
+                                queue=self.reads)
+                return False
+
+            def change(widget, *_):
+                nonlocal revision, timer
+                revision += 1
+                if timer:
+                    GLib.source_remove(timer)
+                    timer = None
+                enabled = widget.get_active()
+                status.set_text("Applying…")
+                widget.set_sensitive(False)
+
+                def apply():
+                    toggle_radio(kind, enabled)
+                    return radio_status(kind)
+
+                self.submit(apply, update, on_error=lambda: update(None))
+
+            handler = toggle.connect("notify::active", change)
+            poll()
+
+        radio("Wi-Fi")
+        radio("Bluetooth")
+        manager = button("Open Network Manager", lambda: self.submit(lambda: terminal("nmtui")))
+        manager.set_sensitive(bool(shutil.which("nmtui")))
+        self.row("Network Connections", manager)
+
+    def security(self):
+        self.group("Session security")
+        self.row("IPC Socket", label(socket_status(), "detail"), "Expected mode 0600")
+        self.group("Built-in protections")
+        self.row("IPC Peer Identity", label("SO_PEERCRED · UID check", "detail"))
+        self.row("Wayland Sandbox", label("Global filtering", "detail"))
+        self.row("Configuration", label("Bounds guard", "detail"))
+        self.group("Screen lock")
+        key = "idle.lock_timeout_secs"
+        current = self.value(key, 300)
+        if not isinstance(current, int) or current < 0:
+            current = 300
+        current = min(current, 43200)
+        if self.value("autostart.idle_enabled", True) is False:
+            current = 0
+        options = dict(LOCK_TIMEOUTS)
+        if current not in options:
+            options[current] = f"{current} seconds"
+        seconds = tuple(options)
+        selector = pointer(Gtk.DropDown(model=Gtk.StringList.new(list(options.values())),
+                                        selected=seconds.index(current), valign=Gtk.Align.CENTER))
+
+        def select_timeout(widget, _):
+            index = widget.get_selected()
+            if index < len(seconds):
+                self.change(key, seconds[index])
+
+        selector.connect("notify::selected", select_timeout)
+        self.row("Automatic Screen Lock", selector, "Lock the screen automatically after a period of inactivity.")
+        self.row("Session", button("Lock Screen Now", lambda: self.submit(
+            lambda: lock_screen(self.config))))
+
+    def system(self):
+        self.group("About this system")
+        fields = []
+        for name in ("Operating System", "Kernel", "Memory", "Compositor"):
+            value = label("Checking…", "detail")
+            self.row(name, value)
+            fields.append(value)
+
+        def about(data):
+            for widget, text in zip(fields, data):
+                widget.set_text(text)
+
+        self.submit(system_info, about, queue=self.reads)
+        self.group("Arch Linux")
+        panel = self.update_panel
+        if parent := panel.get_parent():
+            parent.remove(panel)
+        if not panel.timer:
+            panel.load()
+        self.card.append(panel)
+        self.group("Configuration")
+        self.row("Apply Changes", button("Reload Config", lambda: self.submit(
+            lambda: run("sooprctl", "reload"), self.reloaded)))
+        self.row("Restore Configuration", button("Reset Defaults", self.confirm_reset, "reset"))
+
+    def reloaded(self, _):
+        self.read_config()
+        self.load_style()
+        self.message("Configuration reloaded")
+
+    def confirm_reset(self):
+        dialog = Gtk.AlertDialog(message="Reset desktop settings?",
+            detail="This replaces soopr.toml and managed Waybar, SwayNC, Hyprlock and GTK files. "
+                   "Your edits to those files will be lost.",
+            buttons=["Cancel", "Reset Defaults"], default_button=0, cancel_button=0)
+
+        def chosen(alert, result):
+            try:
+                if alert.choose_finish(result) == 1:
+                    self.message("Resetting…")
+                    self.submit(reset_defaults, self.reloaded, control=self.get_child())
+            except GLib.Error:
+                pass
+
+        dialog.choose(self, None, chosen)
+
+
+def test_surface_opacity():
+    """Exercise rapid clicks before theme reloads finish, with no real IPC."""
+    from unittest.mock import patch
+
+    commands = []
+
+    def fake_run(*args, **_):
+        commands.append(args)
+        if args[:2] == ("sooprtheme", "set"):
+            (THEME / "state.json").write_text(json.dumps({"preset": args[2]}))
+        elif args[:2] == ("sooprctl", "set-config"):
+            theme = tomllib.loads(CONFIG.read_text())["theme"]
+            key, value = args[2].removeprefix("theme."), json.loads(args[3])
+            if value == "auto":
+                theme.pop(key, None)
+            else:
+                theme[key] = value
+            CONFIG.write_text("[theme]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in theme.items()))
+        return ""
+
+    with tempfile.TemporaryDirectory() as root, patch.dict(
+            globals(), CONFIG=Path(root) / "soopr.toml", THEME=Path(root), run=fake_run):
+        CONFIG.write_text("[theme]\nsurface_style = 'glass'\n")
+        (THEME / "gtk4.css").write_text("@define-color soopr_panel_bg rgba(0,0,0,0.74);")
+        window = Settings(None)
+        try:
+            rows = window.presets.get_parent().get_parent()
+            presets, styles, opacity, _ = (row.get_last_child() for row in rows)
+            auto, scale, number = opacity
+
+            def check(percent):
+                assert round(scale.get_value() * 100) == percent
+                assert number.get_text() == f"{percent}%"
+                assert "theme.glass_opacity" not in window.pending
+
+            check(48)
+            for style, dark, light in zip(styles, (48, 74, 100), (62, 80, 100)):
+                style.emit("clicked")
+                check(dark if window.surface_preset == "dark" else light)
+                for preset, expected in zip(presets, (dark, light, dark, light)):
+                    preset.emit("clicked")
+                    check(expected)
+            scale.set_value(0.39)
+            presets.get_first_child().emit("clicked")
+            check(39)
+            auto.emit("clicked")
+            check(100)
+            styles.get_first_child().emit("clicked")
+            check(48)
+            deadline = time.monotonic() + 3
+            while window.theme_jobs:
+                assert time.monotonic() < deadline, window.notice.get_text()
+                GLib.MainContext.default().iteration(False)
+            check(48)
+            assert [cmd[3] for cmd in commands if cmd[:3] == (
+                "sooprctl", "set-config", "theme.glass_opacity")] == [
+                    '"auto"', '"auto"', '"auto"', '0.39', '"auto"', '"auto"']
+            assert ("sooprtheme", "reload") in commands
+        finally:
+            window.shutdown()
+            window.destroy()
+
+
+def test_lock_dropdown():
+    """Run against a temporary config tree with no real IPC, signals or daemon launches."""
+    from unittest.mock import patch
+    from threading import current_thread, main_thread
+
+    commands = []
+
+    def record(*args, **_):
+        assert current_thread() is not main_thread()
+        commands.append(args)
+        return ""
+
+    with tempfile.TemporaryDirectory() as root, patch.dict(
+            globals(), CONFIG=Path(root) / "soopr/soopr.toml", run=record, launch=record,
+            socket_status=lambda: "Test"):
+        CONFIG.parent.mkdir()
+        CONFIG.write_text("[idle]\nlock_timeout_secs = 300\n")
+        path = Path(root) / "hypr/hypridle.conf"
+        window = Settings(None, "security")
+        try:
+            row = window.card.get_first_child()
+            assert row.get_first_child().get_first_child().get_text() == "Automatic Screen Lock"
+            selector = row.get_last_child()
+            assert isinstance(selector, Gtk.DropDown) and selector.get_selected() == 0
+            assert selector.get_model().get_n_items() == 12
+            for i, (seconds, title) in enumerate(LOCK_TIMEOUTS.items()):
+                assert selector.get_model().get_string(i) == title
+                config = hypridle_config(seconds)
+                assert hypridle_config(seconds, config) == config
+                if seconds:
+                    assert f"timeout = {seconds}\n" in config
+                    assert f"timeout = {seconds * 3 // 2}\n" in config
+                else:
+                    assert "listener" not in config
+            custom = "listener {\n    timeout = 45\n    on-timeout = dim\n}\n"
+            assert custom in hypridle_config(0, hypridle_config(300, custom))
+            for index in (11, 10, 0):
+                commands.clear()
+                seconds = tuple(LOCK_TIMEOUTS)[index]
+                selector.set_selected(index)
+                deadline = time.monotonic() + 3
+                while window.notice.get_text() != "Saved":
+                    assert time.monotonic() < deadline, window.notice.get_text()
+                    GLib.MainContext.default().iteration(False)
+                    time.sleep(.002)
+                assert commands[0] == ("sooprctl", "set-config", "idle.lock_timeout_secs", str(seconds), "--persist")
+                assert commands[1][0] == "pkill"
+                assert (("hypridle",) in commands) == bool(seconds)
+                assert path.read_text() == hypridle_config(seconds)
+        finally:
+            window.shutdown()
+            window.destroy()
+
+
+def test_workspace_page():
+    """Exercise the real GTK page and worker queues with a local fake IPC session."""
+    from unittest.mock import patch
+
+    item = dict(id=42, name="2", active=True, effective_mode="tiling", mode_override=None)
+    other = dict(id=73, name="3", active=False, effective_mode="floating", mode_override="floating")
+    snapshot = dict(default_mode="tiling", workspaces=[item, other])
+    commands = []
+
+    def fake_run(*args, **_):
+        commands.append(args)
+        if args[1] == "set-config":
+            snapshot["default_mode"] = json.loads(args[3])
+        elif args[1] == "dispatch":
+            target = next(ws for ws in snapshot["workspaces"] if str(ws["id"]) == args[3])
+            target["mode_override"] = args[4]
+        else:
+            for ws in snapshot["workspaces"]:
+                ws["effective_mode"] = ws["mode_override"] or snapshot["default_mode"]
+            return json.dumps(snapshot)
+        return "ok"
+
+    def widgets(parent):
+        child = parent.get_first_child()
+        while child:
+            yield child
+            yield from widgets(child)
+            child = child.get_next_sibling()
+
+    def wait_for_page():
+        deadline = time.monotonic() + 3
+        while not window.page.get_sensitive():
+            if time.monotonic() >= deadline:
+                raise AssertionError("Workspace page timed out")
+            GLib.MainContext.default().iteration(False)
+            time.sleep(.002)
+        return list(widgets(window.page))
+
+    def click(title, index=0):
+        buttons = [w for w in wait_for_page() if isinstance(w, Gtk.Button) and w.get_label() == title]
+        buttons[index].emit("clicked")
+        return wait_for_page()
+
+    def check_segments(page, *expected):
+        groups = [w for w in page if w.has_css_class("segments")]
+        assert len(groups) == len(expected)
+        for group, active in zip(groups, expected):
+            buttons = [w for w in widgets(group) if isinstance(w, Gtk.Button)]
+            assert [b.get_label() for b in buttons] == ["Tiling", "Floating"]
+            assert [b.get_label() for b in buttons if b.has_css_class("selected")] == [active]
+
+    with patch.dict(globals(), run=fake_run), patch.object(Settings, "read_config", lambda w: setattr(w, "config", {})):
+        window = Settings(None, "workspaces")
+        try:
+            initial = wait_for_page()
+            assert any(w.has_css_class("badge") for w in initial)
+            assert all(w.get_cursor().get_name() == "pointer" for w in initial if isinstance(w, Gtk.Button))
+            check_segments(initial, "Tiling", "Tiling", "Floating")
+            click("Tiling", 1)
+            assert not any(cmd[1] == "dispatch" for cmd in commands)
+            check_segments(click("Floating"), "Floating", "Floating", "Floating")
+            assert ("sooprctl", "set-config", "workspace.default_mode", '"floating"', "--persist") in commands
+            check_segments(click("Tiling", 1), "Floating", "Tiling", "Floating")
+            assert ("sooprctl", "dispatch", "set-workspace-mode", "42", "tiling") in commands
+            check_segments(click("Tiling", 2), "Floating", "Tiling", "Tiling")
+            assert ("sooprctl", "dispatch", "set-workspace-mode", "73", "tiling") in commands
+            check_segments(click("Floating", 1), "Floating", "Floating", "Tiling")
+            assert ("sooprctl", "dispatch", "set-workspace-mode", "42", "floating") in commands
+            snapshot["workspaces"] = []
+            assert any(isinstance(w, Gtk.Label) and "No open" in w.get_text() for w in click("Refresh"))
+            with patch.dict(globals(), run=lambda *a, **kw: "null"):
+                assert any(isinstance(w, Gtk.Label) and "No sooprwm" in w.get_text() for w in click("Refresh"))
+        finally:
+            window.shutdown()
+            window.destroy()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tab", choices=["date-time", "workspaces", "security"])
+    args = parser.parse_args()
+    GLib.set_prgname(APP_ID)
+    try:
+        run("swaync-client", "-cp", timeout=2)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
+    app.connect("activate", lambda app: Settings(app, args.tab).present())
+    return app.run(sys.argv[:1])
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        import doctest
+        assert list(PRESETS) == ["dark", "light", "catppuccin-mocha", "catppuccin-latte"]
+        presets = Settings.choices(None, PRESETS, "dark", lambda _: None)
+        assert [item.get_label() for item in presets] == [
+            "Dark", "Light", "Catppuccin Mocha", "Catppuccin Latte"]
+        for _, name in CATEGORIES:
+            icon = outline_icon(name)
+            assert isinstance(icon, Gtk.DrawingArea)
+            surface = cairo.ImageSurface(cairo.FORMAT_A8, 18, 18)
+            paint_icon(icon, cairo.Context(surface), 18, 18, ICON_PATHS[name])
+            assert 0 < sum(surface.get_data()) < 18 * 18 * 255 / 2
+        test_surface_opacity()
+        test_workspace_page()
+        test_lock_dropdown()
+        sys.exit(bool(doctest.testmod().failed))
+    sys.exit(main())

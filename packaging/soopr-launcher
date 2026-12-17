@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""Paged desktop applications and user-owned file shortcuts."""
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+import soopr_ui as ui
+from soopr_ui import Gdk, GLib, Gtk
+from gi.repository import Pango
+
+CONFIG = Path(GLib.get_user_config_dir()) / "soopr"
+SHORTCUTS = CONFIG / "launcher_shortcuts.json"
+STATE = CONFIG / "launcher_state.json"
+VISIBLE_TOOLS = {"soopr-settings", "soopr-wallpaper-picker"}
+CSS = """
+window.launcher { background: alpha(@window_bg_color, .28); }
+.launcher .pill, .launcher .plus {
+    border-radius: 999px; background: @soopr_panel_bg;
+    border: 1px solid @soopr_panel_border; padding: 4px 14px;
+}
+.launcher .plus { padding: 0; min-width: 44px; min-height: 44px; }
+.launcher entry.search {
+    background: transparent; border: none; color: @window_fg_color; box-shadow: none;
+    outline: none; font-size: 15px; min-height: 34px; padding: 0;
+}
+.launcher .search placeholder { color: alpha(@window_fg_color, .8); }
+.launcher .pill:focus-within { border-color: alpha(@accent_bg_color, .75); }
+.launcher .tile {
+    background: transparent; padding: 8px; border-radius: 16px;
+    transition: transform 150ms ease-out, background-color 150ms ease-out;
+}
+.launcher .tile:hover, .launcher .tile:focus-visible, .launcher .plus:hover {
+    background: alpha(@window_fg_color, .12); transform: scale(1.045);
+}
+.launcher .system-icon {
+    border-radius: 24%; padding: 7px; background: @soopr_panel_bg;
+    border: 1px solid @soopr_panel_border;
+    box-shadow: 0 5px 15px rgba(0,0,0,.10);
+}
+.launcher .caption {
+    font-size: 13px; font-weight: 600; padding: 2px 7px;
+    background: transparent; text-shadow: 0 1px 3px alpha(@window_bg_color, .88);
+}
+.launcher .pin { color: @window_fg_color; }
+.launcher .info-key { font-size: .9em; font-weight: 600; color: alpha(@window_fg_color, .76); }
+.launcher .tile:focus-visible { outline: 1px solid @soopr_panel_border; }
+.launcher .dot {
+    min-height: 8px; min-width: 8px; padding: 0; margin: 6px;
+    border-radius: 999px; background: alpha(@window_fg_color,.40);
+}
+.launcher .dot.current, .launcher .dot:hover { background: @window_fg_color; }
+.launcher .pages { padding: 2px 6px; border-radius: 999px; background: @soopr_panel_bg; }
+"""
+
+
+@dataclass
+class Item:
+    name: str
+    ident: str
+    app: object = None
+    path: str = ""
+
+    @property
+    def key(self):
+        return "path:" + self.path if self.path else self.ident
+
+    def details(self):
+        if self.path:
+            return [("Name", self.name), ("Type", self.ident.title()), ("Path", self.path)]
+        app = self.app
+        return [
+            ("Name", self.name),
+            ("Desktop ID", app.get_id() if app else None),
+            ("Exec", app.get_string("Exec") if app else self.ident),
+            ("Path", app.get_filename() if app else None),
+            ("Terminal", "Yes" if app and app.get_boolean("Terminal") else "No"),
+            ("Categories", app.get_categories() if app else "System"),
+        ]
+
+
+def catalog():
+    items = []
+    installed = set()
+    for ident, app in ui.desktop_apps():
+        if not app.should_show():
+            continue
+        executable = Path(app.get_executable() or "").name
+        names = [name.casefold().replace("org.soopr.", "soopr-") for name in (ident, executable)]
+        tool = next((key for key in names if key.startswith("soopr-")), None)
+        if tool and (tool not in VISIBLE_TOOLS or tool in installed):
+            continue
+        key = tool or ident
+        items.append(Item(ui.SYSTEM.get(key, app.get_display_name()), key, app))
+        installed.add(key)
+    for key in VISIBLE_TOOLS - installed:
+        if shutil.which(key):
+            items.append(Item(ui.SYSTEM[key], key))
+    return sorted(items, key=lambda item: item.name.casefold())
+
+
+def filtered(apps, shortcuts, query, hidden=(), pinned=()):
+    items = [Item(s["name"], s["kind"], path=s["path"]) for s in shortcuts]
+    needle = query.strip().casefold()
+    ranks = {key: rank for rank, key in enumerate(pinned)}
+    return sorted((item for item in items + apps if item.key not in hidden
+                   and needle in f"{item.name} {item.ident} {item.path}".casefold()),
+                  key=lambda item: ranks.get(item.key, len(ranks)))
+
+
+def terminal_command(file):
+    try:
+        data = tomllib.loads(file.read_text())
+        general = data.get("general", {})
+        value = general.get("terminal", data.get("terminal")) if isinstance(general, dict) else None
+        args = [value] if isinstance(value, str) else value
+        if (isinstance(args, list) and args and all(isinstance(a, str) and "\0" not in a for a in args)
+                and args[0].strip()):
+            return args
+    except (OSError, ValueError):
+        pass
+    return ["kitty"]
+
+
+def launch_terminal(app):
+    # Split before expanding codes, so quoted arguments stay intact. Never invoke a shell.
+    argv = []
+    for arg in shlex.split(app.get_string("Exec") or ""):
+        cleaned = re.sub(r"%[fFuUick%]", lambda m: "%" if m[0] == "%%" else "", arg)
+        if cleaned or not arg:
+            argv.append(cleaned)
+    if not argv or not argv[0]:
+        raise ValueError("Missing application command")
+    subprocess.Popen([*terminal_command(CONFIG / "soopr.toml"), "-e", *argv],
+                     cwd=app.get_string("Path") or None, start_new_session=True)
+
+
+def read_state(file):
+    try:
+        data = json.loads(file.read_text())
+    except (OSError, ValueError):
+        data = {}
+
+    def keys(field):
+        values = data.get(field) if isinstance(data, dict) else None
+        if not isinstance(values, list):
+            return []
+        return list(dict.fromkeys(key for key in values if isinstance(key, str) and key))
+
+    return set(keys("hidden_apps")), keys("pinned_apps")
+
+
+def read_shortcuts(file):
+    try:
+        data = json.loads(file.read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [s for s in data if isinstance(s, dict) and
+            all(isinstance(s.get(k), str) and s[k] for k in ("name", "path", "kind"))
+            and os.path.isabs(s["path"]) and "\0" not in s["path"]]
+
+
+def save_shortcut(file, path, name):
+    rows = [s for s in read_shortcuts(file) if s["path"] != str(path)]
+    if name is not None:
+        kind = "folder" if path.is_dir() else "script" if os.access(path, os.X_OK) else "file"
+        rows.insert(0, dict(name=name.strip() or path.name or "/", path=str(path), kind=kind))
+    write_json(file, rows)
+    return rows
+
+
+def write_json(file, rows):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=file.parent, delete=False) as tmp:
+        json.dump(rows, tmp, ensure_ascii=False, indent=2)
+    try:
+        os.replace(tmp.name, file)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def layout(width, height):
+    return (max(1, min(7, width // 215)), max(1, min(5, (height - 160) // 152)),
+            max(32, min(68, height // 15, width // 24)))
+
+
+class Launcher:
+    def __init__(self, window):
+        self.window = window
+        window.add_css_class("launcher")
+        ui.style(window, CSS)
+        self.apps = catalog()
+        self.shortcuts = read_shortcuts(SHORTCUTS)
+        self.hidden, self.pinned = read_state(STATE)
+        self.page = 0
+        self.last_scroll = 0
+        self.geometry = None
+        center = Gtk.Align.CENTER
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        window.set_child(root)
+        head = Gtk.Box(spacing=10, halign=center)
+        self.pill = Gtk.Box(spacing=8, css_classes=["pill"])
+        self.pill.append(ui.vector("search", 19))
+        self.search = Gtk.Entry(placeholder_text="Search apps and shortcuts",
+                                css_classes=["search"], width_chars=28)
+        self.search.connect("changed", lambda _: self.show_page(0, reset=True))
+        self.search.connect("activate", self.first)
+        self.pill.append(self.search)
+        head.append(self.pill)
+        add = Gtk.MenuButton(tooltip_text="Shortcuts and hidden apps", has_frame=False,
+                             always_show_arrow=False, child=ui.vector("add", 20))
+        add.set_cursor_from_name("pointer")
+        add.get_first_child().add_css_class("plus")
+        self.context_menu = None
+        self.dropdown = Gtk.Popover()
+        add.set_popover(self.dropdown)
+        self.dropdown.connect("show", self.options)
+        head.append(add)
+        self.head = head
+        root.append(head)
+        self.stack = Gtk.Stack(vexpand=True, transition_duration=260,
+                               hhomogeneous=False, vhomogeneous=False)
+        root.append(self.stack)
+        self.status = Gtk.Label(visible=False, css_classes=["caption"], halign=center)
+        root.append(self.status)
+        self.dots = Gtk.Box(halign=center, css_classes=["pages"])
+        root.append(self.dots)
+        self.search.grab_focus()
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.keypress)
+        window.add_controller(keys)
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+        scroll.connect("scroll", self.scroll)
+        window.add_controller(scroll)
+        click = Gtk.GestureClick(button=Gdk.BUTTON_PRIMARY)
+        click.connect("pressed", self.background)
+        window.add_controller(click)
+        window.connect("realize", lambda w: w.get_surface().connect("layout", self.resize))
+        self.stack.connect("notify::transition-running", self.cleanup)
+        self.resize(None, 1280, 720)
+
+    def resize(self, _, width, height):
+        if width < 1 or height < 1 or self.geometry == (width, height):
+            return
+        self.geometry = width, height
+        self.cols, self.rows, self.size = layout(width, height)
+        self.head.set_margin_top(height // 18)
+        self.dots.set_margin_bottom(height // 24)
+        self.stack.set_margin_start(width // 12)
+        self.stack.set_margin_end(width // 12)
+        self.show_page(0, reset=True)
+
+    def choose(self, menu, folder):
+        menu.popdown()
+        dialog = Gtk.FileDialog(title="Select Folder" if folder else "Open File",
+                                accept_label="Add", modal=True)
+
+        def selected(chooser, result):
+            try:
+                file = (chooser.select_folder_finish(result) if folder
+                        else chooser.open_finish(result))
+            except GLib.Error as error:
+                if not error.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                    self.error(error.message)
+                return
+            if file and file.get_path():
+                path = Path(file.get_path())
+                self.update(path, path.name)
+
+        (dialog.select_folder if folder else dialog.open)(self.window, None, selected)
+
+    def update(self, path, name):
+        try:
+            self.shortcuts = save_shortcut(SHORTCUTS, path, name)
+            key = "path:" + str(path)
+            if name is None and key in self.pinned:
+                self.pinned.remove(key)
+                write_json(STATE, dict(hidden_apps=sorted(self.hidden), pinned_apps=self.pinned))
+        except OSError as error:
+            self.error(str(error))
+            return
+        self.search.set_text("")
+        self.search.grab_focus()
+        self.show_page(0, reset=True)
+
+    @staticmethod
+    def option(box, label, callback):
+        button = ui.button(label=label)
+        button.connect("clicked", lambda _: callback())
+        box.append(button)
+        return button
+
+    def options(self, menu):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, width_request=240)
+        self.option(box, "Add file or script", lambda: self.choose(menu, False))
+        self.option(box, "Add folder", lambda: self.choose(menu, True))
+        box.append(Gtk.Separator())
+        self.option(box, f"Hidden apps ({len(self.hidden)})",
+                    lambda: self.hidden_menu(menu)).set_sensitive(bool(self.hidden))
+        menu.set_child(box)
+
+    def hidden_menu(self, menu):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=280)
+        names = {app.key: app.name for app in self.apps}
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scroll = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=260,
+                                    hscrollbar_policy=Gtk.PolicyType.NEVER, child=rows)
+        box.append(scroll)
+        for key in sorted(self.hidden, key=lambda k: names.get(k, k).casefold()):
+            row = Gtk.Box(spacing=8)
+            row.append(Gtk.Label(label=names.get(key, key), xalign=0, hexpand=True,
+                                 wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR))
+            self.option(row, "Restore", lambda k=key: self.save_state(menu, self.hidden - {k},
+                                                                      self.pinned))
+            rows.append(row)
+        self.option(box, "Restore all", lambda: self.save_state(menu, set(), self.pinned))
+        menu.set_child(box)
+
+    def save_state(self, menu, hidden, pinned):
+        menu.popdown()
+        try:
+            write_json(STATE, dict(hidden_apps=sorted(hidden), pinned_apps=pinned))
+        except OSError as error:
+            self.error(str(error))
+            return
+        self.hidden, self.pinned = hidden, pinned
+        self.show_page(0, reset=True)
+        self.search.grab_focus()
+
+    def context(self, tile, item, x, y):
+        menu = Gtk.Popover()
+        menu.set_parent(tile)
+        point = Gdk.Rectangle()
+        point.x, point.y, point.width, point.height = int(x), int(y), 1, 1
+        menu.set_pointing_to(point)
+        self.context_menu = menu
+
+        def closed(pop):
+            if self.context_menu == pop:
+                self.context_menu = None
+            pop.unparent()
+
+        menu.connect("closed", closed)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        pinned = item.key in self.pinned
+        pins = ([key for key in self.pinned if key != item.key] if pinned
+                else [item.key, *self.pinned])
+        self.option(box, "Unpin" if pinned else "Pin to top",
+                    lambda: self.save_state(menu, self.hidden, pins))
+        if item.path:
+            self.option(box, "Rename", lambda: self.rename(menu, item))
+            self.option(box, "Info", lambda: self.info(menu, item))
+
+            def remove():
+                menu.popdown()
+                self.update(Path(item.path), None)
+
+            self.option(box, "Remove", remove)
+        else:
+            self.option(box, "Hide", lambda: self.save_state(menu, self.hidden | {item.key},
+                                                              self.pinned))
+            self.option(box, "App Info", lambda: self.info(menu, item))
+        menu.set_child(box)
+        menu.popup()
+        return menu
+
+    def rename(self, menu, item):
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        entry = Gtk.Entry(text=item.name)
+        form.append(entry)
+
+        def apply():
+            menu.popdown()
+            self.update(Path(item.path), entry.get_text())
+
+        entry.connect("activate", lambda _: apply())
+        self.option(form, "Rename", apply)
+        menu.set_child(form)
+        entry.grab_focus()
+
+    def info(self, menu, item):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, width_request=340,
+                      margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+        fields = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for label, value in item.details():
+            field = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            field.append(Gtk.Label(label=label, xalign=0, css_classes=["info-key"]))
+            field.append(Gtk.Label(label=value or "N/A", xalign=0, hexpand=True, selectable=True,
+                                   wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR))
+            fields.append(field)
+        scroll = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=320,
+                                    hscrollbar_policy=Gtk.PolicyType.NEVER, child=fields)
+        box.append(scroll)
+        close = self.option(box, "Close", menu.popdown)
+        menu.set_child(box)
+        close.grab_focus()
+
+    def error(self, message):
+        self.status.set_text(message)
+        self.status.set_visible(True)
+
+    def launch(self, item):
+        try:
+            if item.path:
+                subprocess.Popen(["xdg-open", item.path], start_new_session=True)
+            elif item.app and item.app.get_boolean("Terminal"):
+                launch_terminal(item.app)
+            elif item.app:
+                item.app.launch([], self.window.get_display().get_app_launch_context())
+            else:
+                subprocess.Popen([item.ident], start_new_session=True)
+        except (GLib.Error, OSError, ValueError) as error:
+            self.error(str(error))
+            return
+        self.window.close()
+
+    def first(self, _):
+        if self.matches:
+            self.launch(self.matches[self.page * self.cols * self.rows])
+
+    def tile(self, item):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        image = (ui.vector(item.ident, self.size) if item.path
+                 else ui.icon(item.ident, item.app, self.size))
+        image.set_halign(Gtk.Align.CENTER)
+        if item.ident in VISIBLE_TOOLS:
+            image.add_css_class("system-icon")
+        box.append(image)
+        box.append(Gtk.Label(label=item.name, ellipsize=Pango.EllipsizeMode.END,
+                             max_width_chars=15, single_line_mode=True, halign=Gtk.Align.CENTER,
+                             css_classes=["caption"]))
+        overlay = Gtk.Overlay(child=box)
+        if item.key in self.pinned:
+            pin = ui.vector("pin", 15)
+            pin.add_css_class("pin")
+            pin.set_halign(Gtk.Align.END)
+            pin.set_valign(Gtk.Align.START)
+            overlay.add_overlay(pin)
+        side = self.size + 64
+        tile = ui.button(child=overlay, css_classes=["tile"], halign=Gtk.Align.CENTER,
+                         width_request=side, height_request=side,
+                         valign=Gtk.Align.CENTER, hexpand=True, vexpand=True,
+                         tooltip_text=item.path or item.name)
+        tile.connect("clicked", lambda _: self.launch(item))
+
+        def secondary(gesture, _count, x, y):
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            self.context(tile, item, x, y)
+
+        right = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        right.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        right.connect("pressed", secondary)
+        tile.add_controller(right)
+        return tile
+
+    def cleanup(self, *_):
+        if not self.stack.get_transition_running():
+            child = self.stack.get_first_child()
+            while child:
+                following = child.get_next_sibling()
+                if child != self.stack.get_visible_child():
+                    self.stack.remove(child)
+                child = following
+
+    def show_page(self, page, reset=False):
+        count = self.cols * self.rows
+        if reset:
+            self.matches = filtered(self.apps, self.shortcuts, self.search.get_text(),
+                                    self.hidden, self.pinned)
+            self.pages = max(1, (len(self.matches) + count - 1) // count)
+        page = max(0, min(page, self.pages - 1))
+        if not reset and page == self.page:
+            return
+        self.status.set_visible(False)
+        transition = Gtk.StackTransitionType
+        direction = transition.SLIDE_LEFT if page > self.page else transition.SLIDE_RIGHT
+        self.stack.set_transition_type(transition.NONE if reset else direction)
+        self.page = page
+        grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True)
+        items = self.matches[page * count:(page + 1) * count]
+        if len(items) < count:
+            grid.attach(Gtk.Box(hexpand=True, vexpand=True), self.cols - 1, self.rows - 1, 1, 1)
+        for i, item in enumerate(items):
+            grid.attach(self.tile(item), i % self.cols, i // self.cols, 1, 1)
+        if not self.matches:
+            self.error("No results")
+        self.stack.add_child(grid)
+        self.stack.set_visible_child(grid)
+        self.cleanup()
+        while child := self.dots.get_first_child():
+            self.dots.remove(child)
+        # Bound the dot strip even with hundreds of applications at 720p.
+        limit = max(1, (self.geometry[0] - 64) // 20)
+        start = max(0, min(page - limit // 2, self.pages - limit))
+        for i in range(start, min(self.pages, start + limit)):
+            dot = ui.button(tooltip_text=f"Page {i + 1}", css_classes=["dot"])
+            if i == page:
+                dot.add_css_class("current")
+            dot.connect("clicked", lambda _, index=i: self.show_page(index))
+            self.dots.append(dot)
+
+    def keypress(self, _, key, *_args):
+        menu = self.context_menu or self.dropdown
+        if menu.get_visible():
+            if key == Gdk.KEY_Escape:
+                menu.popdown()
+                return True
+            return False
+        if key == Gdk.KEY_Escape:
+            self.window.close()
+        elif key in (Gdk.KEY_Left, Gdk.KEY_Right) and not self.search.get_text():
+            self.show_page(self.page + (1 if key == Gdk.KEY_Right else -1))
+        else:
+            return False
+        return True
+
+    def scroll(self, _, dx, dy):
+        if self.context_menu or self.dropdown.get_visible():
+            return False
+        delta = dx if abs(dx) > abs(dy) else dy
+        now = GLib.get_monotonic_time()
+        if delta and now - self.last_scroll > 300000:
+            self.last_scroll = now
+            self.show_page(self.page + (1 if delta > 0 else -1))
+        return True
+
+    def background(self, _, n, x, y):
+        if self.context_menu or self.dropdown.get_visible():
+            return
+        if ui.outside(self.window, x, y, [self.head, self.dots]):
+            self.window.close()
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("soopr-launcher", Launcher))

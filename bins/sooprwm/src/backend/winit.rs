@@ -10,7 +10,6 @@ use smithay::{
         },
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
-    input::pointer::CursorImageStatus,
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         calloop::{
@@ -279,18 +278,8 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
 
     let render_outcome = { build_render_and_submit(winit_backend, core, output_id, age) };
 
-    match core.cursor_status {
-        CursorImageStatus::Hidden | CursorImageStatus::Surface(_) => {
-            winit_backend.graphics.window().set_cursor_visible(false);
-        }
-        CursorImageStatus::Named(icon) => {
-            winit_backend
-                .graphics
-                .window()
-                .set_cursor(smithay::reexports::winit::cursor::Cursor::Icon(icon));
-            winit_backend.graphics.window().set_cursor_visible(true);
-        }
-    }
+    // The shared renderer already draws named and client cursors at the guest scale.
+    winit_backend.graphics.window().set_cursor_visible(false);
 
     let frame_time = core.clock.now();
 

@@ -20,25 +20,43 @@ use crate::{
     contrast::{RgbColor, shift_oklch_lightness},
     default_user_config_root,
     extract::{BAR_BG_ALPHA_LIGHT_MAX, BAR_BG_ALPHA_LIGHT_MIN, BAR_BG_ALPHA_MAX, BAR_BG_ALPHA_MIN},
-    palette::SemanticPalette,
+    palette::{GlassTokens, SemanticPalette},
 };
+
+const WAYBAR_ICONS: [(&str, &str); 4] = [
+    ("power", r#"<path d="M12 2V11 M6.5 5.5a9 9 0 1 0 11 0"/>"#),
+    (
+        "minimized",
+        r#"<path d="M3 9V3H9 M15 3H21V9 M21 3L14 10 M21 15V21H15 M9 21H3V15 M3 21L10 14"/>"#,
+    ),
+    (
+        "ws-tiling",
+        r#"<rect x="3" y="3" width="7.5" height="18" rx="2.2"/>
+<rect x="13.5" y="3" width="7.5" height="7.5" rx="2.2"/>
+<rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2.2"/>"#,
+    ),
+    (
+        "ws-floating",
+        r#"<path d="M9.5 19.5H5.5A2.5 2.5 0 0 1 3 17V6.5A2.5 2.5 0 0 1 5.5 4H18.5A2.5 2.5 0 0 1 21 6.5V9.5"/>
+<rect x="12" y="12.5" width="9" height="7" rx="2"/>"#,
+    ),
+];
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const BUILTIN_WAYBAR_J2: &str = include_str!("../../../assets/templates/waybar.css.j2");
 const BUILTIN_SWAYNC_J2: &str = include_str!("../../../assets/templates/swaync.css.j2");
 const BUILTIN_FUZZEL_J2: &str = include_str!("../../../assets/templates/fuzzel.ini.j2");
-const BUILTIN_ROFI_J2: &str = include_str!("../../../assets/templates/rofi.rasi.j2");
 const BUILTIN_KITTY_J2: &str = include_str!("../../../assets/templates/kitty.conf.j2");
 const BUILTIN_MAKO_J2: &str = include_str!("../../../assets/templates/mako.conf.j2");
 const BUILTIN_GTK3_J2: &str = include_str!("../../../assets/templates/gtk3.css.j2");
+const BUILTIN_HYPRLOCK_J2: &str = include_str!("../../../assets/templates/hyprlock.conf.j2");
 const BUILTIN_GTK4_J2: &str = include_str!("../../../assets/templates/gtk4.css.j2");
 
 const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
     ("waybar.css.j2", BUILTIN_WAYBAR_J2),
     ("swaync.css.j2", BUILTIN_SWAYNC_J2),
     ("fuzzel.ini.j2", BUILTIN_FUZZEL_J2),
-    ("rofi.rasi.j2", BUILTIN_ROFI_J2),
     ("kitty.conf.j2", BUILTIN_KITTY_J2),
     ("mako.conf.j2", BUILTIN_MAKO_J2),
     ("gtk3.css.j2", BUILTIN_GTK3_J2),
@@ -176,6 +194,8 @@ pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path
         ("subtext", palette.colors.fg_secondary),
         ("muted", palette.colors.fg_muted),
         ("accent", palette.colors.accent_primary),
+        ("accent_fg", palette.colors.on_accent),
+        ("danger", palette.colors.status_error),
         ("error", palette.colors.status_error),
         ("warning", palette.colors.status_warn),
         ("success", palette.colors.status_ok),
@@ -225,10 +245,8 @@ pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path
 
     let cc_alpha_raw = if palette.glass.cc_bg_alpha.is_finite() && palette.glass.cc_bg_alpha > 0.0 {
         palette.glass.cc_bg_alpha.clamp(0.0, 1.0)
-    } else if is_dark {
-        0.82
     } else {
-        0.88
+        GlassTokens::glass_alpha(palette.polarity)
     };
     let cc_alpha_rounded = (f64::from(cc_alpha_raw) * 10_000.0).round() / 10_000.0;
     let cc_alpha_str = format_alpha_clean(cc_alpha_rounded);
@@ -241,8 +259,10 @@ pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path
     let cc_card_alpha_raw =
         if palette.glass.cc_card_bg_alpha.is_finite() && palette.glass.cc_card_bg_alpha > 0.0 {
             palette.glass.cc_card_bg_alpha.clamp(0.0, 1.0)
+        } else if is_light {
+            0.45
         } else {
-            0.84
+            0.08
         };
     let cc_card_alpha_rounded = (f64::from(cc_card_alpha_raw) * 10_000.0).round() / 10_000.0;
     let cc_card_alpha_str = format_alpha_clean(cc_card_alpha_rounded);
@@ -252,6 +272,22 @@ pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path
         cc_card_rgb.r, cc_card_rgb.g, cc_card_rgb.b, cc_card_alpha_str
     );
 
+    // Wallpaper-derived ANSI red can be green or neutral. Keep failures unambiguous.
+    let error = palette.colors.status_error;
+    let lock_error = if error.r.saturating_sub(error.g.max(error.b)) >= 40 {
+        error
+    } else if is_dark {
+        RgbColor::new(243, 139, 168)
+    } else {
+        RgbColor::new(210, 15, 57)
+    };
+
+    let adaptive = SemanticPalette::adaptive_policy(&palette.name).is_some();
+    let cc_border = if adaptive {
+        palette.colors.border_inactive
+    } else {
+        RgbColor::new(255, 255, 255)
+    };
     let borders_ctx = context! {
         active_start => Value::from_object(TemplateColor(palette.borders.active_start)),
         active_end => Value::from_object(TemplateColor(palette.borders.active_end)),
@@ -274,6 +310,12 @@ pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path
         bar_bg_base => Value::from_object(TemplateColor(bar_bg_rgb)),
         bar_bg => bar_bg_rgba,
         bar_fg => Value::from_object(TemplateColor(bar_fg_rgb)),
+        cc_border => Value::from_object(TemplateColor(cc_border)),
+        waybar_opacity => cc_alpha_rounded,
+        cc_border_alpha => if is_light { 0.72 } else { 0.16 },
+        lock_error => Value::from_object(TemplateColor(lock_error)),
+        lock_alpha => cc_alpha_rounded,
+        surface_opacity => cc_alpha_rounded,
         cc_bg_alpha => cc_alpha_rounded,
         cc_bg_base => Value::from_object(TemplateColor(cc_bg_rgb)),
         cc_bg => cc_bg_rgba,
@@ -352,6 +394,9 @@ pub fn atomic_write_file(final_path: &Path, contents: &[u8]) -> Result<(), Theme
 /// Renders all `.j2` templates (merging built-in defaults, `/usr/share/soopr/templates/*.j2`, and
 /// `~/.config/soopr/templates/*.j2`) atomically into `output_dir` (`~/.cache/soopr/theme/`).
 ///
+/// Returns the standalone theme files. Hyprlock reads a separate variables
+/// include from its bootstrap configuration when the next session locks.
+///
 /// Enforces the non-destructive rule (`03_THEME_SPEC.md` §3.1.3): refuses to write into `~/.config/`.
 pub fn render_templates_to_cache(
     palette: &SemanticPalette,
@@ -408,6 +453,32 @@ pub fn render_templates_to_cache(
 
     let env = create_template_environment();
     let ctx = build_template_context(palette, wallpaper);
+    // This is an include for the managed lock layout, not a standalone
+    // application theme. Respect the same system/user override precedence.
+    let lock_override = templates.remove("hyprlock.conf.j2");
+    let lock = env
+        .render_str(
+            lock_override.as_deref().unwrap_or(BUILTIN_HYPRLOCK_J2),
+            &ctx,
+        )
+        .map_err(|e| ThemeError::TemplateRender(format!("hyprlock variables: {e}")))?;
+    atomic_write_file(&output_dir.join("hyprlock.conf"), lock.as_bytes())?;
+
+    // Publish dependencies before Waybar observes the stylesheet rename.
+    let fg = palette.effective_bar_fg_rgb().hex();
+    for (name, shapes) in WAYBAR_ICONS {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{fg}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+{shapes}
+</svg>
+"#
+        );
+        atomic_write_file(
+            &output_dir.join(format!("icons/{name}.svg")),
+            svg.as_bytes(),
+        )?;
+    }
+
     let mut written_paths = Vec::with_capacity(templates.len());
 
     for (j2_name, source) in &templates {
@@ -424,4 +495,102 @@ pub fn render_templates_to_cache(
     }
 
     Ok(written_paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PolarityPolicy;
+
+    #[test]
+    fn lock_fields_follow_theme_and_keep_failures_red() -> Result<(), ThemeError> {
+        let layout = include_str!("../../../defaults/hypr/hyprlock.conf");
+        assert_eq!(layout.matches("shadow_color = $lock_shadow").count(), 2);
+        assert!(layout.contains("inner_color = $lock_surface"));
+        assert!(layout.contains("fail_color = $lock_fail"));
+        assert!(layout.contains("Incorrect password"));
+        for (preset, alpha, red) in [
+            ("catppuccin-mocha", "0.48", "f38ba8"),
+            ("catppuccin-latte", "0.62", "d20f39"),
+        ] {
+            let mut palette = SemanticPalette::load_preset(preset, &[], PolarityPolicy::Auto)?;
+            palette.colors.status_error = RgbColor::new(12, 225, 120);
+            let lock = render_template_str(BUILTIN_HYPRLOCK_J2, &palette, None)?;
+            assert!(lock.contains(&format!("$lock_fail = rgb({red})")));
+            assert!(lock.contains(&format!(
+                "$lock_surface = rgba({}, {alpha})",
+                palette.glass.cc_bg.rgb_csv()
+            )));
+            assert!(lock.contains("$lock_shadow = rgba(000000cc)"));
+            palette.set_surface_style("frosted", None);
+            let lock = render_template_str(BUILTIN_HYPRLOCK_J2, &palette, None)?;
+            assert!(lock.contains(&format!(", {})", palette.glass.cc_bg_alpha)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn surfaces_follow_style_polarity_and_override() -> Result<(), ThemeError> {
+        for (preset, glass, frost, card, border) in [
+            ("dark", "0.48", "0.74", "0.08", "0.16"),
+            ("light", "0.62", "0.8", "0.45", "0.72"),
+            ("catppuccin-mocha", "0.48", "0.74", "0.08", "0.16"),
+            ("catppuccin-latte", "0.62", "0.8", "0.45", "0.72"),
+        ] {
+            let mut palette = SemanticPalette::load_preset(preset, &[], PolarityPolicy::Auto)?;
+            assert_eq!(palette.glass.cc_bg_alpha.to_string(), glass);
+            let border_rgb = if SemanticPalette::adaptive_policy(preset).is_some() {
+                palette.colors.border_inactive
+            } else {
+                RgbColor::new(255, 255, 255)
+            };
+            let gtk = render_template_str(BUILTIN_GTK4_J2, &palette, None)?;
+            assert!(gtk.contains("popover > contents, popover arrow"));
+            assert!(gtk.contains("popover button:hover"));
+            assert!(gtk.contains("tooltip.background"));
+            assert!(gtk.contains("tooltip label"));
+            assert!(gtk.contains("background: @soopr_panel_bg;"));
+            for (style, opacity, expected) in [
+                ("glass", None, glass),
+                ("unknown", None, glass),
+                ("frosted", None, frost),
+                ("solid", None, "1.0"),
+                ("solid", Some(0.37), "0.37"),
+            ] {
+                palette.set_surface_style(style, opacity);
+                assert_eq!(
+                    format_alpha_clean(f64::from(palette.glass.cc_bg_alpha)),
+                    expected,
+                    "{preset} {style}"
+                );
+                let rgb = palette.glass.cc_bg.rgb_csv();
+                let bg = format!("rgba({rgb}, {expected})");
+                let waybar = render_template_str(BUILTIN_WAYBAR_J2, &palette, None)?;
+                let bar = palette.effective_bar_bg_rgb().rgb_csv();
+                assert!(waybar.contains(&format!("@define-color bar_bg rgba({bar}, {expected});")));
+                assert!(waybar.contains(
+                    "window#waybar,\ntooltip,\ntooltip.background {\n    background: @bar_bg;"
+                ));
+                assert!(waybar.contains("tooltip > box,\ntooltip box,\ntooltip label,\ntooltip decoration {\n    background-color: transparent;\n    background: transparent;\n    box-shadow: none;"));
+                assert!(!waybar.contains("bar_tooltip"));
+                for (source, prefix) in [(BUILTIN_GTK4_J2, "soopr"), (BUILTIN_SWAYNC_J2, "cc")] {
+                    let css = render_template_str(source, &palette, None)?;
+                    for (key, value) in [
+                        ("panel_bg", bg.clone()),
+                        ("card_bg", format!("rgba(255, 255, 255, {card})")),
+                        (
+                            "panel_border",
+                            format!("rgba({}, {border})", border_rgb.rgb_csv()),
+                        ),
+                    ] {
+                        assert!(css.contains(&format!("@define-color {prefix}_{key} {value};")));
+                    }
+                }
+                let fuzzel = render_template_str(BUILTIN_FUZZEL_J2, &palette, None)?;
+                let hex = palette.glass.cc_bg.hex_rgba(palette.glass.cc_bg_alpha);
+                assert!(fuzzel.contains(&format!("background={hex}")));
+            }
+        }
+        Ok(())
+    }
 }

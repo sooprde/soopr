@@ -844,6 +844,11 @@ fn connector_connected(
         if let Ok(driver) = drm_dev.get_driver() {
             let name_lc = driver.name().to_string_lossy().to_ascii_lowercase();
             let desc_lc = driver.description().to_string_lossy().to_ascii_lowercase();
+            // Virtual cursor planes can truncate the sprite even after a successful
+            // atomic test. Composite both client surfaces and XCursor images on virtio.
+            if name_lc.contains("virtio") || desc_lc.contains("virtio") {
+                planes.cursor.clear();
+            }
             if name_lc.contains("nvidia") || desc_lc.contains("nvidia") {
                 planes.overlay.clear();
             }
@@ -1424,6 +1429,9 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
     };
 
     let mut elements: SmallVec<[SooprRenderElement<TtyRenderer<'_>>; 64]> = SmallVec::new();
+    core.capture
+        .cursors
+        .configure(core.config.theme.cursor_size, &core.active_theme);
     let cursor = core.capture.cursors.resolve(
         &core.cursor_status,
         f64::from(surf.cursor_scale_milli) / 1000.0,

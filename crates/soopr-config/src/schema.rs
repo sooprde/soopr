@@ -15,7 +15,7 @@ use soopr_core::{
 };
 
 use crate::keybind::{
-    CompiledKeymap, KeybindConfigEntry, KeybindParseError, MouseBindConfigEntry, default_keybinds,
+    BindAction, CompiledKeymap, KeybindConfigEntry, KeybindParseError, MouseBindConfigEntry,
     default_mouse_binds, default_repeatable_binds,
 };
 
@@ -185,9 +185,34 @@ pub enum FollowMouseMode {
     Sloppy,
 }
 
+/// Global fallback. Workspace overrides live only for the lifetime of a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceConfig {
+    pub default_mode: String,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            default_mode: "tiling".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowTier {
+    Workspace,
+    Popup,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
+    /// Executable name or argv for spawn_terminal and Terminal=true desktop entries.
+    #[serde(deserialize_with = "terminal_command")]
+    pub terminal: Vec<String>,
     pub layout: String,
     pub gaps_in: f64,
     pub gaps_out: f64,
@@ -198,9 +223,28 @@ pub struct GeneralConfig {
     pub render_drm_device: Option<String>,
 }
 
+fn terminal_command<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+    let args = match toml::Value::deserialize(de)? {
+        toml::Value::String(program) => vec![program],
+        toml::Value::Array(values) => values
+            .iter()
+            .map(|v| v.as_str().map(String::from))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if args.first().is_some_and(|s| !s.trim().is_empty()) && !args.iter().any(|s| s.contains('\0'))
+    {
+        Ok(args)
+    } else {
+        Ok(GeneralConfig::default().terminal)
+    }
+}
+
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
+            terminal: vec![String::from("kitty")],
             layout: String::from("dwindle"),
             gaps_in: 5.0,
             gaps_out: 10.0,
@@ -281,7 +325,7 @@ impl Default for BlurConfig {
         Self {
             enabled: true,
             default_window_mode: BlurMode::Xray,
-            passes: 3,
+            passes: 5,
             offset: 3.0,
             noise: 0.02,
             saturation: 1.35,
@@ -350,6 +394,7 @@ impl Default for AnimationsConfig {
     fn default() -> Self {
         let mut curves = BTreeMap::new();
         curves.insert(String::from("snappy"), [0.05, 0.90, 0.10, 1.00]);
+        curves.insert(String::from("workspace-slide"), [0.25, 0.9, 0.30, 1.]);
         curves.insert(String::from("smooth"), [0.25, 1.00, 0.50, 1.00]);
         curves.insert(String::from("overshoot"), [0.05, 0.90, 0.10, 1.08]);
 
@@ -372,8 +417,8 @@ impl Default for AnimationsConfig {
                 style: None,
             },
             workspace: AnimationTrackConfig {
-                curve: String::from("smooth"),
-                duration_ms: 240,
+                curve: String::from("workspace-slide"),
+                duration_ms: 360,
                 style: Some(String::from("slide")),
             },
             fade: AnimationTrackConfig {
@@ -421,6 +466,8 @@ impl Default for InputConfig {
 #[serde(default)]
 pub struct AutostartConfig {
     pub commands: Vec<Vec<String>>,
+    /// Override the hypridle login entry without rewriting other autostart commands.
+    pub idle_enabled: Option<bool>,
 }
 
 /// Top-bar polarity selection policy (`"theme"` follows active theme polarity; `"dark"` forces a dark scrim).
@@ -442,23 +489,77 @@ impl BarPolarityPolicy {
     }
 }
 
+/// Local time display preferences shared by Settings and Waybar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClockConfig {
+    pub use_24h: bool,
+    pub show_seconds: bool,
+}
+
 /// Curated theme cycle list & adaptive top-bar polarity configuration (`[theme]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
+    /// Initial selection when the theme engine has no saved state.
+    #[serde(deserialize_with = "deserialize_preset")]
+    pub preset: String,
+    #[serde(deserialize_with = "deserialize_cycle")]
     pub presets: Vec<String>,
     pub bar_polarity: BarPolarityPolicy,
+    pub surface_style: String,
+    pub glass_opacity: Option<f32>,
+    pub cursor_size: Option<u32>,
+}
+
+fn canonical_preset(name: &str) -> &str {
+    match name.trim() {
+        "adaptive" | "rose-pine" => "dark",
+        name => name,
+    }
+}
+
+fn deserialize_preset<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    Ok(canonical_preset(&String::deserialize(de)?).to_owned())
+}
+
+fn deserialize_cycle<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+    let presets = Vec::<String>::deserialize(de)?;
+    // Upgrade the previous shipped cycle as a unit so Light stays reachable.
+    if presets
+        == [
+            "adaptive",
+            "rose-pine",
+            "catppuccin-mocha",
+            "catppuccin-latte",
+        ]
+    {
+        return Ok(ThemeConfig::default().presets);
+    }
+    let mut cycle = Vec::new();
+    for preset in presets {
+        let name = canonical_preset(&preset);
+        if !name.is_empty() && !cycle.iter().any(|existing| existing == name) {
+            cycle.push(name.to_owned());
+        }
+    }
+    Ok(cycle)
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
+            preset: String::from("dark"),
             presets: vec![
-                String::from("rose-pine"),
+                String::from("dark"),
+                String::from("light"),
                 String::from("catppuccin-mocha"),
                 String::from("catppuccin-latte"),
             ],
             bar_polarity: BarPolarityPolicy::Theme,
+            surface_style: String::from("glass"),
+            glass_opacity: None,
+            cursor_size: None,
         }
     }
 }
@@ -679,11 +780,28 @@ where
     }))
 }
 
+/// Accept the convenience switch while preserving explicit live/xray modes.
+fn deserialize_rule_blur<'de, D: Deserializer<'de>>(de: D) -> Result<Option<BlurMode>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RuleBlur {
+        Enabled(bool),
+        Mode(BlurMode),
+    }
+    Ok(Some(match RuleBlur::deserialize(de)? {
+        RuleBlur::Enabled(true) => BlurMode::Live,
+        RuleBlur::Enabled(false) => BlurMode::None,
+        RuleBlur::Mode(mode) => mode,
+    }))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowRuleConfigEntry {
     pub match_app_id: Option<String>,
     pub match_title: Option<String>,
+    #[serde(default)]
+    pub tier: Option<WindowTier>,
     pub float: Option<bool>,
     pub tile: Option<bool>,
     pub fullscreen: Option<bool>,
@@ -691,9 +809,11 @@ pub struct WindowRuleConfigEntry {
     pub workspace: Option<WorkspaceTargetSpec>,
     pub size: Option<[f64; 2]>,
     pub center: Option<bool>,
+    pub anchor: Option<WindowAnchor>,
     pub monitor: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_opacity")]
     pub opacity: Option<OpacityPair>,
+    #[serde(default, deserialize_with = "deserialize_rule_blur")]
     pub blur: Option<BlurMode>,
     pub rounding: Option<f64>,
     pub no_shadow: Option<bool>,
@@ -701,7 +821,60 @@ pub struct WindowRuleConfigEntry {
     pub vrr: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowAnchor {
+    TopLeft,
+    TopRight,
+    TopCursor,
+}
+
+/// Precompiled compositor-only fields, evaluated alongside the core placement rules.
+#[derive(Debug, Clone)]
+pub struct PlacementRule {
+    app: Option<regex::Regex>,
+    title: Option<regex::Regex>,
+    pub tier: Option<WindowTier>,
+    pub anchor: Option<WindowAnchor>,
+}
+
+impl PlacementRule {
+    fn compile(rule: &WindowRuleConfigEntry) -> Result<Self, regex::Error> {
+        Ok(Self {
+            app: rule
+                .match_app_id
+                .as_deref()
+                .map(regex::Regex::new)
+                .transpose()?,
+            title: rule
+                .match_title
+                .as_deref()
+                .map(regex::Regex::new)
+                .transpose()?,
+            tier: rule.tier,
+            anchor: rule.anchor,
+        })
+    }
+
+    #[must_use]
+    pub fn matches(&self, app_id: &str, title: &str) -> bool {
+        self.app
+            .as_ref()
+            .is_none_or(|re| re.is_match(truncate_match_subject(app_id)))
+            && self
+                .title
+                .as_ref()
+                .is_none_or(|re| re.is_match(truncate_match_title(title)))
+    }
+}
+
 impl WindowRuleConfigEntry {
+    #[must_use]
+    pub fn anchors_top_right(&self, app_id: &str, title: &str) -> bool {
+        self.anchor == Some(WindowAnchor::TopRight)
+            && PlacementRule::compile(self).is_ok_and(|rule| rule.matches(app_id, title))
+    }
+
     #[must_use]
     pub fn to_core_spec(&self) -> WindowRuleSpec {
         WindowRuleSpec {
@@ -728,8 +901,11 @@ impl WindowRuleConfigEntry {
 #[serde(default)]
 pub struct LayerRuleConfigEntry {
     pub match_namespace: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_rule_blur")]
     pub blur: Option<BlurMode>,
     pub ignore_alpha: Option<f32>,
+    #[serde(default)]
+    pub rounding: Option<f32>,
     pub geometry_corner_radius: Option<f64>,
 }
 
@@ -740,10 +916,27 @@ impl LayerRuleConfigEntry {
             match_namespace: self.match_namespace.clone(),
             blur: self.blur,
             ignore_alpha: self.ignore_alpha,
-            geometry_corner_radius: self.geometry_corner_radius,
+            geometry_corner_radius: self.rounding.map(f64::from).or(self.geometry_corner_radius),
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdleConfig {
+    /// Zero disables automatic locking and idle DPMS.
+    pub lock_timeout_secs: u64,
+}
+
+impl Default for IdleConfig {
+    fn default() -> Self {
+        Self {
+            lock_timeout_secs: 300,
+        }
+    }
+}
+
+pub const MAX_IDLE_SECS: u64 = 12 * 3600;
 
 /// Root compositor configuration (`~/.config/soopr/soopr.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -753,11 +946,15 @@ pub struct SooprConfig {
     /// Solid background fallback color in `[r, g, b, a]` linear/sRGB `[0.0, 1.0]`.
     pub background_color: [f32; 4],
     pub general: GeneralConfig,
+    #[serde(default)]
+    pub workspace: WorkspaceConfig,
     pub dwindle: DwindleConfig,
     pub decoration: DecorationConfig,
     pub animations: AnimationsConfig,
     pub input: InputConfig,
     pub theme: ThemeConfig,
+    pub clock: ClockConfig,
+    pub idle: IdleConfig,
     pub autostart: AutostartConfig,
     pub output: Vec<OutputConfigEntry>,
     pub window_rule: Vec<WindowRuleConfigEntry>,
@@ -769,17 +966,31 @@ pub struct SooprConfig {
     pub bindm: Vec<MouseBindConfigEntry>,
 }
 
+fn default_keybinds() -> Vec<KeybindConfigEntry> {
+    let mut binds = crate::keybind::default_keybinds();
+    binds.push(KeybindConfigEntry {
+        submap: Default::default(),
+        mods: vec![String::from("SUPER")],
+        key: String::from("Space"),
+        action: BindAction::Spawn(vec![String::from("soopr-launcher")]),
+    });
+    binds
+}
+
 impl Default for SooprConfig {
     fn default() -> Self {
         Self {
             include: Vec::new(),
             background_color: [0.09, 0.09, 0.12, 1.0],
             general: GeneralConfig::default(),
+            workspace: WorkspaceConfig::default(),
             dwindle: DwindleConfig::default(),
             decoration: DecorationConfig::default(),
             animations: AnimationsConfig::default(),
             input: InputConfig::default(),
             theme: ThemeConfig::default(),
+            clock: ClockConfig::default(),
+            idle: IdleConfig::default(),
             autostart: AutostartConfig::default(),
             output: Vec::new(),
             window_rule: Vec::new(),
@@ -794,6 +1005,20 @@ impl Default for SooprConfig {
 }
 
 impl SooprConfig {
+    fn resolve_terminal_binds(&mut self) {
+        for binding in self
+            .bind
+            .iter_mut()
+            .chain(&mut self.binde)
+            .chain(&mut self.bindl)
+            .chain(&mut self.bindr)
+        {
+            if binding.action == BindAction::SpawnDefaultTerminal {
+                binding.action = BindAction::Spawn(self.general.terminal.clone());
+            }
+        }
+    }
+
     /// Clamps numerical fields into safe architectural bounds (`passes` in `1..=8`, non-negative gaps,
     /// valid XKB repeat rate/delay, clamped `dim_special`).
     ///
@@ -801,6 +1026,39 @@ impl SooprConfig {
     /// here, because the geometry path casts these `f64` values with `as i64`/`as u32`, which saturates
     /// to `i64::MAX`/`u32::MAX` and yields garbage window placement.
     pub fn sanitize(&mut self) {
+        self.workspace.default_mode = match self.workspace.default_mode.trim() {
+            "floating" => "floating",
+            _ => "tiling",
+        }
+        .into();
+        self.theme.surface_style = match self.theme.surface_style.trim() {
+            "frosted" => "frosted",
+            "solid" => "solid",
+            _ => "glass",
+        }
+        .to_owned();
+        self.theme.glass_opacity = self
+            .theme
+            .glass_opacity
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.25, 1.0));
+        self.theme.cursor_size = self.theme.cursor_size.map(|size| size.clamp(16, 48));
+
+        self.idle.lock_timeout_secs = self.idle.lock_timeout_secs.min(MAX_IDLE_SECS);
+        let enabled = if self.idle.lock_timeout_secs == 0 {
+            Some(false)
+        } else {
+            self.autostart.idle_enabled
+        };
+        if let Some(enabled) = enabled {
+            let is_idle = |cmd: &Vec<String>| cmd.first().is_some_and(|name| name == "hypridle");
+            if !enabled {
+                self.autostart.commands.retain(|cmd| !is_idle(cmd));
+            } else if !self.autostart.commands.iter().any(is_idle) {
+                self.autostart.commands.push(vec![String::from("hypridle")]);
+            }
+        }
+
         if !self.general.gaps_in.is_finite() || self.general.gaps_in < 0.0 {
             self.general.gaps_in = 0.0;
         } else {
@@ -923,6 +1181,13 @@ impl SooprConfig {
             }
         }
         for rule in &mut self.layer_rule {
+            if let Some(radius) = &mut rule.rounding {
+                *radius = if radius.is_finite() {
+                    radius.clamp(0.0, MAX_GEOMETRY_PX as f32)
+                } else {
+                    0.0
+                };
+            }
             if let Some(ref mut radius) = rule.geometry_corner_radius
                 && (!radius.is_finite() || *radius < 0.0)
             {
@@ -970,6 +1235,7 @@ impl SooprConfig {
 pub struct ValidatedConfig {
     pub config: Arc<SooprConfig>,
     pub rules: RuleEngine,
+    pub placement_rules: Vec<PlacementRule>,
     pub keymap: CompiledKeymap,
     /// Canonicalized parent directories (`~/.config/soopr/` + any external `include` parent dirs).
     pub watched_dirs: Vec<PathBuf>,
@@ -979,7 +1245,8 @@ pub struct ValidatedConfig {
 
 impl Default for ValidatedConfig {
     fn default() -> Self {
-        let cfg = SooprConfig::default();
+        let mut cfg = SooprConfig::default();
+        cfg.resolve_terminal_binds();
         let rules = RuleEngine::default();
         let keymap =
             CompiledKeymap::compile(&cfg.bind, &cfg.binde, &cfg.bindl, &cfg.bindr, &cfg.bindm)
@@ -987,6 +1254,7 @@ impl Default for ValidatedConfig {
         Self {
             config: Arc::new(cfg),
             rules,
+            placement_rules: Vec::new(),
             keymap,
             watched_dirs: Vec::new(),
             source_files: Vec::new(),
@@ -1109,6 +1377,7 @@ fn validate_soopr_config(
     source_files: Vec<PathBuf>,
 ) -> Result<ValidatedConfig, ConfigError> {
     cfg.sanitize();
+    cfg.resolve_terminal_binds();
 
     let diag_path = source_files
         .first()
@@ -1141,12 +1410,23 @@ fn validate_soopr_config(
         .collect();
 
     let rules = RuleEngine::compile(&win_specs, &layer_specs).map_err(ConfigError::InvalidRule)?;
+    let placement_rules = cfg
+        .window_rule
+        .iter()
+        .filter(|rule| rule.tier.is_some() || rule.anchor.is_some())
+        .map(PlacementRule::compile)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ConfigError::TomlSchema {
+            path: diag_path,
+            message: error.to_string(),
+        })?;
     let keymap = CompiledKeymap::compile(&cfg.bind, &cfg.binde, &cfg.bindl, &cfg.bindr, &cfg.bindm)
         .map_err(ConfigError::InvalidKeybind)?;
 
     Ok(ValidatedConfig {
         config: Arc::new(cfg),
         rules,
+        placement_rules,
         keymap,
         watched_dirs,
         source_files,
@@ -1332,6 +1612,99 @@ mod sanitize_tests {
         MAX_BORDER_GAP_PX, MAX_GEOMETRY_PX, MAX_MATCH_SUBJECT_BYTES, MAX_WINDOW_RULES, SooprConfig,
         WindowRuleConfigEntry, truncate_match_subject, truncate_match_title, truncate_subject_to,
     };
+
+    #[test]
+    fn idle_presets_and_layer_rounding() -> Result<(), toml::de::Error> {
+        assert_eq!(SooprConfig::default().idle.lock_timeout_secs, 300);
+        for secs in [
+            0, 300, 600, 900, 1200, 1800, 2700, 3600, 7200, 10800, 21600, 43200, 999999,
+        ] {
+            let mut cfg: SooprConfig = toml::from_str(&format!(
+                "[idle]\nlock_timeout_secs = {secs}\n[autostart]\ncommands = [['hypridle']]"
+            ))?;
+            cfg.sanitize();
+            assert_eq!(cfg.idle.lock_timeout_secs, secs.min(43200));
+            assert_eq!(cfg.autostart.commands.is_empty(), secs == 0);
+        }
+        for (value, expected) in [
+            ("12.0", 12.),
+            ("-1.0", 0.),
+            ("nan", 0.),
+            ("1e8", MAX_GEOMETRY_PX),
+        ] {
+            let mut cfg: SooprConfig =
+                toml::from_str(&format!("[[layer_rule]]\nrounding = {value}"))?;
+            cfg.sanitize();
+            assert_eq!(
+                cfg.layer_rule
+                    .first()
+                    .and_then(|r| r.to_core_spec().geometry_corner_radius),
+                Some(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_modes_and_tiers_are_bounded() -> Result<(), toml::de::Error> {
+        for (raw, expected) in [
+            ("", "tiling"),
+            ("grid", "tiling"),
+            (" floating ", "floating"),
+            ("tiling", "tiling"),
+        ] {
+            let mut cfg: SooprConfig =
+                toml::from_str(&format!("[workspace]\ndefault_mode = '{raw}'"))?;
+            cfg.sanitize();
+            assert_eq!(cfg.workspace.default_mode, expected);
+        }
+        assert_eq!(SooprConfig::default().workspace.default_mode, "tiling");
+        let rule: WindowRuleConfigEntry = toml::from_str("tier = 'workspace'")?;
+        assert_eq!(rule.tier, Some(super::WindowTier::Workspace));
+        assert_eq!(WindowRuleConfigEntry::default().tier, None);
+        assert!(toml::from_str::<WindowRuleConfigEntry>("tier = 'invalid'").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_override_preserves_other_commands() -> Result<(), toml::de::Error> {
+        let mut cfg: SooprConfig = toml::from_str(
+            "[autostart]\ncommands = [['waybar'], ['hypridle']]\nidle_enabled = false",
+        )?;
+        cfg.sanitize();
+        assert_eq!(cfg.autostart.commands, vec![vec!["waybar"]]);
+        cfg.autostart.idle_enabled = Some(true);
+        cfg.sanitize();
+        cfg.sanitize();
+        assert_eq!(
+            cfg.autostart.commands,
+            vec![vec!["waybar"], vec!["hypridle"]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn surface_defaults_and_bounds() -> Result<(), toml::de::Error> {
+        let defaults: SooprConfig = toml::from_str("")?;
+        assert_eq!(defaults.theme.surface_style, "glass");
+        assert_eq!(defaults.decoration.blur.passes, 5);
+        assert_eq!(defaults.theme.glass_opacity, None);
+        for (style, raw, expected, alpha) in [
+            ("solid", "1.5", "solid", Some(1.0)),
+            ("frosted", "0.1", "frosted", Some(0.25)),
+            ("glass", "0.62", "glass", Some(0.62)),
+            ("unknown", "nan", "glass", None),
+            ("solid", "inf", "solid", None),
+        ] {
+            let mut cfg: SooprConfig = toml::from_str(&format!(
+                "[theme]\nsurface_style = '{style}'\nglass_opacity = {raw}"
+            ))?;
+            cfg.sanitize();
+            assert_eq!(cfg.theme.surface_style, expected);
+            assert_eq!(cfg.theme.glass_opacity, alpha);
+        }
+        Ok(())
+    }
 
     fn sanitized(toml_src: &str) -> SooprConfig {
         let parsed: Result<SooprConfig, toml::de::Error> = toml::from_str(toml_src);

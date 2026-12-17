@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Transient power menu and native Hyprlock command handlers."""
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+COMMANDS = {"Lock": ("hyprlock",), "Hibernate": ("systemctl", "hibernate"),
+            "Reboot": ("systemctl", "reboot"), "Shutdown": ("systemctl", "poweroff")}
+POPUP_WIDTH, POPUP_HEIGHT = 268, 248
+UNAVAILABLE = "Hibernate requires disk swap with resume configured"
+CSS = """
+window.power { background: transparent; border-radius: 20px; }
+.power .panel {
+    padding: 12px; border-radius: 20px;
+    background: @soopr_panel_bg; border: 1px solid @soopr_panel_border;
+}
+.power button.card {
+    background: @soopr_card_bg; border: 1px solid @soopr_panel_border;
+    border-radius: 17px; padding: 7px; min-width: 100px; min-height: 90px;
+    font-size: 14px; font-weight: 600;
+    transition: transform 170ms ease-out, background-color 170ms ease-out,
+                opacity 170ms ease-out, border-color 170ms ease-out;
+}
+.power button.card.dim { opacity: .68; }
+.power button.card.highlight {
+    transform: scale(1.035); border-color: @accent_bg_color;
+    background: alpha(@accent_bg_color, .25);
+}
+.power button.shutdown.highlight {
+    border-color: #f38ba8; background: alpha(#f38ba8, .25);
+}
+.power .badge {
+    padding: 2px 6px; border-radius: 7px; background: alpha(@window_fg_color, .12);
+    font-size: 11px; font-weight: bold;
+}
+.power .status { margin-top: 8px; font-size: 12px; }
+"""
+
+
+def actions(locked):
+    return {name[0].lower(): name for name in COMMANDS if not locked or name != "Lock"}
+
+
+def can_hibernate():
+    try:
+        result = subprocess.run(["busctl", "--system", "call", "org.freedesktop.login1",
+                                 "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                                 "CanHibernate"], capture_output=True, text=True, timeout=2, check=True)
+        return result.stdout.strip() in ('s "yes"', 's "challenge"')
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def invoke(name):
+    if name == "Hibernate" and not can_hibernate():
+        return UNAVAILABLE
+    try:
+        if name == "Lock":
+            subprocess.Popen(COMMANDS[name], start_new_session=True)
+        else:
+            subprocess.run(COMMANDS[name], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return f"{name} failed. Check session permissions."
+    return ""
+
+
+def native(mode, name):
+    # Hyprlock owns every visible pixel. SIGUSR2 only refreshes its dynamic labels.
+    if name not in (*actions(True).values(), "toggle", "status"):
+        return 2
+    process = subprocess.run(["pgrep", "-nu", str(os.getuid()), "-x", "hyprlock"],
+                             capture_output=True, text=True)
+    if process.returncode:
+        return 1
+    pid = int(process.stdout)
+    state = Path(os.environ["XDG_RUNTIME_DIR"]) / f"soopr-lock-menu-{pid}"
+    if mode == "--native-label":
+        if state.is_file():
+            print(state.read_text() if name == "status" else name)
+        else:
+            print(" ")
+        return 0
+    if name == "toggle":
+        if state.exists():
+            state.unlink()
+        else:
+            state.write_text("")
+    elif state.is_file() and name in actions(True).values():
+        error = invoke(name)
+        if error:
+            state.write_text(error)
+        else:
+            state.unlink(missing_ok=True)
+    else:
+        return 0
+    try:
+        os.kill(pid, signal.SIGUSR2)
+    except ProcessLookupError:
+        state.unlink(missing_ok=True)
+    return 0
+
+
+def build(window, locked=False):
+    import soopr_ui as ui
+    from soopr_ui import Gtk, Gdk
+
+    window.set_resizable(False)
+    window.set_default_size(POPUP_WIDTH, POPUP_HEIGHT)
+    window.add_css_class("power")
+    ui.style(window, CSS)
+    center = Gtk.Align.CENTER
+    panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                    css_classes=["panel"])
+    grid = Gtk.Grid(row_spacing=10, column_spacing=10, column_homogeneous=True,
+                    row_homogeneous=True, vexpand=True)
+    status = Gtk.Label(visible=False, wrap=True, max_width_chars=30, css_classes=["status"])
+    window.set_child(panel)
+    panel.append(grid)
+    panel.append(status)
+    cards = {}
+    shortcuts = actions(locked)
+
+    def choose(name):
+        error = invoke(name)
+        if error:
+            status.set_text(error)
+            status.set_visible(True)
+            height = panel.measure(Gtk.Orientation.VERTICAL, POPUP_WIDTH).natural
+            window.set_default_size(POPUP_WIDTH, height)
+        else:
+            window.close()
+
+    def highlight(active):
+        for card in cards.values():
+            for cls, enabled in (("highlight", card == active), ("dim", active and card != active)):
+                (card.add_css_class if enabled else card.remove_css_class)(cls)
+
+    for index, (key, name) in enumerate(shortcuts.items()):
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=center)
+        content.append(Gtk.Label(label=key.upper(), halign=Gtk.Align.END, css_classes=["badge"]))
+        content.append(ui.vector(name, 32))
+        content.append(Gtk.Label(label=name, margin_bottom=4))
+        card = ui.button(child=content, css_classes=["card", name.lower()])
+        card.connect("clicked", lambda _, action=name: choose(action))
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda *_, item=card: highlight(item))
+        motion.connect("leave", lambda *_: highlight(window.get_focus()))
+        card.add_controller(motion)
+        card.connect("notify::has-focus", lambda w, _: highlight(w) if w.has_focus() else None)
+        grid.attach(card, index % 2, index // 2, 2 if locked and index == 2 else 1, 1)
+        cards[name] = card
+
+    def keypress(_, key, *_args):
+        if key == Gdk.KEY_Escape:
+            window.close()
+        elif (name := shortcuts.get((Gdk.keyval_name(key) or "").lower())):
+            choose(name)
+        elif key in directions:
+            window.child_focus(directions[key])
+        else:
+            return False
+        return True
+
+    directions = {Gdk.KEY_Left: Gtk.DirectionType.LEFT, Gdk.KEY_Right: Gtk.DirectionType.RIGHT,
+                  Gdk.KEY_Up: Gtk.DirectionType.UP, Gdk.KEY_Down: Gtk.DirectionType.DOWN}
+    keys = Gtk.EventControllerKey()
+    keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    keys.connect("key-pressed", keypress)
+    window.add_controller(keys)
+
+    # Match Clock's map grace period and let a second Waybar click toggle us off.
+    timer = 0
+
+    def cancel(*_):
+        nonlocal timer
+        if timer:
+            ui.GLib.source_remove(timer)
+            timer = 0
+
+    def dismiss():
+        nonlocal timer
+        timer = 0
+        if window.get_mapped() and not window.is_active():
+            window.close()
+        return ui.GLib.SOURCE_REMOVE
+
+    def focus_changed(*_):
+        nonlocal timer
+        cancel()
+        if window.get_mapped() and not window.is_active():
+            timer = ui.GLib.timeout_add(100, dismiss)
+
+    def mapped(*_):
+        nonlocal timer
+        timer = ui.GLib.timeout_add(250, dismiss)
+
+    window.connect("map", mapped)
+    window.connect("notify::is-active", focus_changed)
+    window.connect("unmap", cancel)
+    return cards, keypress
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] in ("--native-label", "--native-click"):
+        sys.exit(native(*sys.argv[1:]))
+    if sys.argv[1:] not in ([], ["--lockscreen"]):
+        sys.exit("Usage: soopr-power [--lockscreen]")
+    import soopr_ui
+    sys.exit(soopr_ui.run("soopr-power", lambda w: build(w, "--lockscreen" in sys.argv), fullscreen=False))

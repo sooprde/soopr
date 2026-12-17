@@ -4,9 +4,9 @@
     "position": "top",
     "height": 27,
     "spacing": 0,
-    "margin-top": 0,
-    "margin-left": 0,
-    "margin-right": 0,
+    "margin-top": 8,
+    "margin-left": 10,
+    "margin-right": 10,
     "margin-bottom": 0,
     "reload_style_on_change": true,
     "modules-left": [
@@ -19,11 +19,20 @@
     ],
     "modules-right": [
         "tray",
+        "custom/minimized",
+        "custom/ws-mode",
         "custom/control-center",
-        "custom/clock",
-        "battery"
+        "clock",
+        "battery",
+        "custom/power"
     ],
+    "custom/power": {
+        "format": "​",
+        "tooltip-format": "Power Menu",
+        "on-click": "soopr-power"
+    },
     "cpu": {
+        "on-click": "soopr-monitor",
         "interval": 2,
         "format": "{avg_frequency:0.1f}GHz  {usage}%",
         "tooltip": true
@@ -35,6 +44,7 @@
         "format-critical": "{temperatureC}°C"
     },
     "memory": {
+        "on-click": "soopr-monitor",
         "interval": 3,
         "format": "{used:0.1f}/{total:0.1f}",
         "tooltip-format": "RAM: {used:0.2f} / {total:0.2f} GiB ({percentage}%)"
@@ -58,16 +68,38 @@
         "spacing": 8,
         "show-passive-items": true
     },
+    "custom/minimized": {
+        "format": "{}",
+        "exec": "sooprctl minimized --json | soopr-minimized-dock --waybar",
+        "return-type": "json",
+        "interval": "once",
+        "signal": 9,
+        "exec-on-event": false,
+        "hide-empty-text": true,
+        "on-click": "soopr-minimized-dock"
+    },
+    "custom/ws-mode": {
+        "format": "{}",
+        "exec": "PATH=/usr/local/bin:$PATH sooprctl workspace-modes --waybar",
+        "return-type": "json",
+        "interval": "once",
+        "signal": 8,
+        "hide-empty-text": true,
+        "exec-on-event": false,
+        "on-click": "PATH=/usr/local/bin:$PATH sooprctl dispatch toggle-workspace-mode",
+        "on-click-right": "PATH=/usr/local/bin:$PATH sooprctl dispatch toggle-workspace-mode"
+    },
     "custom/control-center": {
         "format": "󱕂",
-        "tooltip-format": "Control Center (Left) · Cycle Wallpaper (Right)",
-        "on-click": "swaync-client -t -sw",
-        "on-click-right": "sooprtheme cycle --wallpaper"
+        "tooltip-format": "Control Center",
+        "on-click": "swaync-client -t -sw"
     },
-    "custom/clock": {
-        "exec": "LC_TIME=C date '+%^a %I:%M %p'",
-        "interval": 10,
-        "tooltip": false
+    "clock": {
+        "format": "{:%a %I:%M %p}",
+        "interval": 1,
+        "tooltip": true,
+        "tooltip-format": "{:%A, %d %B %Y\n%I:%M:%S %p}",
+        "on-click": "soopr-clock"
     },
     "battery": {
         "interval": 15,

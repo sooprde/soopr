@@ -163,7 +163,10 @@ fn resolve_icon_theme_for_polarity(configured: &str, polarity: ThemePolarity) ->
 #[must_use]
 fn resolve_cursor_theme_for_polarity(configured: &str, polarity: ThemePolarity) -> String {
     let sanitized = sanitize_dconf_theme_name(configured);
-    if sanitized.is_empty() {
+    if matches!(
+        sanitized.as_str(),
+        "" | "catppuccin-mocha-light-cursors" | "catppuccin-latte-dark-cursors"
+    ) {
         match polarity {
             ThemePolarity::Dark => String::from("catppuccin-mocha-light-cursors"),
             ThemePolarity::Light => String::from("catppuccin-latte-dark-cursors"),
@@ -171,6 +174,20 @@ fn resolve_cursor_theme_for_polarity(configured: &str, polarity: ThemePolarity) 
     } else {
         sanitized
     }
+}
+
+fn cursor_settings(palette: &SemanticPalette) -> (String, u32) {
+    let cursor_theme =
+        resolve_cursor_theme_for_polarity(&palette.gtk.cursor_theme, palette.polarity);
+    let cursor_size = if palette.gtk.cursor_size == 0 {
+        24
+    } else {
+        palette
+            .gtk
+            .cursor_size
+            .clamp(CURSOR_SIZE_MIN, CURSOR_SIZE_MAX)
+    };
+    (cursor_theme, cursor_size)
 }
 
 /// Formats the single-transaction `dconf load /org/gnome/desktop/interface/` INI payload
@@ -184,16 +201,7 @@ pub fn build_dconf_interface_payload(palette: &SemanticPalette) -> String {
     };
     let gtk_theme = resolve_gtk_theme_for_polarity(&palette.gtk.gtk_theme, palette.polarity);
     let icon_theme = resolve_icon_theme_for_polarity(&palette.gtk.icon_theme, palette.polarity);
-    let cursor_theme =
-        resolve_cursor_theme_for_polarity(&palette.gtk.cursor_theme, palette.polarity);
-    let cursor_size = if palette.gtk.cursor_size == 0 {
-        24
-    } else {
-        palette
-            .gtk
-            .cursor_size
-            .clamp(CURSOR_SIZE_MIN, CURSOR_SIZE_MAX)
-    };
+    let (cursor_theme, cursor_size) = cursor_settings(palette);
     format!(
         "[/]\ncolor-scheme='{scheme}'\ngtk-theme='{gtk_theme}'\nicon-theme='{icon_theme}'\ncursor-theme='{cursor_theme}'\ncursor-size={cursor_size}\n"
     )
@@ -283,6 +291,7 @@ pub fn push_theme_to_compositor(
     }
 }
 
+/// Apply in one frame on all outputs, including software-rendered virtual GPUs.
 /// Builds the `awww img` argv with every flag *before* the `--` separator and the wallpaper
 /// path last, so a hostile path (`-e`, `--namespace`, ...) can never be parsed as a flag.
 pub(crate) fn awww_img_args(wallpaper_path: &Path) -> Vec<std::ffi::OsString> {
@@ -291,9 +300,7 @@ pub(crate) fn awww_img_args(wallpaper_path: &Path) -> Vec<std::ffi::OsString> {
         std::ffi::OsString::from("--namespace"),
         std::ffi::OsString::from("wallpaper"),
         std::ffi::OsString::from("--transition-type"),
-        std::ffi::OsString::from("wave"),
-        std::ffi::OsString::from("--transition-fps"),
-        std::ffi::OsString::from("60"),
+        std::ffi::OsString::from("none"),
         std::ffi::OsString::from("--"),
     ];
     argv.push(wallpaper_path.as_os_str().to_os_string());
@@ -305,25 +312,28 @@ pub(crate) fn swww_img_args(wallpaper_path: &Path) -> Vec<std::ffi::OsString> {
     let mut argv = vec![
         std::ffi::OsString::from("img"),
         std::ffi::OsString::from("--transition-type"),
-        std::ffi::OsString::from("wave"),
-        std::ffi::OsString::from("--transition-fps"),
-        std::ffi::OsString::from("60"),
+        std::ffi::OsString::from("none"),
         std::ffi::OsString::from("--"),
     ];
     argv.push(wallpaper_path.as_os_str().to_os_string());
     argv
 }
 
-// A successful img only acknowledges the request. Confirm that the same
-// daemon reports the selected image on an output before persisting Active.
-fn wallpaper_visible(client: &str, path: &Path) -> bool {
+fn wallpaper_query(client: &str) -> Command {
     let mut query = Command::new(client);
     query.arg("query");
     if client == "awww" {
         query.args(["--namespace", "wallpaper"]);
     }
+    query
+}
+
+// A successful img only acknowledges the request. Check the same daemon
+// and output list before persisting Active.
+fn wallpaper_visible(client: &str, path: &Path) -> bool {
+    let mut query = wallpaper_query(client);
     let expected = path.as_os_str().as_encoded_bytes();
-    // A slow transition may still report the previous image for several frames.
+    // The daemon may acknowledge the request before updating its query result.
     retry_with_backoff(20, AWWW_RETRY_DELAY, |_| {
         let reply = query.output().map_err(|_| ())?;
         if reply.status.success()
@@ -370,13 +380,24 @@ pub fn sync_wallpaper_awww(wallpaper_path: &Path) -> bool {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => tracing::warn!(client, %err, "cannot run wallpaper client"),
             }
+            // Match autostart: if the namespaced daemon owns outputs, retry
+            // it instead of sending a failed request to an unrelated swww.
+            if *client == "awww"
+                && wallpaper_query(client)
+                    .output()
+                    .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+            {
+                return Err(());
+            }
             found = true;
         }
-        if found { Err(()) } else { Ok(false) }
+        if found {
+            Err(())
+        } else {
+            tracing::warn!("no awww or swww wallpaper client installed");
+            Ok(false)
+        }
     });
-    if matches!(outcome, Ok(false)) {
-        tracing::warn!("no awww or swww wallpaper client installed");
-    }
     matches!(outcome, Ok(true))
 }
 
@@ -591,8 +612,63 @@ pub fn sync_gtk_dconf_atomic(palette: &SemanticPalette) -> bool {
     child.wait().is_ok_and(|st| st.success())
 }
 
+fn update_gtk_settings(input: &str, polarity: ThemePolarity) -> String {
+    const KEY: &str = "gtk-application-prefer-dark-theme";
+    let newline = if input.contains("\r\n") { "\r\n" } else { "\n" };
+    let value = u8::from(polarity == ThemePolarity::Dark);
+    let setting = format!("{KEY}={value}{newline}");
+    let mut result = String::new();
+    let mut in_settings = false;
+    let mut written = false;
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_settings = trimmed == "[Settings]";
+        }
+        if in_settings
+            && trimmed
+                .split_once('=')
+                .is_some_and(|(k, _)| k.trim() == KEY)
+        {
+            continue;
+        }
+        result.push_str(line);
+        result.push_str(newline);
+        if trimmed == "[Settings]" && !written {
+            result.push_str(&setting);
+            written = true;
+        }
+    }
+    if !written {
+        result.push_str("[Settings]");
+        result.push_str(newline);
+        result.push_str(&setting);
+    }
+    result
+}
+
+fn sync_gtk_settings(path: &Path, polarity: ThemePolarity) -> Result<(), ThemeError> {
+    // Follow managed dotfile links instead of replacing the link on atomic rename.
+    let resolved = if path.is_symlink() {
+        path.canonicalize()
+            .map_err(|err| ThemeError::Io(err.to_string()))?
+    } else {
+        path.to_path_buf()
+    };
+    let input = match fs::read_to_string(&resolved) {
+        Ok(input) => input,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(ThemeError::Io(err.to_string())),
+    };
+    let updated = update_gtk_settings(&input, polarity);
+    if input != updated {
+        crate::template::atomic_write_file(&resolved, updated.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Executes all 6 live sync targets after atomic template writes (`gtk3.css`, `gtk4.css`,
-/// `waybar.css`, `swaync.css`, `kitty.conf`, `fuzzel.ini`, `rofi.rasi`, `mako.conf`) complete
+/// `waybar.css`, `swaync.css`, `kitty.conf`, `fuzzel.ini`, `mako.conf`) complete
 /// (`03_THEME_SPEC.md` §3.2).
 ///
 /// Commits the atomic `dconf load` polarity transaction before signaling GTK 3 (`waybar` `SIGUSR2`)
@@ -612,7 +688,38 @@ pub fn orchestrate_live_sync(
 
         let wall_handle = scope.spawn(|| wallpaper.is_some_and(sync_wallpaper_awww));
 
-        let dconf_handle = scope.spawn(|| sync_gtk_dconf_atomic(palette));
+        let dconf_handle = scope.spawn(|| {
+            let (name, size) = cursor_settings(palette);
+            let size = size.to_string();
+            if let Some(root) = crate::default_user_config_root() {
+                for version in ["gtk-3.0", "gtk-4.0"] {
+                    let path = root.join(version).join("settings.ini");
+                    if let Err(error) = sync_gtk_settings(&path, palette.polarity) {
+                        tracing::warn!(?path, ?error, "Could not sync GTK color preference");
+                    }
+                }
+            }
+            let loaded = sync_gtk_dconf_atomic(palette);
+            // Always publish the portal preference, even when dconf load succeeded.
+            let payload = build_dconf_interface_payload(palette);
+            for (key, value) in payload.lines().filter_map(|line| line.split_once('=')) {
+                if !loaded || key == "color-scheme" {
+                    let _ = Command::new("gsettings")
+                        .args(["set", "org.gnome.desktop.interface", key, value])
+                        .output();
+                }
+            }
+            // Publish to future D-Bus/systemd clients without unsafe process-wide setenv.
+            let published = Command::new("dbus-update-activation-environment")
+                .args(["--systemd", "XCURSOR_THEME", "XCURSOR_SIZE"])
+                .env("XCURSOR_THEME", name)
+                .env("XCURSOR_SIZE", size)
+                .output();
+            if !published.is_ok_and(|out| out.status.success()) {
+                tracing::warn!("Could not publish XCursor settings to the session bus");
+            }
+            loaded
+        });
 
         let proc_scan = scan_owned_processes_and_signal_terminals();
         let ptys_updated = broadcast_osc_to_user_ptys(&osc_payload);
@@ -635,4 +742,40 @@ pub fn orchestrate_live_sync(
             gtk_dconf_loaded,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gtk_settings_keep_user_keys_and_other_sections() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("soopr-gtk-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        for version in ["gtk-3.0", "gtk-4.0"] {
+            let path = root.join(version).join("settings.ini");
+            sync_gtk_settings(&path, ThemePolarity::Dark)?;
+            assert_eq!(
+                fs::read_to_string(&path)?,
+                "[Settings]\ngtk-application-prefer-dark-theme=1\n"
+            );
+            fs::write(
+                &path,
+                "# keep\n[Settings]\ngtk-font-name=Inter 11\ngtk-application-prefer-dark-theme = 1\n[Other]\ngtk-application-prefer-dark-theme=42\n",
+            )?;
+            for (polarity, value) in [(ThemePolarity::Light, 0), (ThemePolarity::Dark, 1)] {
+                sync_gtk_settings(&path, polarity)?;
+                let text = fs::read_to_string(&path)?;
+                assert_eq!(
+                    text,
+                    format!(
+                        "# keep\n[Settings]\ngtk-application-prefer-dark-theme={value}\ngtk-font-name=Inter 11\n[Other]\ngtk-application-prefer-dark-theme=42\n"
+                    )
+                );
+                assert_eq!(update_gtk_settings(&text, polarity), text);
+            }
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

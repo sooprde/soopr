@@ -1,6 +1,10 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-use palette::{OklabHue, Oklch};
+use image::{GenericImageView, Rgb, RgbImage};
+use palette::{FromColor, Hsl, OklabHue, Oklch, Srgb};
 use serde::{Deserialize, Serialize};
 use soopr_ipc::ThemeGpuUniforms;
 
@@ -17,14 +21,12 @@ use crate::{
     },
 };
 
-const BUILTIN_ROSE_PINE: &str = include_str!("../../../assets/themes/rose-pine.toml");
 const BUILTIN_CATPPUCCIN_MOCHA: &str = include_str!("../../../assets/themes/catppuccin-mocha.toml");
 const BUILTIN_CATPPUCCIN_LATTE: &str = include_str!("../../../assets/themes/catppuccin-latte.toml");
 const BUILTIN_TOKYO_NIGHT: &str = include_str!("../../../assets/themes/tokyo-night.toml");
 const BUILTIN_GRUVBOX_MATERIAL: &str = include_str!("../../../assets/themes/gruvbox-material.toml");
 
 const BUILTIN_PRESETS: &[(&str, &str)] = &[
-    ("rose-pine", BUILTIN_ROSE_PINE),
     ("catppuccin-mocha", BUILTIN_CATPPUCCIN_MOCHA),
     ("catppuccin-latte", BUILTIN_CATPPUCCIN_LATTE),
     ("tokyo-night", BUILTIN_TOKYO_NIGHT),
@@ -135,6 +137,20 @@ pub struct GlassTokens {
 }
 
 impl GlassTokens {
+    pub(crate) const fn glass_alpha(polarity: ThemePolarity) -> f32 {
+        match polarity {
+            ThemePolarity::Dark => 0.48,
+            ThemePolarity::Light => 0.62,
+        }
+    }
+
+    const fn frosted_alpha(polarity: ThemePolarity) -> f32 {
+        match polarity {
+            ThemePolarity::Dark => 0.74,
+            ThemePolarity::Light => 0.80,
+        }
+    }
+
     #[must_use]
     pub fn from_semantic(
         colors: &SemanticColors,
@@ -160,9 +176,9 @@ impl GlassTokens {
                     bar_fg: SemanticPalette::CANONICAL_DARK_BAR_FG,
                     bar_bg_alpha,
                     cc_bg: colors.bg_mantle,
-                    cc_bg_alpha: 0.82,
-                    cc_card_bg: colors.bg_surface0,
-                    cc_card_bg_alpha: 0.86,
+                    cc_bg_alpha: Self::glass_alpha(ThemePolarity::Dark),
+                    cc_card_bg: RgbColor::new(255, 255, 255),
+                    cc_card_bg_alpha: 0.08,
                 }
             }
             ThemePolarity::Light => Self {
@@ -170,9 +186,9 @@ impl GlassTokens {
                 bar_fg: SemanticPalette::CANONICAL_LIGHT_BAR_FG,
                 bar_bg_alpha,
                 cc_bg: colors.bg_mantle,
-                cc_bg_alpha: 0.88,
+                cc_bg_alpha: Self::glass_alpha(ThemePolarity::Light),
                 cc_card_bg: RgbColor::new(0xff, 0xff, 0xff),
-                cc_card_bg_alpha: 0.84,
+                cc_card_bg_alpha: 0.45,
             },
         }
     }
@@ -185,9 +201,9 @@ impl Default for GlassTokens {
             bar_fg: SemanticPalette::CANONICAL_DARK_BAR_FG,
             bar_bg_alpha: SemanticPalette::DEFAULT_DARK_BAR_BG_ALPHA,
             cc_bg: RgbColor::new(0x18, 0x18, 0x25),
-            cc_bg_alpha: 0.82,
-            cc_card_bg: RgbColor::new(0x31, 0x32, 0x44),
-            cc_card_bg_alpha: 0.86,
+            cc_bg_alpha: Self::glass_alpha(ThemePolarity::Dark),
+            cc_card_bg: RgbColor::new(255, 255, 255),
+            cc_card_bg_alpha: 0.08,
         }
     }
 }
@@ -518,7 +534,180 @@ fn clamp_bar_alpha_for_polarity(alpha: f32, bar_polarity: ThemePolarity) -> f32 
     }
 }
 
+// Bound the decoder before allocation. Sample directly from its native buffer
+// so RGBA/16-bit inputs never require a second full-sized RGB conversion.
+fn wallpaper_thumbnail(path: &Path) -> Option<RgbImage> {
+    if !path.is_file() {
+        return None;
+    }
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let (w, h) = image.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (sw, sh) = (w.min(64), h.min(64));
+    Some(RgbImage::from_fn(sw, sh, |x, y| {
+        let [r, g, b, _] = image
+            .get_pixel((2 * x + 1) * w / (2 * sw), (2 * y + 1) * h / (2 * sh))
+            .0;
+        Rgb([r, g, b])
+    }))
+}
+
+fn hsl_rgb(hue: f32, saturation: f32, lightness: f32) -> RgbColor {
+    let rgb: Srgb<u8> = Srgb::from_color(Hsl::new(hue, saturation, lightness)).into_format();
+    RgbColor::new(rgb.red, rgb.green, rgb.blue)
+}
+
+#[derive(Clone, Copy, Default)]
+struct HueBin {
+    count: u32,
+    offset: f32,
+    saturation: f32,
+}
+
 impl SemanticPalette {
+    /// Reserved wallpaper preset names take precedence over custom TOML files.
+    #[must_use]
+    pub fn adaptive_policy(name: &str) -> Option<PolarityPolicy> {
+        let name = name.trim();
+        match name.strip_suffix(".toml").unwrap_or(name) {
+            "dark" | "adaptive" | "rose-pine" | "default" | "soopr-default-dark" => {
+                Some(PolarityPolicy::Dark)
+            }
+            "light" | "soopr-light" | "soopr-default-light" => Some(PolarityPolicy::Light),
+            _ => None,
+        }
+    }
+
+    /// Missing, corrupt and oversized files all use the same neutral slate.
+    #[must_use]
+    pub fn adaptive(wallpaper: Option<&Path>, mode: PolarityPolicy) -> Self {
+        let sample = wallpaper.and_then(wallpaper_thumbnail);
+        let source = wallpaper.filter(|_| sample.is_some());
+        let thumb = sample.unwrap_or_else(|| RgbImage::from_pixel(1, 1, Rgb([42, 42, 42])));
+        let n = (thumb.width() * thumb.height()) as f32;
+        let mut mean = 0.;
+        let (mut red, mut green, mut blue) = (0., 0., 0.);
+        // Group nearby hues around 15-degree centers, including both sides of red.
+        let mut bins = [HueBin::default(); 24];
+        for &Rgb([r, g, b]) in thumb.pixels() {
+            mean += cie_relative_luminance(RgbColor::new(r, g, b));
+            red += f32::from(r);
+            green += f32::from(g);
+            blue += f32::from(b);
+            // HSL saturation alone overstates near-white and near-black colors.
+            // Keep coherent pastel and shadow hues but attenuate their chroma.
+            let spread = r.max(g).max(b) - r.min(g).min(b);
+            if spread < 18 {
+                continue;
+            }
+            let hsl = Hsl::from_color(Srgb::new(r, g, b).into_format::<f32>());
+            if hsl.saturation < 0.16 {
+                continue;
+            }
+            let hue = hsl.hue.into_positive_degrees();
+            let center = (hue / 15.).round();
+            if let Some(bin) = bins.get_mut(center as usize % 24) {
+                bin.count += 1;
+                bin.offset += hue - center * 15.;
+                bin.saturation += hsl.saturation.min(f32::from(spread) / 100.);
+            }
+        }
+        mean /= n;
+        let polarity = match mode {
+            PolarityPolicy::Dark => ThemePolarity::Dark,
+            PolarityPolicy::Light => ThemePolarity::Light,
+            PolarityPolicy::Auto if mean >= 0.28 => ThemePolarity::Light,
+            PolarityPolicy::Auto => ThemePolarity::Dark,
+        };
+        let dominant = bins
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, bin)| bin.count)
+            .filter(|(_, bin)| bin.count as f32 >= n * 0.025);
+        let (hue, saturation) = if let Some((index, bin)) = dominant {
+            let count = bin.count as f32;
+            (
+                index as f32 * 15. + bin.offset / count,
+                (bin.saturation / count).clamp(0.23, 0.61),
+            )
+        } else {
+            // Very small channel differences are often compression noise.
+            let warmth = (red - blue) / n;
+            if warmth > 3. {
+                (34., 0.26)
+            } else if warmth < -3. {
+                (207., 0.22)
+            } else if (green - red.max(blue)) / n > 3. {
+                (150., 0.16)
+            } else {
+                (210., 0.13)
+            }
+        };
+        let dark = polarity == ThemePolarity::Dark;
+        let mut accent = hsl_rgb(hue, saturation, if dark { 0.70 } else { 0.35 });
+        let seed = WeightedOklchCluster {
+            color: accent.to_oklch(),
+            frequency: 1.,
+        };
+        let mut pal = Self::derive_tinted(
+            if dark { "dark" } else { "light" },
+            &[seed],
+            polarity,
+            mean,
+            Some(hue),
+        );
+        if let Some(path) = source {
+            pal.wallpapers.push(path.to_string_lossy().into_owned());
+        }
+        let c = &mut pal.colors;
+        // Preserve hue and saturation while increasing contrast in either polarity.
+        let ink = if dark {
+            RgbColor::new(10, 12, 14)
+        } else {
+            RgbColor::new(255, 255, 255)
+        };
+        for step in 0..=24 {
+            let l = if dark {
+                0.70 + step as f32 * 0.01
+            } else {
+                0.35 - step as f32 * 0.01
+            };
+            accent = hsl_rgb(hue, saturation, l);
+            if ContrastTier::UiText.is_satisfied(accent, c.bg_surface0, polarity)
+                && ContrastTier::UiText.is_satisfied(ink, accent, effective_polarity_for_bg(accent))
+            {
+                break;
+            }
+        }
+        if dominant.is_none() {
+            c.accent_secondary = hsl_rgb(hue, saturation * 0.7, if dark { 0.79 } else { 0.27 });
+            c.on_accent_secondary = ink;
+        }
+        c.accent_primary = accent;
+        c.on_accent = ink;
+        c.border_active = accent;
+        c.cursor = accent;
+        c.border_inactive = hsl_rgb(hue, 0.09, if dark { 0.34 } else { 0.70 });
+        pal.borders = GpuBorderTokens::from_semantic(c, polarity);
+        pal.glass.cc_bg = c.bg_mantle;
+        pal.glass.bar_bg = c.bg_crust;
+        pal.set_surface_style("glass", None);
+        let top = crate::sample_top_strip_luminance(&thumb);
+        pal.set_bar_polarity(BarPolarity::Theme, Some(top));
+        pal
+    }
+
     pub const SEMANTIC_TOKEN_COUNT: usize = 24;
     pub const ANSI_COLOR_COUNT: usize = 16;
     pub const DEFAULT_DARK_BAR_BG_ALPHA: f32 = 0.24;
@@ -592,6 +781,22 @@ impl SemanticPalette {
         }
     }
 
+    /// Resolve surface opacity by style and theme polarity after loading a palette.
+    /// Wallpaper contrast estimates never override the user's surface choice.
+    pub fn set_surface_style(&mut self, style: &str, opacity: Option<f32>) {
+        let light = self.polarity == ThemePolarity::Light;
+        let default_alpha = match style {
+            "solid" => 1.0,
+            "frosted" => GlassTokens::frosted_alpha(self.polarity),
+            _ => GlassTokens::glass_alpha(self.polarity),
+        };
+        self.glass.cc_bg_alpha = opacity
+            .filter(|a| a.is_finite())
+            .map_or(default_alpha, |a| a.clamp(0.25, 1.0));
+        self.glass.cc_card_bg = RgbColor::new(255, 255, 255);
+        self.glass.cc_card_bg_alpha = if light { 0.45 } else { 0.08 };
+    }
+
     /// Updates `bar_polarity` and recalculates `bar_bg_alpha` (either from `sampled_top_y` or static default).
     pub fn set_bar_polarity(&mut self, bar_polarity: BarPolarity, sampled_top_y: Option<f32>) {
         self.bar_polarity = bar_polarity;
@@ -610,22 +815,15 @@ impl SemanticPalette {
         }
     }
 
-    /// Returns the 3 primary curated clean-room presets cycled by `sooprtheme cycle`.
+    /// Official presets in cycle order.
     #[must_use]
     pub const fn curated_cycle_preset_names() -> &'static [&'static str] {
-        &["rose-pine", "catppuccin-mocha", "catppuccin-latte"]
+        &["dark", "light", "catppuccin-mocha", "catppuccin-latte"]
     }
 
-    /// Returns all embedded preset names (primary 3 curated themes followed by additional valid presets).
     #[must_use]
     pub const fn builtin_preset_names() -> &'static [&'static str] {
-        &[
-            "rose-pine",
-            "catppuccin-mocha",
-            "catppuccin-latte",
-            "tokyo-night",
-            "gruvbox-material",
-        ]
+        Self::curated_cycle_preset_names()
     }
 
     /// Derives all role-tiered semantic tokens + 16 harmonized ANSI colors in `palette::Oklch`
@@ -636,6 +834,16 @@ impl SemanticPalette {
         clusters: &[WeightedOklchCluster],
         polarity: ThemePolarity,
         mean_luminance_y: f32,
+    ) -> Self {
+        Self::derive_tinted(name, clusters, polarity, mean_luminance_y, None)
+    }
+
+    fn derive_tinted(
+        name: &str,
+        clusters: &[WeightedOklchCluster],
+        polarity: ThemePolarity,
+        mean_luminance_y: f32,
+        tint_hue: Option<f32>,
     ) -> Self {
         let is_monochrome = clusters.is_empty() || clusters.iter().all(|c| c.color.chroma < 0.015);
 
@@ -759,6 +967,40 @@ impl SemanticPalette {
                 )
             }
         };
+
+        // Keep the panel tint subtle even for a fully saturated source.
+        let (bg_crust, bg_mantle, bg_base, bg_surface0, bg_surface1, bg_surface2) =
+            if let Some(hue) = tint_hue {
+                let tint = |lightness| hsl_rgb(hue, 0.08, lightness);
+                if polarity == ThemePolarity::Dark {
+                    (
+                        tint(0.045),
+                        tint(0.065),
+                        tint(0.09),
+                        tint(0.13),
+                        tint(0.17),
+                        tint(0.22),
+                    )
+                } else {
+                    (
+                        tint(0.97),
+                        tint(0.94),
+                        tint(0.96),
+                        tint(0.90),
+                        tint(0.86),
+                        tint(0.80),
+                    )
+                }
+            } else {
+                (
+                    bg_crust,
+                    bg_mantle,
+                    bg_base,
+                    bg_surface0,
+                    bg_surface1,
+                    bg_surface2,
+                )
+            };
 
         let c_fg = if is_monochrome {
             0.0
@@ -1182,14 +1424,16 @@ impl SemanticPalette {
             .strip_suffix(".toml")
             .unwrap_or(preset_name.trim());
 
-        let mapped_name = match normalized {
-            "default" | "soopr-default-dark" => "rose-pine",
-            "light" | "soopr-light" => "catppuccin-latte",
-            other => other,
+        if let Some(policy) = Self::adaptive_policy(normalized) {
+            return Ok(Self::adaptive(None, policy));
+        }
+        let polarity_override = match normalized {
+            "catppuccin-mocha" | "catppuccin-latte" => PolarityPolicy::Auto,
+            _ => polarity_override,
         };
 
         for dir in search_dirs {
-            let candidate = dir.join(format!("{mapped_name}.toml"));
+            let candidate = dir.join(format!("{normalized}.toml"));
             if candidate.is_file() {
                 let text = fs::read_to_string(&candidate)
                     .map_err(|e| ThemeError::Io(format!("{}: {e}", candidate.display())))?;
@@ -1199,7 +1443,7 @@ impl SemanticPalette {
         }
 
         for &(name, toml_src) in BUILTIN_PRESETS {
-            if name.eq_ignore_ascii_case(mapped_name) {
+            if name.eq_ignore_ascii_case(normalized) {
                 let pal = Self::from_toml_str(toml_src)?;
                 return Ok(Self::apply_polarity_override(pal, polarity_override));
             }
@@ -1209,7 +1453,7 @@ impl SemanticPalette {
     }
 
     #[must_use]
-    fn apply_polarity_override(pal: Self, polarity_override: PolarityPolicy) -> Self {
+    fn apply_polarity_override(mut pal: Self, polarity_override: PolarityPolicy) -> Self {
         if polarity_override == PolarityPolicy::Light && pal.polarity == ThemePolarity::Dark {
             let clusters = [
                 WeightedOklchCluster {
@@ -1246,6 +1490,9 @@ impl SemanticPalette {
                 0.05,
             )
         } else {
+            // Older presets carry their own panel alpha. Start with the same
+            // style as extracted palettes until configuration is applied.
+            pal.set_surface_style("glass", None);
             pal
         }
     }

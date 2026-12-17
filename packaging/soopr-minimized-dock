@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Waybar shelf and transient chooser for minimized soopr windows."""
+import json
+import subprocess
+import sys
+
+APP_ID = "soopr-minimized-dock"
+CSS = """
+window.dock { color: @window_fg_color; background: transparent; box-shadow: none; border: none; }
+.dock .glass {
+    background: @soopr_panel_bg;
+    border: 1px solid alpha(@window_fg_color, .18);
+    border-radius: 16px;
+    box-shadow: none;
+    padding: 6px;
+}
+.dock button {
+    color: @window_fg_color;
+    min-width: 36px; min-height: 36px; padding: 0; margin: 0;
+    border-radius: 10px; border: none; box-shadow: none; outline: none;
+    background: alpha(@window_fg_color, .10);
+}
+.dock button:hover, .dock button:focus-visible { background: alpha(@accent_bg_color, .48); }
+"""
+
+
+def waybar(windows):
+    """Keep the icon visible without rendering a count or exposing window titles.
+
+    >>> waybar([])
+    {'text': ''}
+    >>> item = {"title": "Settings" + chr(10) + "-"}
+    >>> waybar([item]) == {"text": chr(8203), "tooltip": "Minimized (1)"}
+    True
+    >>> waybar([item, item])["tooltip"]
+    'Minimized (2)'
+    """
+    if not windows:
+        return {"text": ""}
+    return {"text": "\u200b", "tooltip": f"Minimized ({len(windows)})"}
+
+
+def dispatch(action, target):
+    return subprocess.call(["sooprctl", "dispatch", action, str(target)])
+
+
+def dock_row(count):
+    # ScrolledWindow reserves a scrollbar minimum even when it is not visible.
+    # Let a normal GtkBox report its exact natural size for small shelves.
+    from soopr_ui import Gtk
+    row = Gtk.Box(spacing=6)
+    if count <= 9:
+        row.add_css_class("glass")
+        return row, row
+    scroll = Gtk.ScrolledWindow(css_classes=["glass"], min_content_width=9 * 42 - 6,
+                                min_content_height=36, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                vscrollbar_policy=Gtk.PolicyType.NEVER)
+    scroll.set_child(row)
+    return scroll, row
+
+
+def show_dock(windows):
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("GdkWayland", "4.0")
+    from gi.repository import Gdk, GdkWayland, Gio, GLib, Gtk
+
+    import soopr_ui as ui
+    GLib.set_prgname(APP_ID)
+
+    def activate(app):
+        window = Gtk.ApplicationWindow(application=app, decorated=False, resizable=False,
+                                       title="Minimized windows", css_classes=["dock"])
+        ui.style(window, CSS)
+        window.connect("realize", lambda w: w.get_surface().set_application_id(APP_ID)
+                       if isinstance(w.get_surface(), GdkWayland.WaylandToplevel) else None)
+
+        def dismiss_if_inactive():
+            if window.get_visible() and not window.is_active():
+                window.close()
+            return GLib.SOURCE_REMOVE
+
+        # Focus can change as part of close itself. Never re-enter GtkWindow.close().
+        window.connect("notify::is-active", lambda w, _: None if w.is_active()
+                       else GLib.idle_add(dismiss_if_inactive))
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _, key, *_args: key == Gdk.KEY_Escape and not window.close())
+        window.add_controller(keys)
+
+        # The compositor centers the natural width on the pointer below Waybar.
+        container, row = dock_row(len(windows))
+        window.set_child(container)
+        icons = {}
+        for ident, app_info in ui.desktop_apps():
+            for key in ui.aliases(ident, app_info):
+                icons.setdefault(key, app_info)
+
+        def select(action, target):
+            window.close()
+            dispatch(action, target)
+
+        for item in windows:
+            name = item["app_id"]
+            info = icons.get(name.removesuffix(".desktop").casefold())
+            display_name = ui.SYSTEM.get(ui.system_id(name),
+                                         info.get_display_name() if info else name or "Window")
+            image = ui.icon(name, info, 32)
+            button = ui.button(child=image, tooltip_text=display_name)
+            button.connect("clicked", lambda _, wid=item["id"]: select("restore-minimized", wid))
+            right = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+            right.connect("pressed", lambda *_, wid=item["id"]: select("close-minimized", wid))
+            button.add_controller(right)
+            row.append(button)
+        window.present()
+
+    app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
+    app.connect("activate", activate)
+    return app.run([])
+
+
+def main():
+    if sys.argv[1:] == ["--waybar"]:
+        try:
+            print(json.dumps(waybar(json.load(sys.stdin)), ensure_ascii=False))
+        except ValueError:
+            print(json.dumps({"text": ""}))
+        return 0
+    windows = json.loads(subprocess.check_output(["sooprctl", "minimized", "--json"]))
+    if not windows:
+        return 0
+    return show_dock(windows)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        import doctest
+        sys.exit(bool(doctest.testmod().failed))
+    sys.exit(main())

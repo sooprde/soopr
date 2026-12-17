@@ -12,8 +12,37 @@
     text-shadow: none;
 }
 
+tooltip,
+tooltip.background {
+    background: @bar_bg;
+    color: @bar_fg;
+    border: none;
+    border-radius: 12px;
+    padding: 7px 12px;
+    box-shadow: none;
+}
+
+tooltip > box,
+tooltip box,
+tooltip label,
+tooltip decoration {
+    background-color: transparent;
+    background: transparent;
+    box-shadow: none;
+}
+
+tooltip label {
+    color: @bar_fg;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 14px;
+    text-shadow: none;
+    padding: 0;
+}
+
 window#waybar {
-    background-color: @bar_bg;
+    border: none;
+    border-radius: 12px;
+    background: @bar_bg;
     color: @bar_fg;
 }
 
@@ -84,7 +113,7 @@ window#waybar > box {
     opacity: 1.0;
 }
 
-/* Right clean status area: tray, macOS Control Center toggle, uppercase clock, battery */
+/* Right clean status area: tray, macOS Control Center toggle, local clock, battery */
 #tray {
     background-color: transparent;
     padding: 0;
@@ -104,21 +133,48 @@ window#waybar > box {
     padding: 4px;
 }
 
+#custom-power,
+#custom-minimized,
+#custom-ws-mode,
 #custom-control-center {
-    background-color: transparent;
+    min-width: 24px;
+    min-height: 21px;
+    padding: 0;
+    margin: 3px 4px 3px 0;
+    border-radius: 6px;
     color: @bar_fg;
     font-size: 13px;
-    padding: 2px 6px;
-    margin: 2px 6px 2px 0;
-    border-radius: 6px;
+    background-color: transparent;
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: 17px 17px;
     transition: background-color 150ms ease;
 }
 
+#custom-power {
+    background-image: url("../../.cache/soopr/theme/icons/power.svg");
+    margin: 3px 5px 3px 7px;
+}
+
+#custom-minimized {
+    background-image: url("../../.cache/soopr/theme/icons/minimized.svg");
+}
+
+#custom-ws-mode.tiling {
+    background-image: url("../../.cache/soopr/theme/icons/ws-tiling.svg");
+}
+
+#custom-ws-mode.floating {
+    background-image: url("../../.cache/soopr/theme/icons/ws-floating.svg");
+}
+
+#custom-power:hover,
+#custom-minimized:hover,
+#custom-ws-mode:hover,
 #custom-control-center:hover {
     background-color: @bar_hover;
 }
 
-#custom-clock,
 #clock,
 #battery {
     background-color: transparent;

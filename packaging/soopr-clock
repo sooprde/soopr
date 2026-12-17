@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Transient Waybar calendar and local clock."""
+import calendar
+from datetime import date, datetime, timedelta
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+from threading import Thread
+import tomllib
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkWayland", "4.0")
+from gi.repository import Gdk, GdkWayland, Gio, GLib, Gtk, Pango
+
+APP_ID = "soopr-clock"
+THEME = Path(GLib.get_user_cache_dir()) / "soopr/theme"
+CONFIG = Path(GLib.get_user_config_dir()) / "soopr/soopr.toml"
+CSS = """
+window.clock { background: transparent; box-shadow: none; border: none; margin: 0; border-radius: 20px; color: @window_fg_color;
+    font-family: Inter, "Noto Sans", sans-serif; font-size: 13px;
+    font-variant-numeric: tabular-nums; }
+.clock .panel { background: @soopr_panel_bg; border-radius: 20px;
+    border: none; margin: 0; box-shadow: none; padding: 15px 16px 7px; }
+.clock .title { font-size: 16px; font-weight: 700; }
+.clock .muted { color: alpha(@window_fg_color, .74); font-size: 12px; }
+.clock .weekday { font-size: 11px; font-weight: 600; color: alpha(@window_fg_color, .68); }
+.clock .card { border-radius: 15px; border: 1px solid @soopr_panel_border;
+    background: @soopr_card_bg; padding: 7px 10px; }
+.clock button { padding: 0; min-width: 0; min-height: 0; border: none;
+    box-shadow: none; text-shadow: none; background: transparent; color: @window_fg_color;
+    border-radius: 99px; font-weight: 500; }
+.clock button.arrow { min-width: 28px; min-height: 28px; background: alpha(@window_fg_color,.07); }
+.clock button.pill { padding: 0 10px; min-height: 26px; font-weight: 600;
+    font-size: 11px; background: alpha(@window_fg_color, .09); }
+.clock button.next { background: alpha(@accent, .21); }
+.clock button.month { -gtk-icon-size: 13px; }
+.clock button.forward { margin-left: 6px; }
+.clock button:disabled { opacity: .42; }
+.clock button.day { min-width: 34px; min-height: 34px; }
+.clock button.outside { color: alpha(@window_fg_color, .40); }
+.clock button:hover { background: alpha(@window_fg_color, .14); }
+.clock button:active { background: alpha(@window_fg_color, .22); }
+.clock button.selected { box-shadow: inset 0 0 0 1.5px @accent; }
+.clock button.today { background: @accent; color: @on_accent; font-weight: 800; }
+.clock .dial { color: @accent; }
+.clock .hero { font-size: 34px; font-weight: 700; }
+.clock .zone { font-size: 12px; font-weight: 600; }
+.clock button.dot { padding: 8px 5px; }
+.clock .mark { background: alpha(@window_fg_color,.28); border-radius: 99px;
+    min-width: 6px; min-height: 6px; }
+.clock .current .mark { background: @accent; min-width: 18px; }
+.clock .dot:hover .mark { background: @accent; }
+"""
+
+
+def style():
+    try:
+        theme = (THEME / "gtk4.css").read_text()
+    except OSError:
+        theme = ""
+    if "@define-color soopr_panel_bg " not in theme:
+        try:
+            light = json.loads((THEME / "state.json").read_text()).get("preset") == "catppuccin-latte"
+        except (OSError, ValueError):
+            light = False
+        theme += f"""
+@define-color window_bg_color {"#eff1f5" if light else "#181825"};
+@define-color window_fg_color {"#4c4f69" if light else "#cdd6f4"};
+@define-color accent {"#1e66f5" if light else "#89b4fa"};
+@define-color on_accent @window_bg_color;
+@define-color soopr_panel_bg alpha(@window_bg_color, {0.62 if light else 0.48});
+@define-color soopr_panel_border alpha(white, {0.72 if light else 0.16});
+@define-color soopr_card_bg alpha(white, {0.45 if light else 0.08});
+"""
+    if "@define-color accent " not in theme:
+        theme += "\n@define-color accent @accent_bg_color;"
+    if "@define-color on_accent " not in theme:
+        theme += "\n@define-color on_accent @accent_fg_color;"
+    return theme + "\n" + CSS
+
+
+def column(spacing=0, **kwargs):
+    return Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing, **kwargs)
+
+
+def button(text, action, css, description=None):
+    widget = Gtk.Button(label=text, css_classes=[css], valign=Gtk.Align.CENTER)
+    if description:
+        widget.update_property([Gtk.AccessibleProperty.LABEL], [description])
+    widget.set_cursor_from_name("pointer")
+    widget.connect("clicked", lambda *_: action())
+    return widget
+
+
+def arrow(right, action, description, page=False):
+    widget = button("", action, "arrow", description)
+    widget.set_icon_name("go-next-symbolic" if right else "go-previous-symbolic")
+    widget.add_css_class("next" if page else "month")
+    if page and right:
+        widget.add_css_class("forward")
+    return widget
+
+
+def launch(*args):
+    try:
+        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    return True
+
+
+def time_status(callback):
+    try:
+        result = subprocess.run(["timedatectl", "show", "-p", "Timezone", "-p", "NTPSynchronized"],
+                                capture_output=True, text=True, timeout=3, check=True)
+        props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    except (OSError, subprocess.SubprocessError):
+        props = {}
+    sync = {"yes": "Synced", "no": "Manual"}.get(props.get("NTPSynchronized"), "Unknown")
+    GLib.idle_add(callback, props.get("Timezone"), sync)
+
+
+class Clock(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Clock", decorated=False, resizable=False,
+                         default_width=356, default_height=396, css_classes=["clock"])
+        self.connect("realize", self.set_app_id)
+        self.connect("close-request", self.cleanup)
+        self.connect("notify::is-active", self.focus_changed)
+        self.closed = False
+        self.focus_timer = 0
+        self.ready = False
+        self.provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), self.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        self.load_style()
+        self.monitor = Gio.File.new_for_path(str(THEME / "gtk4.css")).monitor_file(
+            Gio.FileMonitorFlags.NONE, None)
+        self.monitor.connect("changed", self.load_style)
+        try:
+            self.use_24h = tomllib.loads(CONFIG.read_text()).get("clock", {}).get("use_24h", False)
+        except (OSError, ValueError):
+            self.use_24h = False
+        self.today = self.selected = date.today()
+        self.month = self.today.replace(day=1)
+        self.zone = None
+        self.last_scroll = 0
+        body = column(4, css_classes=["panel"], overflow=Gtk.Overflow.HIDDEN)
+        self.set_child(body)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
+                               transition_duration=260, vexpand=True)
+        self.stack.add_named(self.calendar_page(), "calendar")
+        self.stack.add_named(self.clock_page(), "clock")
+        body.append(self.stack)
+        dots = Gtk.Box(halign=Gtk.Align.CENTER)
+        self.dots = {}
+        for name in ("calendar", "clock"):
+            dot = button("", lambda page=name: self.show_page(page), "dot", name.title())
+            dot.set_child(Gtk.Box(css_classes=["mark"]))
+            self.dots[name] = dot
+            dots.append(dot)
+        body.append(dots)
+        self.show_page("calendar")
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.key_pressed)
+        swipe = Gtk.GestureSwipe()
+        swipe.connect("swipe", self.swiped)
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.HORIZONTAL)
+        scroll.connect("scroll", self.scrolled)
+        for controller in (keys, swipe, scroll):
+            controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            self.add_controller(controller)
+        self.tick()
+        self.startup_timer = GLib.timeout_add(150, self.arm_focus)
+        Thread(target=time_status, args=(self.set_status,), daemon=True).start()
+
+    def set_app_id(self, *_):
+        surface = self.get_surface()
+        if isinstance(surface, GdkWayland.WaylandToplevel):
+            surface.set_application_id(APP_ID)
+
+    def load_style(self, *_):
+        self.provider.load_from_string(style())
+        self.queue_draw()
+
+    def arm_focus(self):
+        self.startup_timer = 0
+        self.ready = True
+        self.focus_changed()
+
+    def focus_changed(self, *_):
+        if self.focus_timer:
+            GLib.source_remove(self.focus_timer)
+            self.focus_timer = 0
+        if self.ready and not self.closed and not self.is_active():
+            # Let a second Waybar activation reach the primary before it exits.
+            self.focus_timer = GLib.timeout_add(100, self.dismiss)
+
+    def dismiss(self):
+        self.focus_timer = 0
+        if not self.is_active():
+            self.close()
+
+    def cleanup(self, *_):
+        self.closed = True
+        self.monitor.cancel()
+        for timer in (self.timer, self.focus_timer, self.startup_timer):
+            if timer:
+                GLib.source_remove(timer)
+        self.focus_timer = 0
+        Gtk.StyleContext.remove_provider_for_display(self.get_display(), self.provider)
+
+    def show_page(self, page):
+        self.stack.set_visible_child_name(page)
+        for name, dot in self.dots.items():
+            dot.set_css_classes(["dot", "current"] if name == page else ["dot"])
+
+    def key_pressed(self, _controller, key, *_):
+        if key == Gdk.KEY_Escape:
+            self.close()
+        elif key in (Gdk.KEY_Right, Gdk.KEY_Left):
+            self.show_page("clock" if key == Gdk.KEY_Right else "calendar")
+        else:
+            return False
+        return True
+
+    def swiped(self, _gesture, vx, vy):
+        if abs(vx) > max(70, abs(vy)):
+            self.show_page("clock" if vx < 0 else "calendar")
+
+    def scrolled(self, _scroll, dx, _dy):
+        now = GLib.get_monotonic_time()
+        if abs(dx) > 0.05 and now - self.last_scroll > 300_000:
+            self.show_page("clock" if dx > 0 else "calendar")
+            self.last_scroll = now
+        return True
+
+    def calendar_page(self):
+        page = column(7)
+        header = Gtk.Box(spacing=5, height_request=34)
+        self.heading = Gtk.Label(xalign=0, hexpand=True, css_classes=["title"],
+                                 ellipsize=Pango.EllipsizeMode.END)
+        header.append(self.heading)
+        self.reset = button("Today", self.go_today, "pill")
+        header.append(self.reset)
+        header.append(arrow(False, lambda: self.move_month(-1), "Previous month"))
+        header.append(arrow(True, lambda: self.move_month(1), "Next month"))
+        header.append(arrow(True, lambda: self.show_page("clock"), "Show clock", True))
+        page.append(header)
+        grid = Gtk.Grid(column_homogeneous=True, vexpand=True)
+        for col, name in enumerate(("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa")):
+            grid.attach(Gtk.Label(label=name, css_classes=["weekday"], height_request=23),
+                        col, 0, 1, 1)
+        self.days = []
+        for i in range(42):
+            day = button("", lambda n=i: self.pick(self.first + timedelta(days=n)), "day")
+            day.set_halign(Gtk.Align.CENTER)
+            day.set_vexpand(True)
+            grid.attach(day, i % 7, 1 + i // 7, 1, 1)
+            self.days.append(day)
+        page.append(grid)
+        self.info = Gtk.Label(css_classes=["card"], height_request=36)
+        page.append(self.info)
+        self.refresh_calendar()
+        return page
+
+    def move_month(self, delta):
+        year, month = divmod(self.month.year * 12 + self.month.month - 1 + delta, 12)
+        if 1 < year < 9999:
+            self.month = date(year, month + 1, 1)
+            self.selected = self.month.replace(day=min(
+                self.selected.day, calendar.monthrange(year, month + 1)[1]))
+            self.refresh_calendar()
+
+    def go_today(self):
+        self.month = self.today.replace(day=1)
+        self.pick(self.today)
+
+    def pick(self, chosen):
+        self.selected = chosen
+        self.refresh_calendar()
+
+    def refresh_calendar(self):
+        self.heading.set_text(self.month.strftime("%B %Y"))
+        self.reset.set_sensitive(self.selected != self.today or self.month != self.today.replace(day=1))
+        self.first = self.month - timedelta(days=(self.month.weekday() + 1) % 7)
+        for i, cell in enumerate(self.days):
+            day = self.first + timedelta(days=i)
+            classes = ["day"]
+            if day.month != self.month.month:
+                classes.append("outside")
+            if day == self.today:
+                classes.append("today")
+            if day == self.selected:
+                classes.append("selected")
+            cell.set_css_classes(classes)
+            cell.set_label(str(day.day))
+        self.info.set_text(f"{self.selected:%A}  ·  Week {self.selected.isocalendar().week}")
+
+    def clock_page(self):
+        page = column(3)
+        header = Gtk.Box(spacing=10, height_request=34)
+        header.append(arrow(False, lambda: self.show_page("calendar"), "Show calendar", True))
+        header.append(Gtk.Label(label="Clock", css_classes=["title"]))
+        page.append(header)
+        self.dial = Gtk.DrawingArea(content_height=128, vexpand=True, css_classes=["dial"])
+        self.dial.set_draw_func(self.draw_clock)
+        page.append(self.dial)
+        self.digital = Gtk.Label(css_classes=["hero"])
+        self.full_date = Gtk.Label(css_classes=["muted"], margin_bottom=7)
+        page.append(self.digital)
+        page.append(self.full_date)
+        card = column(6, css_classes=["card"])
+        self.location = Gtk.Label(xalign=0, css_classes=["zone"], ellipsize=Pango.EllipsizeMode.END)
+        card.append(self.location)
+        row = Gtk.Box(spacing=6)
+        self.status = Gtk.Label(label="Checking…", xalign=0, hexpand=True, css_classes=["muted"])
+        row.append(self.status)
+        row.append(button("Date & Time Settings", self.settings, "pill"))
+        card.append(row)
+        page.append(card)
+        return page
+
+    def settings(self):
+        if launch("soopr-settings", "--tab", "date-time"):
+            self.close()
+        else:
+            self.status.set_text("Settings unavailable")
+
+    def set_status(self, zone, status):
+        if not self.closed:
+            self.zone = zone
+            self.status.set_text(status)
+            self.update_location(self.snapshot)
+
+    def tick(self):
+        """Drawing after a second boundary must reuse the digital snapshot.
+
+        >>> from unittest.mock import Mock, patch
+        >>> window = Mock(today=date.today(), use_24h=True)
+        >>> moment = datetime.combine(window.today, datetime.min.time()).replace(second=15)
+        >>> with patch(__name__ + ".datetime") as source, patch.object(GLib, "timeout_add"):
+        ...     source.now.return_value = moment
+        ...     _ = Clock.tick(window)
+        ...     window.digital.set_text.assert_called_once_with("00:00:15")
+        ...     context = Mock()
+        ...     Clock.draw_clock(window, window.dial, context, 110, 110)
+        ...     source.now.assert_called_once_with()
+        ...     x, y = context.line_to.call_args.args
+        ...     assert math.isclose(x, 41) and abs(y) < 1e-8
+        """
+        now = self.snapshot = datetime.now().astimezone()
+        self.timer = GLib.timeout_add(1000 - now.microsecond // 1000, self.tick)
+        self.dial.queue_draw()
+        if self.today != now.date():
+            follow = self.selected == self.today
+            self.today = now.date()
+            if follow:
+                self.go_today()
+            else:
+                self.refresh_calendar()
+        self.digital.set_text(now.strftime("%H:%M:%S" if self.use_24h else "%I:%M:%S %p"))
+        self.full_date.set_text(now.strftime("%A, %d %B %Y"))
+        self.update_location(now)
+        return GLib.SOURCE_REMOVE
+
+    def update_location(self, now):
+        offset = now.strftime("%z")
+        zone = os.getenv("TZ") or self.zone or now.tzname()
+        self.location.set_text(f"{zone}  ·  UTC{offset[:3]}:{offset[3:]}")
+
+    def draw_clock(self, area, ctx, width, height):
+        now = self.snapshot
+        ctx.set_antialias(cairo.ANTIALIAS_BEST)
+        ctx.translate(width / 2, height / 2)
+        radius = min(width, height) / 2 - 5
+        fg = self.get_color()
+        accent = area.get_color()
+
+        def color(rgb, alpha=1):
+            ctx.set_source_rgba(rgb.red, rgb.green, rgb.blue, alpha)
+
+        ctx.arc(0, 0, radius, 0, math.tau)
+        color(fg, .055)
+        ctx.fill_preserve()
+        color(fg, .19)
+        ctx.set_line_width(1)
+        ctx.stroke()
+        ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+
+        def line(turn, start, end, weight):
+            angle = turn * math.tau
+            x, y = math.sin(angle), -math.cos(angle)
+            ctx.move_to(x * start, y * start)
+            ctx.line_to(x * end, y * end)
+            ctx.set_line_width(weight)
+            ctx.stroke()
+
+        for i in range(12):
+            major = i % 3 == 0
+            color(fg, .82 if major else .44)
+            line(i / 12, radius - (13 if major else 10), radius - 6, 2 if major else 1.5)
+        second = now.second
+        minute = now.minute + second / 60
+        color(fg)
+        line((now.hour + minute / 60) / 12, 0, radius * .46, 5)
+        line(minute / 60, 0, radius * .71, 3)
+        color(accent)
+        line(second / 60, -radius * .16, radius * .82, 1.6)
+        ctx.arc(0, 0, 4, 0, math.tau)
+        ctx.fill()
+
+
+def activate(app):
+    window = app.get_active_window()
+    if window:
+        window.close()
+    else:
+        launch("swaync-client", "-cp")
+        Clock(app).present()
+
+
+def main():
+    GLib.set_prgname(APP_ID)
+    # GApplication needs a dotted bus name. The Wayland surface has its own app_id.
+    app = Gtk.Application(application_id="org.soopr.Clock")
+    app.connect("activate", activate)
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        import doctest
+        sys.exit(bool(doctest.testmod().failed))
+    sys.exit(main())

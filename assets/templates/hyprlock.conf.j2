@@ -1,0 +1,6 @@
+# Loaded by hypr/hyprlock.conf. Keep widget layout independent of the theme cache.
+$lock_surface = rgba({{ cc_bg_base.rgb_csv }}, {{ lock_alpha }})
+$lock_text = rgb({{ colors.fg_primary.hex_strip }})
+$lock_fail = rgb({{ lock_error.hex_strip }})
+$lock_check = {% if is_dark %}rgb(89b4fa){% else %}rgb(1e66f5){% endif %}
+$lock_shadow = rgba(000000cc)

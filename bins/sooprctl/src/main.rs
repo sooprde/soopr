@@ -13,7 +13,7 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 use soopr_ipc::{
     Action, DpmsAction, Event, IpcDirection, Reply, Request, Response, SOOPR_SOCKET_ENV,
-    ThemeGpuUniforms, encode_ndjson_line,
+    WorkspaceMode, WorkspaceModes, encode_ndjson_line,
 };
 
 #[derive(Debug, Parser)]
@@ -47,9 +47,19 @@ enum Commands {
     /// List regular (`1..=10`) and special (`special:<name>`) workspaces.
     Workspaces,
 
+    /// Query the global layout and per-workspace modes, overrides and tier counts.
+    WorkspaceModes {
+        /// Print a Waybar JSON module for the active workspace.
+        #[arg(long)]
+        waybar: bool,
+    },
+
     /// List managed client windows across all workspaces.
     #[command(visible_alias = "windows")]
     Clients,
+
+    /// List minimized windows, newest first.
+    Minimized,
 
     /// Query the currently focused client window, if any.
     #[command(visible_alias = "active-window")]
@@ -70,6 +80,9 @@ enum Commands {
     /// Reload `~/.config/soopr/soopr.toml` atomically.
     Reload,
 
+    /// Update a configuration key via IPC (use --persist to save it).
+    SetConfig(ConfigSetArgs),
+
     /// Inspect or mutate configuration keys via format-preserving `toml_edit`.
     Config {
         #[command(subcommand)]
@@ -79,7 +92,7 @@ enum Commands {
     /// Subscribe to the live NDJSON `EventStream` (starts with handshake + 4 initial snapshots).
     Events,
 
-    /// Push GPU shader theme uniforms or extract dynamic perceptual wallpaper themes via `sooprtheme`.
+    /// Synchronize the desktop theme via `sooprtheme`.
     Theme {
         #[command(subcommand)]
         sub: ThemeSubcommand,
@@ -100,7 +113,7 @@ struct InitArgs {
     no_companions: bool,
 
     /// Initial theme preset to pre-render into `~/.cache/soopr/theme/`.
-    #[arg(long = "theme", default_value = "catppuccin-mocha")]
+    #[arg(long = "theme", default_value = "dark")]
     theme: String,
 }
 
@@ -123,7 +136,7 @@ struct ConfigSetArgs {
 
 #[derive(Debug, Subcommand)]
 enum ThemeSubcommand {
-    /// Apply a built-in GPU uniform preset (`soopr-default-dark`, `catppuccin-mocha`, `tokyo-night`, `rose-pine`, `light`).
+    /// Apply a theme preset (`dark`, `light`, `catppuccin-mocha`, `catppuccin-latte`).
     Set {
         preset: String,
         #[arg(long = "wallpaper")]
@@ -133,62 +146,68 @@ enum ThemeSubcommand {
     },
 }
 
-fn resolve_socket_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+fn connect_ipc(explicit: Option<PathBuf>) -> Result<UnixStream, String> {
     if let Some(path) = explicit {
-        return Ok(path);
+        return UnixStream::connect(&path).map_err(|err| {
+            format!(
+                "failed to connect to sooprwm IPC socket `{}`: {err}",
+                path.display()
+            )
+        });
     }
-    if let Some(env_sock) = std::env::var_os(SOOPR_SOCKET_ENV)
-        && !env_sock.is_empty()
-    {
-        return Ok(PathBuf::from(env_sock));
-    }
-
-    let search_dirs: [Option<PathBuf>; 2] = [
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
-        Some(PathBuf::from("/tmp")),
-    ];
-    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
-
-    for dir in search_dirs.into_iter().flatten() {
-        if let Some(found) = discover_socket_in_dir(&dir, wayland_display.as_deref()) {
-            return Ok(found);
-        }
-    }
-
-    Err(format!(
-        "`{SOOPR_SOCKET_ENV}` is not set and no active `soopr.*.sock` was found in `$XDG_RUNTIME_DIR`"
-    ))
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let display = std::env::var("WAYLAND_DISPLAY").ok();
+    let inherited = std::env::var_os(SOOPR_SOCKET_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    connect_session_socket(inherited.as_deref(), &runtime, display.as_deref()).map_err(|err| {
+        format!(
+            "could not connect to sooprwm via `{SOOPR_SOCKET_ENV}` or {}: {err}",
+            runtime.display()
+        )
+    })
 }
 
-fn discover_socket_in_dir(dir: &Path, wayland_display: Option<&str>) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with("soopr.") || !name_str.ends_with(".sock") {
-            continue;
+fn connect_session_socket(
+    inherited: Option<&Path>,
+    runtime: &Path,
+    display: Option<&str>,
+) -> io::Result<UnixStream> {
+    // A bar surviving a compositor restart may retain the old PID in SOOPR_SOCKET.
+    // Reuse the successful connection, without probing and then reconnecting.
+    if let Some(path) = inherited {
+        match UnixStream::connect(path) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) => {}
+            result => return result,
         }
-        if let Some(wd) = wayland_display {
-            let expected_prefix = format!("soopr.{wd}.");
-            if name_str.starts_with(&expected_prefix) {
-                let p = entry.path();
-                if UnixStream::connect(&p).is_ok() {
-                    return Some(p);
-                }
-            }
-        }
-        candidates.push(entry.path());
     }
-
-    candidates
-        .into_iter()
-        .find(|cand| UnixStream::connect(cand).is_ok())
+    let prefix = display
+        .and_then(|name| Path::new(name).file_name())
+        .map_or_else(
+            || "soopr.".to_owned(),
+            |name| format!("soopr.{}.", name.to_string_lossy()),
+        );
+    for entry in fs::read_dir(runtime)?.flatten() {
+        let name = entry.file_name();
+        if let Some(name) = name.to_str()
+            && name.starts_with(&prefix)
+            && name.ends_with(".sock")
+            && let Ok(stream) = UnixStream::connect(entry.path())
+        {
+            return Ok(stream);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no active `{prefix}*.sock`"),
+    ))
 }
 
 fn parse_direction(raw: &str) -> Result<IpcDirection, String> {
@@ -270,8 +289,53 @@ fn parse_dispatch_action(action: &str, args: &[String]) -> Result<Action, String
                 .map_err(|_| format!("invalid window id `{raw_id}`"))?;
             Ok(Action::CloseWindow { id })
         }
+        "minimize-focused" if args.is_empty() => Ok(Action::MinimizeFocused),
+        "restore-minimized" | "close-minimized" => {
+            let [target] = args else {
+                return Err(format!("dispatch {action} requires exactly one target"));
+            };
+            if norm == "restore-minimized" && target == "latest" {
+                return Ok(Action::RestoreMinimized { id: None });
+            }
+            let id = target
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| format!("invalid minimized window id `{target}`"))?;
+            if norm == "restore-minimized" {
+                Ok(Action::RestoreMinimized { id: Some(id) })
+            } else {
+                Ok(Action::CloseMinimized { id })
+            }
+        }
         "toggle-floating" | "toggle_floating" | "togglefloating" => Ok(Action::ToggleFloating),
         "toggle-fullscreen" | "toggle_fullscreen" | "fullscreen" => Ok(Action::ToggleFullscreen),
+        "toggle-workspace-mode" if args.is_empty() => Ok(Action::ToggleWorkspaceMode),
+        "set-workspace-mode" => {
+            let [target, value] = args else {
+                return Err(
+                    "expected set-workspace-mode <id|active> <default|tiling|floating>".into(),
+                );
+            };
+            let id = if target == "active" {
+                None
+            } else {
+                Some(
+                    target
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|id| *id > 0)
+                        .ok_or_else(|| format!("invalid workspace id `{target}`"))?,
+                )
+            };
+            let mode = match value.as_str() {
+                "default" => None,
+                "tiling" => Some(WorkspaceMode::Tiling),
+                "floating" => Some(WorkspaceMode::Floating),
+                _ => return Err("expected default, tiling or floating".into()),
+            };
+            Ok(Action::SetWorkspaceMode { id, mode })
+        }
         "workspace" => {
             let raw = args
                 .first()
@@ -362,81 +426,6 @@ fn parse_dispatch_action(action: &str, args: &[String]) -> Result<Action, String
     }
 }
 
-fn resolve_builtin_theme_preset(preset: &str, mode: &str) -> Result<ThemeGpuUniforms, String> {
-    let force_light = mode.eq_ignore_ascii_case("light");
-    match preset.trim().to_ascii_lowercase().as_str() {
-        "default" | "soopr-default-dark" => {
-            let mut u = ThemeGpuUniforms::default();
-            if force_light {
-                u.is_dark = false;
-                u.backdrop_srgb = [0.95, 0.95, 0.97, 1.0];
-            }
-            Ok(u)
-        }
-        "light" | "soopr-default-light" => Ok(ThemeGpuUniforms {
-            theme_name: String::from("soopr-default-light"),
-            is_dark: false,
-            active_border_start_srgb: [0.18, 0.42, 0.86, 1.0],
-            active_border_end_srgb: [0.49, 0.28, 0.85, 1.0],
-            inactive_border_srgb: [0.76, 0.78, 0.84, 1.0],
-            urgent_border_srgb: [0.84, 0.20, 0.31, 1.0],
-            shadow_color_srgb: [0.10, 0.12, 0.16, 0.22],
-            backdrop_srgb: [0.95, 0.95, 0.97, 1.0],
-        }),
-        "catppuccin-mocha" => Ok(ThemeGpuUniforms {
-            theme_name: String::from("catppuccin-mocha"),
-            is_dark: !force_light,
-            active_border_start_srgb: [0.54, 0.71, 0.98, 1.0],
-            active_border_end_srgb: [0.80, 0.65, 0.97, 1.0],
-            inactive_border_srgb: [0.27, 0.28, 0.35, 1.0],
-            urgent_border_srgb: [0.95, 0.55, 0.66, 1.0],
-            shadow_color_srgb: [0.07, 0.07, 0.11, 0.48],
-            backdrop_srgb: [0.12, 0.12, 0.18, 1.0],
-        }),
-        "tokyo-night" => Ok(ThemeGpuUniforms {
-            theme_name: String::from("tokyo-night"),
-            is_dark: !force_light,
-            active_border_start_srgb: [0.48, 0.64, 0.97, 1.0],
-            active_border_end_srgb: [0.73, 0.60, 0.97, 1.0],
-            inactive_border_srgb: [0.23, 0.26, 0.38, 1.0],
-            urgent_border_srgb: [0.97, 0.46, 0.56, 1.0],
-            shadow_color_srgb: [0.06, 0.06, 0.09, 0.45],
-            backdrop_srgb: [0.10, 0.11, 0.15, 1.0],
-        }),
-        "rose-pine" => Ok(ThemeGpuUniforms {
-            theme_name: String::from("rose-pine"),
-            is_dark: !force_light,
-            active_border_start_srgb: [0.77, 0.65, 0.91, 1.0],
-            active_border_end_srgb: [0.92, 0.74, 0.73, 1.0],
-            inactive_border_srgb: [0.25, 0.24, 0.32, 1.0],
-            urgent_border_srgb: [0.92, 0.44, 0.57, 1.0],
-            shadow_color_srgb: [0.07, 0.06, 0.10, 0.45],
-            backdrop_srgb: [0.10, 0.09, 0.14, 1.0],
-        }),
-        "gruvbox-material" => Ok(ThemeGpuUniforms {
-            theme_name: String::from("gruvbox-material"),
-            is_dark: !force_light,
-            active_border_start_srgb: [0.49, 0.68, 0.64, 1.0],
-            active_border_end_srgb: [0.85, 0.65, 0.34, 1.0],
-            inactive_border_srgb: [0.31, 0.29, 0.27, 1.0],
-            urgent_border_srgb: [0.92, 0.41, 0.38, 1.0],
-            shadow_color_srgb: [0.06, 0.07, 0.07, 0.45],
-            backdrop_srgb: [0.11, 0.13, 0.13, 1.0],
-        }),
-        "catppuccin-latte" => Ok(ThemeGpuUniforms {
-            theme_name: String::from("catppuccin-latte"),
-            is_dark: false,
-            active_border_start_srgb: [0.12, 0.34, 0.77, 1.0],
-            active_border_end_srgb: [0.45, 0.22, 0.72, 1.0],
-            inactive_border_srgb: [0.74, 0.75, 0.80, 1.0],
-            urgent_border_srgb: [0.72, 0.11, 0.23, 1.0],
-            shadow_color_srgb: [0.55, 0.56, 0.63, 0.28],
-            backdrop_srgb: [0.89, 0.90, 0.93, 1.0],
-        }),
-        other => Err(format!("unknown built-in theme `{other}`")),
-    }
-}
-
 fn resolve_sooprtheme_socket() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("SOOPRTHEME_SOCKET")
         && !explicit.is_empty()
@@ -466,7 +455,7 @@ fn try_forward_to_sooprtheme_daemon(
 ) -> Option<Result<(), String>> {
     let sock = resolve_sooprtheme_socket()?;
     let mut stream = UnixStream::connect(&sock).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
@@ -492,13 +481,17 @@ fn try_forward_to_sooprtheme_daemon(
     let mut wire = serde_json::to_vec(&payload).ok()?;
     wire.push(b'\n');
     if stream.write_all(&wire).is_err() || stream.flush().is_err() {
-        return None;
+        return Some(Err(String::from(
+            "sooprtheme daemon connection interrupted",
+        )));
     }
 
     let mut reader = io::BufReader::new(stream);
     let mut line = String::new();
     if io::BufRead::read_line(&mut reader, &mut line).is_err() || line.is_empty() {
-        return None;
+        return Some(Err(String::from(
+            "sooprtheme daemon connection interrupted",
+        )));
     }
     let parsed: Result<serde_json::Value, String> = match serde_json::from_str(&line) {
         Ok(val) => val,
@@ -545,13 +538,7 @@ fn invoke_sooprtheme_cli_fallback(
     }
 }
 
-fn send_one_shot(socket_path: &Path, req: &Request) -> Result<Response, String> {
-    let mut stream = UnixStream::connect(socket_path).map_err(|err| {
-        format!(
-            "failed to connect to sooprwm IPC socket `{}`: {err}",
-            socket_path.display()
-        )
-    })?;
+fn send_one_shot(mut stream: UnixStream, req: &Request) -> Result<Response, String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -580,13 +567,7 @@ fn send_one_shot(socket_path: &Path, req: &Request) -> Result<Response, String> 
     reply
 }
 
-fn stream_events(socket_path: &Path) -> Result<(), String> {
-    let mut stream = UnixStream::connect(socket_path).map_err(|err| {
-        format!(
-            "failed to connect to sooprwm IPC socket `{}`: {err}",
-            socket_path.display()
-        )
-    })?;
+fn stream_events(mut stream: UnixStream) -> Result<(), String> {
     let encoded = encode_ndjson_line(&Request::EventStream)
         .map_err(|err| format!("failed to encode EventStream request: {err}"))?;
     stream
@@ -653,6 +634,18 @@ fn write_line_handling_broken_pipe(
     }
 }
 
+fn waybar_workspace_mode(snapshot: &WorkspaceModes) -> serde_json::Value {
+    let Some(ws) = snapshot.workspaces.iter().find(|ws| ws.active) else {
+        return serde_json::json!({"text": ""});
+    };
+    let tooltip = match ws.effective_mode {
+        WorkspaceMode::Tiling => "Go to Floating",
+        WorkspaceMode::Floating => "Go to Tiling",
+    };
+    // An invisible nonempty label keeps Waybar's background image visible.
+    serde_json::json!({"text": "\u{200b}", "class": ws.effective_mode, "tooltip": tooltip})
+}
+
 fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
     let mut out = io::stdout().lock();
 
@@ -670,7 +663,9 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
             })),
             Response::Outputs(items) => serde_json::to_string(items),
             Response::Workspaces(items) => serde_json::to_string(items),
+            Response::WorkspaceModes(snapshot) => serde_json::to_string(snapshot),
             Response::Windows(items) => serde_json::to_string(items),
+            Response::Minimized(items) => serde_json::to_string(items),
             Response::ActiveWindow(item) => serde_json::to_string(item),
             Response::Layers(items) => serde_json::to_string(items),
         }
@@ -684,6 +679,16 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
 
     let write_res: io::Result<()> = (|| match resp {
         Response::Handled => writeln!(out, "ok"),
+        Response::Minimized(items) => {
+            for item in items {
+                writeln!(
+                    out,
+                    "{} [{}] {} — {}",
+                    item.id, item.tier, item.app_id, item.title
+                )?;
+            }
+            Ok(())
+        }
         Response::Version {
             version,
             commit,
@@ -711,6 +716,27 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
                     o.active_workspace_name.as_deref().unwrap_or("-"),
                     o.focused,
                     if o.dpms_on { "on" } else { "off" }
+                )?;
+            }
+            Ok(())
+        }
+        Response::WorkspaceModes(snapshot) => {
+            writeln!(out, "Default mode: {:?}", snapshot.default_mode)?;
+            for ws in &snapshot.workspaces {
+                writeln!(
+                    out,
+                    "{} Workspace {} (id={}) {:?}{} · {} windows, {} popups",
+                    if ws.active { "*" } else { " " },
+                    ws.name,
+                    ws.id,
+                    ws.effective_mode,
+                    if ws.mode_override.is_none() {
+                        " (default)"
+                    } else {
+                        ""
+                    },
+                    ws.workspace_windows,
+                    ws.popup_windows
                 )?;
             }
             Ok(())
@@ -824,6 +850,247 @@ fn run_init(args: &InitArgs, as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+const WAYBAR_DEFAULT: &str = include_str!("../../../defaults/waybar/config.jsonc");
+
+type WaybarTokens<'a> = Vec<(usize, &'a str)>;
+
+/// Keep original byte offsets for surgical edits. Comments, quoted delimiters and
+/// trailing commas never enter the JSON passed to serde_json for validation.
+fn waybar_tokens(source: &str) -> Result<(serde_json::Value, WaybarTokens<'_>), String> {
+    let mut rest = source.trim_start();
+    let mut tokens = Vec::new();
+    while !rest.is_empty() {
+        if rest.starts_with("//") {
+            rest = rest
+                .split_once('\n')
+                .map_or("", |(_, tail)| tail.trim_start());
+            continue;
+        }
+        if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment
+                .split_once("*/")
+                .ok_or("Unclosed Waybar comment")?
+                .1
+                .trim_start();
+            continue;
+        }
+        let len = if rest.starts_with('"') {
+            let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            strings
+                .next()
+                .ok_or("Missing Waybar string")?
+                .map_err(|e| e.to_string())?;
+            strings.byte_offset()
+        } else {
+            rest.find(|ch: char| ch.is_whitespace() || "{}[],:/\"".contains(ch))
+                .unwrap_or(rest.len())
+                .max(1)
+        };
+        let (token, tail) = rest.split_at_checked(len).ok_or("Invalid Waybar token")?;
+        if matches!(token, "}" | "]") && matches!(tokens.last(), Some((_, ","))) {
+            tokens.pop();
+        }
+        tokens.push((source.len() - rest.len(), token));
+        rest = tail.trim_start();
+    }
+    let json = tokens
+        .iter()
+        .map(|(_, token)| *token)
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok((
+        serde_json::from_str(&json).map_err(|e| format!("Invalid Waybar JSONC: {e}"))?,
+        tokens,
+    ))
+}
+
+fn update_waybar_clock(source: &str, use_24h: bool, seconds: bool) -> Result<String, String> {
+    let (bar, tokens) = waybar_tokens(source)?;
+    let format = match (use_24h, seconds) {
+        (false, false) => r#""{:%a %I:%M %p}""#,
+        (false, true) => r#""{:%a %I:%M:%S %p}""#,
+        (true, false) => r#""{:%a %H:%M}""#,
+        (true, true) => r#""{:%a %H:%M:%S}""#,
+    };
+    let tooltip = if use_24h {
+        r#""{:%A, %d %B %Y\n%H:%M:%S}""#
+    } else {
+        r#""{:%A, %d %B %Y\n%I:%M:%S %p}""#
+    };
+    let fields = [
+        ("format", format),
+        ("interval", "1"),
+        ("tooltip", "true"),
+        ("tooltip-format", tooltip),
+        ("on-click", r#""soopr-clock""#),
+    ];
+    let legacy = bar.get("clock").is_none()
+        && bar.get("custom/clock")
+            == Some(&serde_json::json!({
+                "exec": "LC_TIME=C date '+%^a %I:%M %p'", "interval": 10, "tooltip": false
+            }));
+    let module = if legacy { "custom/clock" } else { "clock" };
+    let clock = bar
+        .get(module)
+        .and_then(serde_json::Value::as_object)
+        .ok_or("Waybar has no native clock module")?;
+
+    // Track only top-level module names and immediate properties of the clock.
+    // Replace obsolete Soopr calendar blocks as a unit, preserving unrelated actions.
+    let migrate = legacy || clock.contains_key("calendar");
+    let mut depth = 0_usize;
+    let mut section = "";
+    let mut edits = Vec::new();
+    let mut updated = source.to_owned();
+    for (i, &(offset, token)) in tokens.iter().enumerate() {
+        let tail = tokens.get(i..).unwrap_or_default();
+        if depth == 1
+            && let [(_, key), (_, ":"), ..] = tail
+        {
+            section = key.trim_matches('"');
+        }
+        if legacy
+            && token == r#""custom/clock""#
+            && ((depth == 1 && section == module)
+                || (depth == 2 && section.starts_with("modules-")))
+        {
+            edits.push((offset..offset + token.len(), String::from(r#""clock""#)));
+        }
+        if section == module {
+            if depth == 1 && token == "{" {
+                if migrate {
+                    let mut native = clock.clone();
+                    native.remove("calendar");
+                    if legacy {
+                        native.remove("exec");
+                    }
+                    if let Some(actions) = native
+                        .get_mut("actions")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        actions.retain(|_, value| {
+                            !matches!(value.as_str(), Some("shift_up" | "shift_down" | "mode"))
+                        });
+                        if actions.is_empty() {
+                            native.remove("actions");
+                        }
+                    }
+                    for (key, value) in fields {
+                        native.insert(
+                            key.to_owned(),
+                            serde_json::from_str(value).map_err(|e| e.to_string())?,
+                        );
+                    }
+                    let mut nesting = 0_usize;
+                    let end = tail
+                        .iter()
+                        .find_map(|&(pos, part)| {
+                            match part {
+                                "{" => nesting += 1,
+                                "}" => nesting = nesting.saturating_sub(1),
+                                _ => {}
+                            }
+                            (nesting == 0).then_some(pos + part.len())
+                        })
+                        .ok_or("Unclosed clock module")?;
+                    edits.push((offset..end, serde_json::Value::Object(native).to_string()));
+                } else {
+                    let missing = fields
+                        .iter()
+                        .filter(|(key, _)| !clock.contains_key(*key))
+                        .map(|(key, value)| format!(r#""{key}": {value}"#))
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        let comma = if clock.is_empty() { "" } else { ", " };
+                        edits.push((
+                            offset + 1..offset + 1,
+                            format!("{}{comma}", missing.join(", ")),
+                        ));
+                    }
+                }
+            }
+            if !migrate
+                && depth == 2
+                && let [(_, key), (_, ":"), (start, old), ..] = tail
+                && let Some((_, value)) = fields
+                    .iter()
+                    .find(|(name, _)| *name == key.trim_matches('"'))
+            {
+                edits.push((*start..start + old.len(), (*value).to_owned()));
+            }
+        }
+        match token {
+            "{" | "[" => depth += 1,
+            "}" | "]" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    for (range, value) in edits.into_iter().rev() {
+        updated.replace_range(range, &value);
+    }
+    let (result, _) = waybar_tokens(&updated)?;
+    if result
+        .pointer("/clock/format")
+        .map(ToString::to_string)
+        .as_deref()
+        != Some(format)
+        || result
+            .pointer("/clock/interval")
+            .map(ToString::to_string)
+            .as_deref()
+            != Some("1")
+    {
+        return Err("Unable to safely update Waybar clock".into());
+    }
+    Ok(updated)
+}
+
+fn sync_waybar_clock() -> Result<(), String> {
+    let root = soopr_config::default_xdg_config_root();
+    let path = root.join("waybar/config.jsonc");
+    if !path.exists() {
+        return Ok(());
+    }
+    let config = soopr_config::load_and_validate_config(&root.join("soopr/soopr.toml"))
+        .map_err(|e| e.to_string())?;
+    let clock = config.config.clock;
+    let write = || -> io::Result<()> {
+        let path = path.canonicalize()?;
+        let original = fs::read_to_string(&path)?;
+        let updated = update_waybar_clock(&original, clock.use_24h, clock.show_seconds)
+            .map_err(io::Error::other)?;
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut file = fs::File::create_new(&tmp)?;
+        let result = (|| {
+            file.set_permissions(fs::metadata(&path)?.permissions())?;
+            file.write_all(updated.as_bytes())?;
+            file.sync_data()?;
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    };
+    write().map_err(|e| format!("Clock saved, Waybar update failed: {e}"))?;
+    let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?;
+    let status = std::process::Command::new("pkill")
+        .args([
+            "-USR2",
+            "-u",
+            &std::os::unix::fs::MetadataExt::uid(&uid).to_string(),
+            "-x",
+            "waybar",
+        ])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !matches!(status.code(), Some(0 | 1)) {
+        return Err("Waybar reload failed".into());
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     if let Commands::Init(ref init_args) = cli.command {
         return run_init(init_args, cli.json);
@@ -846,58 +1113,67 @@ fn run(cli: Cli) -> Result<(), String> {
             return print_response(&Response::Handled, cli.json);
         }
 
-        let needs_full_theme_engine = wallpaper.is_some()
-            || preset.eq_ignore_ascii_case("wallpaper")
-            || preset.eq_ignore_ascii_case("auto")
-            || resolve_builtin_theme_preset(preset, mode).is_err();
-
-        if needs_full_theme_engine {
-            return invoke_sooprtheme_cli_fallback(
-                preset,
-                wallpaper.as_deref(),
-                mode,
-                cli.socket.as_deref(),
-                cli.json,
-            );
-        }
+        // Without a daemon, still render CSS, persist state and update all clients.
+        return invoke_sooprtheme_cli_fallback(
+            preset,
+            wallpaper.as_deref(),
+            mode,
+            cli.socket.as_deref(),
+            cli.json,
+        );
     }
 
-    let socket_path = resolve_socket_path(cli.socket)?;
+    let stream = connect_ipc(cli.socket)?;
 
     if matches!(cli.command, Commands::Events) {
-        return stream_events(&socket_path);
+        return stream_events(stream);
     }
 
+    let waybar = matches!(cli.command, Commands::WorkspaceModes { waybar: true });
     let request = match cli.command {
         Commands::Version => Request::Version,
         Commands::Monitors => Request::Outputs,
         Commands::Workspaces => Request::Workspaces,
+        Commands::WorkspaceModes { .. } => Request::WorkspaceModes,
         Commands::Clients => Request::Windows,
+        Commands::Minimized => Request::Minimized,
         Commands::Activewindow => Request::ActiveWindow,
         Commands::Layers => Request::Layers,
         Commands::Dispatch { action, args } => {
             Request::Dispatch(parse_dispatch_action(&action, &args)?)
         }
         Commands::Reload => Request::ReloadConfig,
-        Commands::Config {
+        Commands::SetConfig(set_args)
+        | Commands::Config {
             sub: ConfigSubcommand::Set(set_args),
         } => Request::SetConfig {
             dotted_key: set_args.dotted_key,
             toml_value: set_args.toml_value,
             persist: set_args.persist,
         },
-        Commands::Theme {
-            sub:
-                ThemeSubcommand::Set {
-                    preset,
-                    wallpaper: _,
-                    mode,
-                },
-        } => Request::ApplyTheme(resolve_builtin_theme_preset(&preset, &mode)?),
-        Commands::Events | Commands::Init(_) => return Ok(()),
+        Commands::Theme { .. } | Commands::Events | Commands::Init(_) => return Ok(()),
     };
 
-    let response = send_one_shot(&socket_path, &request)?;
+    let response = send_one_shot(stream, &request)?;
+    if waybar {
+        let Response::WorkspaceModes(snapshot) = &response else {
+            return Err("expected a workspace mode snapshot".into());
+        };
+        let json = waybar_workspace_mode(snapshot).to_string();
+        if let Err(result) = write_line_handling_broken_pipe(&mut io::stdout().lock(), &json) {
+            return result;
+        }
+        return Ok(());
+    }
+    if let Request::SetConfig {
+        dotted_key,
+        persist: true,
+        ..
+    } = &request
+        && matches!(dotted_key.as_str(), "clock.use_24h" | "clock.show_seconds")
+    {
+        sync_waybar_clock()?;
+    }
     print_response(&response, cli.json)
 }
 
@@ -920,6 +1196,248 @@ mod tests {
     use super::{Cli, Commands, parse_dispatch_action};
 
     #[test]
+    fn stale_waybar_socket_falls_back_to_its_display() -> std::io::Result<()> {
+        use super::connect_session_socket;
+        use std::{fs, os::unix::net::UnixListener};
+
+        let dir = std::env::temp_dir().join(format!("sooprctl-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let stale = dir.join("soopr.wayland-1.10.sock");
+        let live = dir.join("soopr.wayland-1.11.sock");
+        drop(UnixListener::bind(&stale)?);
+        let _other = UnixListener::bind(dir.join("soopr.wayland-10.12.sock"))?;
+        let _listener = UnixListener::bind(&live)?;
+        for inherited in [Some(stale.as_path()), None] {
+            let stream = connect_session_socket(inherited, &dir, Some("wayland-1"))?;
+            assert_eq!(stream.peer_addr()?.as_pathname(), Some(live.as_path()));
+        }
+        assert!(connect_session_socket(None, &dir, Some("wayland-2")).is_err());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn minimized_commands_and_json() -> Result<(), String> {
+        let cli = Cli::try_parse_from(["sooprctl", "minimized", "--json"])
+            .map_err(|err| err.to_string())?;
+        assert!(cli.json && matches!(cli.command, Commands::Minimized));
+        for (action, target, expected) in [
+            ("minimize-focused", None, Action::MinimizeFocused),
+            (
+                "restore-minimized",
+                Some("latest"),
+                Action::RestoreMinimized { id: None },
+            ),
+            (
+                "restore-minimized",
+                Some("42"),
+                Action::RestoreMinimized { id: Some(42) },
+            ),
+            (
+                "close-minimized",
+                Some("42"),
+                Action::CloseMinimized { id: 42 },
+            ),
+        ] {
+            let args: Vec<_> = target.into_iter().map(str::to_owned).collect();
+            let request = soopr_ipc::Request::Dispatch(parse_dispatch_action(action, &args)?);
+            let wire = soopr_ipc::encode_ndjson_line(&request).map_err(|e| e.to_string())?;
+            assert_eq!(
+                serde_json::from_slice::<soopr_ipc::Request>(&wire).map_err(|e| e.to_string())?,
+                soopr_ipc::Request::Dispatch(expected)
+            );
+        }
+        assert!(parse_dispatch_action("restore-minimized", &[]).is_err());
+        assert!(parse_dispatch_action("close-minimized", &["latest".into()]).is_err());
+        assert!(parse_dispatch_action("minimize-focused", &["42".into()]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_mode_commands_and_waybar_json() -> Result<(), String> {
+        use soopr_ipc::{WorkspaceMode, WorkspaceModeInfo, WorkspaceModes};
+        let (bar, _) = super::waybar_tokens(super::WAYBAR_DEFAULT)?;
+        for (key, margin) in [
+            ("margin-top", 8),
+            ("margin-left", 10),
+            ("margin-right", 10),
+            ("margin-bottom", 0),
+        ] {
+            assert_eq!(
+                bar.get(key).and_then(serde_json::Value::as_u64),
+                Some(margin)
+            );
+        }
+        let center = bar
+            .get("custom/control-center")
+            .ok_or("missing Control Center")?;
+        assert_eq!(
+            center
+                .get("tooltip-format")
+                .and_then(serde_json::Value::as_str),
+            Some("Control Center")
+        );
+        assert!(center.get("on-click-right").is_none());
+        let module = bar.get("custom/ws-mode").ok_or("missing module")?;
+        assert_eq!(
+            module.get("signal").and_then(serde_json::Value::as_u64),
+            Some(8)
+        );
+        for key in ["on-click", "on-click-right", "exec"] {
+            let cmd = module
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .and_then(|cmd| cmd.strip_prefix("PATH=/usr/local/bin:$PATH "))
+                .ok_or("missing action or PATH")?;
+            let parsed = Cli::try_parse_from(cmd.split_whitespace()).map_err(|e| e.to_string())?;
+            match (key, parsed.command) {
+                ("exec", Commands::WorkspaceModes { waybar: true }) => {}
+                ("on-click" | "on-click-right", Commands::Dispatch { action, args }) => {
+                    assert_eq!(
+                        parse_dispatch_action(&action, &args)?,
+                        Action::ToggleWorkspaceMode
+                    );
+                }
+                _ => return Err(format!("unexpected {key} command: {cmd}")),
+            }
+        }
+        let set = |id: &str, mode: &str| {
+            parse_dispatch_action("set-workspace-mode", &[id.into(), mode.into()])
+        };
+        assert_eq!(
+            set("2", "floating")?,
+            Action::SetWorkspaceMode {
+                id: Some(2),
+                mode: Some(WorkspaceMode::Floating)
+            }
+        );
+        assert!(set("0", "floating").is_err());
+        assert!(set("active", "bogus").is_err());
+        let mut snapshot = WorkspaceModes {
+            default_mode: WorkspaceMode::Tiling,
+            workspaces: Vec::new(),
+        };
+        assert_eq!(
+            super::waybar_workspace_mode(&snapshot)
+                .get("text")
+                .and_then(serde_json::Value::as_str),
+            Some("")
+        );
+        for (effective_mode, class) in [
+            (WorkspaceMode::Tiling, "tiling"),
+            (WorkspaceMode::Floating, "floating"),
+        ] {
+            snapshot.workspaces = vec![WorkspaceModeInfo {
+                id: 2,
+                name: "2".into(),
+                active: true,
+                effective_mode,
+                mode_override: None,
+                workspace_windows: 2,
+                popup_windows: 1,
+            }];
+            let json = super::waybar_workspace_mode(&snapshot);
+            assert_eq!(
+                json.get("text").and_then(serde_json::Value::as_str),
+                Some("\u{200b}")
+            );
+            assert_eq!(
+                json.get("class").and_then(serde_json::Value::as_str),
+                Some(class)
+            );
+            assert_eq!(
+                json.get("tooltip").and_then(serde_json::Value::as_str),
+                Some(if class == "tiling" {
+                    "Go to Floating"
+                } else {
+                    "Go to Tiling"
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn waybar_realtime_tooltip_and_clock_formats() -> Result<(), String> {
+        use super::{WAYBAR_DEFAULT, update_waybar_clock, waybar_tokens};
+        let (bar, _) = waybar_tokens(WAYBAR_DEFAULT)?;
+        assert!(bar.pointer("/clock/calendar").is_none());
+        assert!(bar.pointer("/clock/actions").is_none());
+        assert_eq!(
+            bar.pointer("/clock/on-click")
+                .and_then(serde_json::Value::as_str),
+            Some("soopr-clock")
+        );
+        for (use_24h, seconds, expected) in [
+            (false, false, "{:%a %I:%M %p}"),
+            (false, true, "{:%a %I:%M:%S %p}"),
+            (true, false, "{:%a %H:%M}"),
+            (true, true, "{:%a %H:%M:%S}"),
+        ] {
+            let updated = update_waybar_clock(WAYBAR_DEFAULT, use_24h, seconds)?;
+            let (new_bar, _) = waybar_tokens(&updated)?;
+            assert_eq!(
+                new_bar
+                    .pointer("/clock/format")
+                    .and_then(serde_json::Value::as_str),
+                Some(expected)
+            );
+            assert_eq!(
+                new_bar
+                    .pointer("/clock/interval")
+                    .and_then(serde_json::Value::as_u64),
+                Some(1)
+            );
+            assert_eq!(
+                new_bar
+                    .pointer("/clock/tooltip-format")
+                    .and_then(serde_json::Value::as_str),
+                Some(if use_24h {
+                    "{:%A, %d %B %Y\n%H:%M:%S}"
+                } else {
+                    "{:%A, %d %B %Y\n%I:%M:%S %p}"
+                })
+            );
+            assert_eq!(update_waybar_clock(&updated, false, false)?, WAYBAR_DEFAULT);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn waybar_edits_preserve_comments_and_migrate_only_managed_clock() -> Result<(), String> {
+        use super::{update_waybar_clock, waybar_tokens};
+        let source = r#"{"clock": {/* } */ "format": "https://test/\"{}", // keep
+"extra": {"format": {"today": "{}"}},}, "other": {"format": "keep"}}"#;
+        let updated = update_waybar_clock(source, true, true)?;
+        assert!(updated.contains(r#"/* } */ "format": "{:%a %H:%M:%S}", // keep"#));
+        assert!(updated.contains(r#""other": {"format": "keep"}"#));
+        let legacy = r#"{"modules-right":["custom/clock"], "custom/clock": {
+            "exec": "LC_TIME=C date '+%^a %I:%M %p'", "interval": 10, "tooltip": false}}"#;
+        let migrated = update_waybar_clock(legacy, true, false)?;
+        assert!(migrated.contains(r#""modules-right":["clock"]"#));
+        let old = r#"{"clock":{"calendar":{}, "actions":{"on-scroll-up":"shift_up","on-click-right":"custom"}}}"#;
+        let native = update_waybar_clock(old, true, false)?;
+        assert!(native.contains("custom"));
+        for source in [native, migrated] {
+            let (bar, _) = waybar_tokens(&source)?;
+            assert!(bar.pointer("/clock/calendar").is_none());
+            assert!(bar.pointer("/clock/actions/on-scroll-up").is_none());
+            assert_eq!(
+                bar.pointer("/clock/interval")
+                    .and_then(serde_json::Value::as_u64),
+                Some(1)
+            );
+            assert_eq!(
+                bar.pointer("/clock/on-click")
+                    .and_then(serde_json::Value::as_str),
+                Some("soopr-clock")
+            );
+        }
+        assert!(update_waybar_clock(&legacy.replace("date", "custom"), false, true).is_err());
+        assert!(update_waybar_clock("{invalid", false, false).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn cli_accepts_global_json_flag_before_or_after_subcommand() -> Result<(), clap::Error> {
         let before = Cli::try_parse_from(["sooprctl", "-j", "workspaces"])?;
         assert!(before.json);
@@ -928,6 +1446,22 @@ mod tests {
         let after = Cli::try_parse_from(["sooprctl", "monitors", "--json"])?;
         assert!(after.json);
         assert!(matches!(after.command, Commands::Monitors));
+        Ok(())
+    }
+
+    #[test]
+    fn settings_can_request_persistent_updates() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "sooprctl",
+            "set-config",
+            "theme.surface_style",
+            r#""glass""#,
+            "--persist",
+        ])?;
+        assert!(
+            matches!(cli.command, Commands::SetConfig(args) if args.persist
+            && args.dotted_key == "theme.surface_style" && args.toml_value == r#""glass""#)
+        );
         Ok(())
     }
 

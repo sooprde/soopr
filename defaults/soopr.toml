@@ -8,6 +8,7 @@
 background_color = [0.118, 0.118, 0.180, 1.0]
 
 [general]
+terminal = "kitty"
 layout = "dwindle"
 gaps_in = 5.0
 gaps_out = 10.0
@@ -15,6 +16,10 @@ border_width = 2.0
 border_angle_deg = 45.0
 vrr = "on-demand"
 workspace_auto_back_and_forth = false
+
+[workspace]
+# Applies to new workspaces and all open workspaces using Default.
+default_mode = "tiling"
 
 [dwindle]
 smart_split = true
@@ -36,7 +41,7 @@ opacity_inactive = 0.22
 [decoration.blur]
 enabled = true
 default_window_mode = "xray"
-passes = 3
+passes = 5
 offset = 3.0
 noise = 0.02
 saturation = 1.35
@@ -47,6 +52,7 @@ enabled = true
 
 [animations.curves]
 snappy = [0.05, 0.90, 0.10, 1.00]
+workspace-slide = [0.25, 0.90, 0.30, 1.00]
 smooth = [0.25, 1.00, 0.50, 1.00]
 overshoot = [0.05, 0.90, 0.10, 1.08]
 
@@ -65,8 +71,8 @@ curve = "snappy"
 duration_ms = 200
 
 [animations.workspace]
-curve = "smooth"
-duration_ms = 240
+curve = "workspace-slide"
+duration_ms = 360
 style = "slide"
 
 [animations.fade]
@@ -89,12 +95,23 @@ accel_profile = "adaptive"
 # Native Perceptual Theming (`sooprtheme`)
 # ------------------------------------------------------------------------------
 [theme]
-presets = ["rose-pine", "catppuccin-mocha", "catppuccin-latte"]
+preset = "dark" # Initial selection before the first saved theme
+presets = ["dark", "light", "catppuccin-mocha", "catppuccin-latte"]
 bar_polarity = "theme"
+surface_style = "glass" # glass, frosted, solid
+# glass_opacity = 0.50 # Optional 0.25–1.0 override, omit to follow style and polarity
+# cursor_size = 24 # Optional compositor and GTK cursor size in pixels
+
+[clock]
+use_24h = false
+show_seconds = false
 
 # ------------------------------------------------------------------------------
 # Session Autostart (launched non-blocking with WAYLAND_DISPLAY & SOOPR_SOCKET)
 # ------------------------------------------------------------------------------
+[idle]
+lock_timeout_secs = 300 # 0 = Never
+
 [autostart]
 commands = [
     ["sooprtheme", "daemon", "--no-initial-sync"],
@@ -125,6 +142,7 @@ start_wallpaper awww --namespace wallpaper || start_wallpaper swww || {
 }
 exec sooprtheme wallpaper
 '''],
+    ["soopr-check-updates"],
     ["waybar"],
     ["swaync"],
     ["hypridle"],
@@ -135,20 +153,79 @@ exec sooprtheme wallpaper
 # ------------------------------------------------------------------------------
 # Window & Layer Rules
 # ------------------------------------------------------------------------------
+# The power grid reports its natural size, including any status message.
+[[window_rule]]
+match_app_id = "^soopr-power$"
+tier = "popup"
+anchor = "top-right"
+float = true
+blur = true
+rounding = 20.0
+border_color = [0.0, 0.0, 0.0, 0.0]
+
+[[window_rule]]
+match_app_id = "^soopr-launcher$"
+tier = "popup"
+float = true
+blur = false
+no_shadow = true
+rounding = 0.0
+border_color = [0.0, 0.0, 0.0, 0.0]
+
+[[window_rule]]
+match_app_id = "^soopr-monitor$"
+tier = "popup"
+float = true
+anchor = "top-left"
+blur = "live"
+size = [860, 580]
+rounding = 18.0
+border_color = [0.0, 0.0, 0.0, 0.0]
+
+[[window_rule]]
+match_app_id = "^soopr-minimized-dock$"
+tier = "popup"
+float = true
+anchor = "top-cursor"
+blur = true
+rounding = 16.0
+border_color = [0.0, 0.0, 0.0, 0.0]
+
 [[window_rule]]
 match_app_id = "^soopr-wallpaper-picker$"
+tier = "popup"
 float = true
 center = true
+blur = true
 size = [740, 480]
 rounding = 18.0
 
 [[window_rule]]
-match_app_id = "^(kitty|foot|Alacritty|org\\.wezfurlong\\.wezterm)$"
+match_app_id = '^(soopr-clock|org\.soopr\.Clock)$'
+tier = "popup"
+float = true
+anchor = "top-right"
+blur = true
+size = [356, 396]
+rounding = 20.0
+
+[[window_rule]]
+match_app_id = "^soopr-settings$"
+tier = "popup"
+float = true
+center = true
+blur = true
+size = [840, 560]
+rounding = 18.0
+
+[[window_rule]]
+match_app_id = "^(kitty|Alacritty|org\\.wezfurlong\\.wezterm)$"
 opacity = { active = 0.94, inactive = 0.88 }
 blur = "xray"
 
 [[window_rule]]
 match_app_id = "^(org\\.pulseaudio\\.pavucontrol|nm-connection-editor|blueman-manager|xdg-desktop-portal-gtk)$"
+tier = "popup"
 float = true
 center = true
 size = [860.0, 580.0]
@@ -156,33 +233,33 @@ blur = "live"
 
 [[window_rule]]
 match_title = "^(Picture-in-Picture|Open File|Save File|Save As)$"
+tier = "popup"
 float = true
 center = true
 
-# Adaptive full-width top bar: its wallpaper-driven scrim alpha can drop to 0.07, so the
-# blur mask threshold must stay below that and the bar keeps square edges.
+# Keep the mask threshold below the minimum adaptive scrim alpha (0.07).
 [[layer_rule]]
 match_namespace = "^waybar$"
 blur = "live"
 ignore_alpha = 0.02
-geometry_corner_radius = 0.0
+rounding = 12.0
 
 # SwayNC Control Center + floating notifications: transparent surface regions are masked out
 # by `ignore_alpha`, so only the rounded glassmorphic cards receive live blur.
 [[layer_rule]]
 match_namespace = "^(swaync-control-center|swaync-notification-window)$"
-blur = "live"
+blur = true
 ignore_alpha = 0.20
 geometry_corner_radius = 18.0
 
 [[layer_rule]]
-match_namespace = "^(rofi|launcher)$"
-blur = "live"
+match_namespace = "^(launcher|fuzzel)$"
+blur = true
 ignore_alpha = 0.15
 geometry_corner_radius = 16.0
 
 [[layer_rule]]
-match_namespace = "^(fuzzel|notifications|mako)$"
+match_namespace = "^(notifications|mako)$"
 blur = "live"
 ignore_alpha = 0.20
 geometry_corner_radius = 10.0
@@ -190,6 +267,21 @@ geometry_corner_radius = 10.0
 # ------------------------------------------------------------------------------
 # Keybindings — Launchers & Core Applications
 # ------------------------------------------------------------------------------
+[[bind]]
+mods = ["SUPER"]
+key = "Space"
+action = { spawn = ["soopr-launcher"] }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "e"
+action = { spawn = ["soopr-power"] }
+
+[[bind]]
+mods = []
+key = "XF86PowerOff"
+action = { spawn = ["soopr-power"] }
+
 [[bind]]
 mods = ["SUPER"]
 key = "t"
@@ -208,17 +300,17 @@ action = "spawn_terminal"
 [[bind]]
 mods = ["SUPER"]
 key = "a"
-action = { spawn = ["sh", "-c", "pkill -x rofi || pkill -x fuzzel || rofi -show drun || fuzzel"] }
+action = { spawn = ["soopr-launcher"] }
 
 [[bind]]
 mods = ["SUPER"]
 key = "d"
-action = { spawn = ["sh", "-c", "pkill -x fuzzel || pkill -x rofi || fuzzel || rofi -show drun"] }
+action = { spawn = ["soopr-launcher"] }
 
 [[bind]]
 mods = ["SUPER"]
 key = "Tab"
-action = { spawn = ["sh", "-c", "rofi -show window || fuzzel"] }
+action = { spawn = ["soopr-launcher"] }
 
 [[bind]]
 mods = ["SUPER"]
@@ -238,7 +330,7 @@ action = { spawn = ["sh", "-c", "code || codium || zeditor || kitty -e nvim"] }
 [[bind]]
 mods = ["CTRL", "SHIFT"]
 key = "Escape"
-action = { spawn = ["sh", "-c", "kitty -e btop || kitty -e htop"] }
+action = { spawn = ["soopr-monitor"] }
 
 # ------------------------------------------------------------------------------
 # Keybindings — Window & Session Management
@@ -247,6 +339,11 @@ action = { spawn = ["sh", "-c", "kitty -e btop || kitty -e htop"] }
 mods = ["SUPER"]
 key = "q"
 action = "close_active"
+
+[[bind]]
+mods = ["SUPER"]
+key = "m"
+action = { spawn = ["sooprctl", "dispatch", "minimize-focused"] }
 
 [[bind]]
 mods = ["ALT"]
@@ -304,7 +401,7 @@ action = "exit"
 [[bind]]
 mods = ["SUPER"]
 key = "v"
-action = { spawn = ["sh", "-c", "cliphist list | (rofi -dmenu -p Clipboard || fuzzel --dmenu) | cliphist decode | wl-copy"] }
+action = { spawn = ["sh", "-c", "cliphist list | (fuzzel --dmenu --prompt Clipboard) | cliphist decode | wl-copy"] }
 
 [[bind]]
 mods = ["SUPER"]
@@ -324,7 +421,7 @@ action = { spawn = ["hyprpicker", "-a"] }
 [[bind]]
 mods = ["SUPER", "SHIFT"]
 key = "t"
-action = { spawn = ["sh", "-c", "preset=$(sooprtheme presets | (rofi -dmenu -p 'soopr theme' || fuzzel --dmenu)) && [ -n \"$preset\" ] && sooprtheme set \"$preset\""] }
+action = { spawn = ["sh", "-c", "preset=$(sooprtheme presets | (fuzzel --dmenu --prompt 'soopr theme')) && [ -n \"$preset\" ] && sooprtheme set \"$preset\""] }
 
 [[bind]]
 mods = ["SUPER", "SHIFT"]
@@ -335,6 +432,11 @@ action = { spawn = ["sooprtheme", "cycle", "--wallpaper"] }
 mods = ["SUPER", "CTRL"]
 key = "w"
 action = { spawn = ["soopr-wallpaper-picker"] }
+
+[[bind]]
+mods = ["SUPER"]
+key = "comma"
+action = { spawn = ["soopr-settings"] }
 
 # ------------------------------------------------------------------------------
 # Keybindings — Directional Focus & Window Swap (Arrow Keys + Vim hjkl)

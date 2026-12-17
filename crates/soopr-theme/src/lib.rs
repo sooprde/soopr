@@ -696,23 +696,98 @@ mod tests {
     }
 
     #[test]
-    fn three_curated_clean_room_presets_and_legacy_presets_pass_all_contrast_tiers()
-    -> Result<(), ThemeError> {
+    fn forced_presets_keep_wallpaper_hue_and_frosted_contrast()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_temp_dir("forced");
+        let path = dir.join("sample.png");
+        for (name, rgb, polarity) in [
+            ("dark", [255, 224, 237], ThemePolarity::Dark),
+            ("light", [5, 24, 38], ThemePolarity::Light),
+        ] {
+            make_solid_image(80, 80, rgb).save(&path)?;
+            let policy = SemanticPalette::adaptive_policy(name).ok_or("missing policy")?;
+            let mut pal = SemanticPalette::adaptive(Some(&path), policy);
+            // Glass stays fixed even on an extreme backdrop. Frosted provides
+            // the higher contrast option on these wallpapers.
+            let glass = super::GlassTokens::glass_alpha(polarity);
+            assert!((pal.glass.cc_bg_alpha - glass).abs() < f32::EPSILON);
+            pal.set_surface_style("frosted", None);
+            assert_eq!(pal.name, name);
+            assert_eq!(pal.polarity, polarity);
+            assert_palette_passes_all_role_tiers(&pal, name);
+            let c = &pal.colors;
+            let accent = c.accent_primary;
+            let backdrop = if polarity == ThemePolarity::Dark {
+                assert!(c.bg_base.r < 64 && c.fg_primary.r > 192);
+                assert!(accent.r > accent.b && accent.b > accent.g);
+                assert!(pal.glass.cc_bg.r > pal.glass.cc_bg.g);
+                RgbColor::new(255, 255, 255)
+            } else {
+                assert!(c.bg_base.r > 192 && c.fg_primary.r < 64);
+                assert!(accent.b > accent.g && accent.g > accent.r);
+                assert!(pal.glass.cc_bg.b > pal.glass.cc_bg.r);
+                RgbColor::new(0, 0, 0)
+            };
+            let g = pal.glass;
+            let panel = g.cc_bg.composite_over_srgb(g.cc_bg_alpha, backdrop);
+            let card = g.cc_card_bg.composite_over_srgb(g.cc_card_bg_alpha, panel);
+            for bg in [c.bg_base, panel, card] {
+                assert!(wcag_contrast_ratio(c.fg_primary, bg) >= 4.5);
+            }
+            let neutral = SemanticPalette::adaptive(None, policy)
+                .colors
+                .accent_primary;
+            assert!(neutral.r <= neutral.g && neutral.g <= neutral.b);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_comfort_contrast_and_neutral_fallback() -> Result<(), Box<dyn std::error::Error>> {
+        use ::palette::{FromColor, Hsl, Srgb};
+        let dir = unique_temp_dir("adaptive");
+        let path = dir.join("test.png");
+        let fallback = SemanticPalette::adaptive(Some(&path), PolarityPolicy::Auto);
+        fs::write(&path, b"invalid image")?;
         assert_eq!(
-            SemanticPalette::curated_cycle_preset_names(),
-            &["rose-pine", "catppuccin-mocha", "catppuccin-latte"]
+            SemanticPalette::adaptive(Some(&path), PolarityPolicy::Auto),
+            fallback
         );
+        for (rgb, polarity, chromatic) in [
+            ([47, 134, 53], ThemePolarity::Dark, true),
+            ([255, 250, 0], ThemePolarity::Light, true),
+            ([248, 242, 223], ThemePolarity::Light, false),
+            ([255, 255, 255], ThemePolarity::Light, false),
+            ([8, 12, 25], ThemePolarity::Dark, false),
+        ] {
+            make_solid_image(192, 108, rgb).save(&path)?;
+            let pal = SemanticPalette::adaptive(Some(&path), PolarityPolicy::Auto);
+            assert_eq!(pal.polarity, polarity);
+            assert_palette_passes_all_role_tiers(&pal, "adaptive");
+            let c = pal.colors.accent_primary;
+            let hsl = Hsl::from_color(Srgb::new(c.r, c.g, c.b).into_format::<f32>());
+            if chromatic {
+                assert!((0.35..=0.65).contains(&hsl.saturation));
+            } else {
+                assert!(hsl.saturation < 0.30);
+                assert!(!(245.0..=320.0).contains(&hsl.hue.into_positive_degrees()));
+            }
+            if rgb == [248, 242, 223] {
+                assert!(c.r > c.b);
+            }
+            assert!(wcag_contrast_ratio(c, pal.colors.on_accent) >= 4.5);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn default_cycle_and_legacy_presets_pass_all_contrast_tiers() -> Result<(), ThemeError> {
         assert_eq!(
             SemanticPalette::builtin_preset_names(),
-            &[
-                "rose-pine",
-                "catppuccin-mocha",
-                "catppuccin-latte",
-                "tokyo-night",
-                "gruvbox-material",
-            ]
+            &["dark", "light", "catppuccin-mocha", "catppuccin-latte"]
         );
-
         for &preset_name in SemanticPalette::curated_cycle_preset_names() {
             let pal = SemanticPalette::load_preset(preset_name, &[], PolarityPolicy::Auto)?;
             assert_palette_passes_all_role_tiers(&pal, preset_name);
@@ -760,7 +835,8 @@ mod tests {
         let y_top_points: [f32; 6] = [0.00, 0.02, 0.16, 0.35, 0.65, 1.00];
 
         for &(preset_name, bar_pol_policy) in &[
-            ("rose-pine", BarPolarity::Theme),
+            ("dark", BarPolarity::Theme),
+            ("light", BarPolarity::Theme),
             ("catppuccin-mocha", BarPolarity::Theme),
             ("catppuccin-latte", BarPolarity::Theme),
             ("catppuccin-latte", BarPolarity::Dark),
@@ -803,6 +879,16 @@ mod tests {
         Ok(())
     }
 
+    const THEME_OUTPUTS: [&str; 7] = [
+        "waybar.css",
+        "swaync.css",
+        "fuzzel.ini",
+        "kitty.conf",
+        "mako.conf",
+        "gtk3.css",
+        "gtk4.css",
+    ];
+
     #[test]
     fn gtk3_and_gtk4_css_split_and_fuzzel_rrggbbaa_hex_contracts() -> Result<(), ThemeError> {
         let out_dir = unique_temp_dir("gtk34-fuzzel-contract");
@@ -810,7 +896,7 @@ mod tests {
         for &preset_name in SemanticPalette::curated_cycle_preset_names() {
             let pal = SemanticPalette::load_preset(preset_name, &[], PolarityPolicy::Auto)?;
             let files = render_templates_to_cache(&pal, None, &[], &out_dir)?;
-            assert_eq!(files.len(), 8);
+            assert_eq!(files.len(), THEME_OUTPUTS.len());
 
             let gtk3 = fs::read_to_string(out_dir.join("gtk3.css"))
                 .map_err(|e| ThemeError::Io(e.to_string()))?;
@@ -874,24 +960,24 @@ mod tests {
     }
 
     #[test]
-    fn theme_transition_mocha_to_latte_to_rose_pine_leaves_zero_residual_tokens_or_polarity_drift()
+    fn theme_transition_mocha_to_latte_to_dark_leaves_zero_residual_tokens_or_polarity_drift()
     -> Result<(), ThemeError> {
-        let out_dir = unique_temp_dir("transition-mocha-latte-rose");
+        let out_dir = unique_temp_dir("transition-mocha-latte-dark");
         // Seed a legacy monolithic `gtk.css` to ensure the transition purges it cleanly.
         fs::write(out_dir.join("gtk.css"), "/* stale legacy gtk.css */\n")
             .map_err(|e| ThemeError::Io(e.to_string()))?;
 
-        let expected_outputs = [
-            "waybar.css",
-            "swaync.css",
-            "fuzzel.ini",
-            "rofi.rasi",
-            "kitty.conf",
-            "mako.conf",
-            "gtk3.css",
-            "gtk4.css",
-        ];
-
+        let check_icons = |palette: &SemanticPalette| -> Result<(), ThemeError> {
+            let fg = palette.effective_bar_fg_rgb().hex();
+            for name in ["minimized", "ws-tiling", "ws-floating"] {
+                let svg = fs::read_to_string(out_dir.join(format!("icons/{name}.svg")))
+                    .map_err(|e| ThemeError::Io(e.to_string()))?;
+                assert!(svg.starts_with("<svg ") && svg.trim_end().ends_with("</svg>"));
+                assert!(svg.contains(&format!(r#"viewBox="0 0 24 24" fill="none" stroke="{fg}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round""#)));
+                assert!(svg.contains("<path ") || svg.contains("<rect "));
+            }
+            Ok(())
+        };
         // Stage 1: `catppuccin-mocha` (Dark)
         let mocha = SemanticPalette::load_preset("catppuccin-mocha", &[], PolarityPolicy::Auto)?;
         assert_eq!(mocha.polarity, ThemePolarity::Dark);
@@ -901,7 +987,8 @@ mod tests {
         assert!(dconf_mocha.contains("gtk-theme='adw-gtk3-dark'\n"));
         assert!(dconf_mocha.contains("icon-theme='Papirus-Dark'\n"));
         let files_mocha = render_templates_to_cache(&mocha, None, &[], &out_dir)?;
-        assert_eq!(files_mocha.len(), 8);
+        assert_eq!(files_mocha.len(), THEME_OUTPUTS.len());
+        check_icons(&mocha)?;
         assert!(!out_dir.join("gtk.css").exists());
 
         // Stage 2: Transition `catppuccin-mocha` -> `catppuccin-latte` (Light)
@@ -916,8 +1003,9 @@ mod tests {
         assert!(!dconf_latte.contains("adw-gtk3-dark"));
 
         let files_latte = render_templates_to_cache(&latte, None, &[], &out_dir)?;
-        assert_eq!(files_latte.len(), 8);
-        for fname in expected_outputs {
+        assert_eq!(files_latte.len(), THEME_OUTPUTS.len());
+        check_icons(&latte)?;
+        for fname in THEME_OUTPUTS {
             let content = fs::read_to_string(out_dir.join(fname))
                 .map_err(|e| ThemeError::Io(e.to_string()))?;
             for mocha_token in ["1e1e2e", "cba6f7", "181825", "cdd6f4"] {
@@ -945,32 +1033,38 @@ mod tests {
         assert!(dark_bar_waybar.contains("@define-color bar_bg_base #11111b;"));
         assert!(dark_bar_waybar.contains("@define-color bar_fg #f5f6fa;"));
 
-        // Stage 3: Transition `catppuccin-latte` -> `rose-pine` (Dark)
-        let rose = SemanticPalette::load_preset("rose-pine", &[], PolarityPolicy::Auto)?;
-        assert_eq!(rose.polarity, ThemePolarity::Dark);
-        assert!(rose.to_gpu_uniforms().is_dark);
-        let dconf_rose = build_dconf_interface_payload(&rose);
-        assert!(dconf_rose.contains("color-scheme='prefer-dark'\n"));
-        assert!(dconf_rose.contains("gtk-theme='adw-gtk3-dark'\n"));
-        assert!(dconf_rose.contains("icon-theme='Papirus-Dark'\n"));
-        assert!(!dconf_rose.contains("prefer-light"));
+        // Stage 3: Transition `catppuccin-latte` -> `dark` (Dark)
+        let dark = SemanticPalette::load_preset("dark", &[], PolarityPolicy::Auto)?;
+        assert_eq!(dark.polarity, ThemePolarity::Dark);
+        assert!(dark.to_gpu_uniforms().is_dark);
+        let dconf_dark = build_dconf_interface_payload(&dark);
+        assert!(dconf_dark.contains("color-scheme='prefer-dark'\n"));
+        assert!(dconf_dark.contains("gtk-theme='adw-gtk3-dark'\n"));
+        assert!(dconf_dark.contains("icon-theme='Papirus-Dark'\n"));
+        assert!(!dconf_dark.contains("prefer-light"));
 
-        let files_rose = render_templates_to_cache(&rose, None, &[], &out_dir)?;
-        assert_eq!(files_rose.len(), 8);
-        for fname in expected_outputs {
+        let files_dark = render_templates_to_cache(&dark, None, &[], &out_dir)?;
+        assert_eq!(files_dark.len(), THEME_OUTPUTS.len());
+        for fname in THEME_OUTPUTS {
             let content = fs::read_to_string(out_dir.join(fname))
                 .map_err(|e| ThemeError::Io(e.to_string()))?;
             for stale_token in ["eff1f5", "8839ef", "dce0e8", "4c4f69", "1e1e2e", "cba6f7"] {
                 assert!(
                     !content.to_ascii_lowercase().contains(stale_token),
-                    "residual token `{stale_token}` leaked into `{fname}` after switching to rose-pine"
+                    "residual token `{stale_token}` leaked into `{fname}` after switching to dark"
                 );
             }
         }
-        let rose_gtk3 = fs::read_to_string(out_dir.join("gtk3.css"))
+        let dark_gtk3 = fs::read_to_string(out_dir.join("gtk3.css"))
             .map_err(|e| ThemeError::Io(e.to_string()))?;
-        assert!(rose_gtk3.contains("@define-color window_bg_color #191724;"));
-        assert!(rose_gtk3.contains("@define-color accent_bg_color #c4a7e7;"));
+        assert!(dark_gtk3.contains(&format!(
+            "@define-color window_bg_color {};",
+            dark.colors.bg_base.hex()
+        )));
+        assert!(dark_gtk3.contains(&format!(
+            "@define-color accent_bg_color {};",
+            dark.colors.accent_primary.hex()
+        )));
 
         // Ensure zero `.tmp.` staging files remain in the cache output directory.
         for entry in fs::read_dir(&out_dir)
@@ -1041,17 +1135,10 @@ mod tests {
 
         let out_dir = unique_temp_dir("rendered-theme");
         let files = render_templates_to_cache(&pal, None, &[], &out_dir)?;
-        assert_eq!(files.len(), 8);
-        for expected in [
-            "waybar.css",
-            "swaync.css",
-            "fuzzel.ini",
-            "rofi.rasi",
-            "kitty.conf",
-            "mako.conf",
-            "gtk3.css",
-            "gtk4.css",
-        ] {
+        assert_eq!(files.len(), THEME_OUTPUTS.len());
+        assert!(!out_dir.join("rofi.rasi").exists());
+        assert!(!out_dir.join("foot.ini").exists());
+        for expected in THEME_OUTPUTS {
             let p = out_dir.join(expected);
             assert!(p.is_file(), "missing rendered file `{}`", p.display());
             let body = fs::read_to_string(&p).map_err(|e| ThemeError::Io(e.to_string()))?;
@@ -1162,12 +1249,10 @@ mod tests {
         );
 
         // 3. Static TOML presets get polarity-aware defaults (`0.24` Dark, `0.82` Light):
-        let rose_preset = SemanticPalette::load_preset("rose-pine", &[], PolarityPolicy::Auto)?;
         let dark_preset =
             SemanticPalette::load_preset("catppuccin-mocha", &[], PolarityPolicy::Auto)?;
         let light_preset =
             SemanticPalette::load_preset("catppuccin-latte", &[], PolarityPolicy::Auto)?;
-        assert!((rose_preset.bar_bg_alpha - 0.24).abs() < 1e-5);
         assert!((dark_preset.bar_bg_alpha - 0.24).abs() < 1e-5);
         assert!((light_preset.bar_bg_alpha - 0.82).abs() < 1e-5);
 
@@ -1394,7 +1479,7 @@ mod tests {
             argv.first(),
             Some(&std::ffi::OsStr::new("img").to_os_string())
         );
-        assert_eq!(sep, 7);
+        assert_eq!(sep, 5);
         assert!(
             argv.get(1..sep)
                 .unwrap_or_default()
@@ -1420,7 +1505,13 @@ mod tests {
         let swww_sep = swww.iter().position(|a| a == "--").unwrap_or_default();
         assert_eq!(swww.last(), Some(&hostile.as_os_str().to_os_string()));
         assert_eq!(swww.len(), swww_sep + 2);
-        assert_eq!(swww_sep, 5);
+        assert_eq!(swww_sep, 3);
+        for args in [&argv, &swww] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--transition-type", "none"])
+            );
+        }
         assert_eq!(argv.get(2).and_then(|s| s.to_str()), Some("wallpaper"));
         assert!(!swww.iter().any(|a| a == "--namespace"));
     }

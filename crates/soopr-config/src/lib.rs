@@ -43,6 +43,27 @@ mod tests {
         parse_and_validate_str, set_dotted_key_preserving_format,
     };
 
+    #[test]
+    fn preset_defaults_and_legacy_aliases() -> Result<(), toml::de::Error> {
+        let defaults = super::ThemeConfig::default();
+        assert_eq!(defaults.preset, "dark");
+        assert_eq!(
+            defaults.presets,
+            ["dark", "light", "catppuccin-mocha", "catppuccin-latte"]
+        );
+        for alias in ["adaptive", "rose-pine"] {
+            let config: super::SooprConfig = toml::from_str(&format!(
+                "[theme]\npreset = '{alias}'\npresets = ['adaptive', 'rose-pine', 'catppuccin-mocha', 'catppuccin-latte']"
+            ))?;
+            assert_eq!(config.theme, defaults);
+        }
+        let custom: super::ThemeConfig =
+            toml::from_str("preset = 'light'\npresets = ['custom', 'rose-pine', 'adaptive']")?;
+        assert_eq!(custom.preset, "light");
+        assert_eq!(custom.presets, ["custom", "dark"]);
+        Ok(())
+    }
+
     fn unique_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -134,7 +155,7 @@ size = [820, 560]
 blur = "live"
 
 [[window_rule]]
-match_app_id = "^(kitty|foot)$"
+match_app_id = "^kitty$"
 opacity = { active = 0.92, inactive = 0.86 }
 blur = "xray"
 
@@ -460,7 +481,6 @@ passes = -10
                 "waybar",
                 "swaync-control-center",
                 "swaync-notification-window",
-                "rofi",
                 "launcher",
             ] {
                 assert!(
@@ -474,7 +494,8 @@ passes = -10
             assert_eq!(
                 validated.config.theme.presets,
                 vec![
-                    String::from("rose-pine"),
+                    String::from("dark"),
+                    String::from("light"),
                     String::from("catppuccin-mocha"),
                     String::from("catppuccin-latte"),
                 ]
@@ -502,7 +523,7 @@ passes = -10
         let first = bootstrap_user_config_dir(&tmp, BootstrapOptions::default());
         assert!(first.is_ok(), "first bootstrap failed: {first:?}");
         if let Ok(rep) = first {
-            assert_eq!(rep.created_files.len(), 12);
+            assert_eq!(rep.created_files.len(), 11);
             assert!(rep.skipped_existing.is_empty());
         }
 
@@ -526,7 +547,7 @@ passes = -10
         assert!(second.is_ok());
         if let Ok(rep2) = second {
             assert!(rep2.created_files.is_empty());
-            assert_eq!(rep2.skipped_existing.len(), 12);
+            assert_eq!(rep2.skipped_existing.len(), 11);
         }
         assert_eq!(
             fs::read_to_string(&waybar_css).ok().as_deref(),

@@ -1,4 +1,8 @@
 /* Generated atomically by sooprtheme for GTK 4 and libadwaita 1.6+ */
+@define-color soopr_panel_bg {{ cc_bg }};
+@define-color soopr_card_bg {{ cc_card_bg }};
+@define-color soopr_panel_border {{ cc_border | alpha(cc_border_alpha) }};
+@define-color accent {{ colors.accent_primary.hex }};
 @define-color accent_color {{ colors.accent_primary.hex }};
 @define-color accent_bg_color {{ colors.accent_primary.hex }};
 @define-color accent_fg_color {{ colors.on_accent.hex }};
@@ -38,3 +42,72 @@
     --card-bg-color: @card_bg_color;
     --popover-bg-color: @popover_bg_color;
 }
+
+tooltip,
+tooltip.background {
+    background: @soopr_panel_bg;
+    color: @window_fg_color;
+    border: 1px solid @soopr_panel_border;
+    border-radius: 10px;
+    padding: 6px 10px;
+    box-shadow: none;
+}
+
+tooltip label {
+    background: transparent;
+    color: @window_fg_color;
+    font-family: "Inter", sans-serif;
+    font-size: 11px;
+    text-shadow: none;
+    padding: 0;
+}
+
+popover, dropdown popover, dropdown popover scrolledwindow,
+dropdown popover listview, dropdown popover listview row {
+    background: transparent;
+    color: @window_fg_color;
+}
+popover > contents, popover arrow {
+    background: mix(@window_bg_color, @soopr_panel_bg, .34);
+    color: @window_fg_color;
+    border: 1px solid @soopr_panel_border;
+}
+popover > contents {
+    border-radius: 14px;
+    box-shadow: 0 6px 20px alpha(black, .20);
+    padding: 6px;
+}
+dropdown popover listview row {
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+popover button, popover modelbutton {
+    color: @window_fg_color;
+    background: transparent;
+    border: none;
+    border-radius: 9px;
+    padding: 7px 10px;
+    box-shadow: none;
+    text-shadow: none;
+    transition: background-color 140ms ease-out;
+}
+popover button:hover, popover button:focus-visible,
+popover modelbutton:hover, popover modelbutton:focus-visible {
+    background: alpha(@window_fg_color, .12);
+}
+popover button:active, popover modelbutton:active { background: alpha(@accent_bg_color, .24); }
+popover button label, popover modelbutton label { color: inherit; }
+popover separator { background: @soopr_panel_border; min-height: 1px; }
+dropdown popover listview row:hover { background: alpha(@accent, .16); }
+dropdown popover listview row:selected { background: alpha(@accent, .30); }
+popover entry, popover search, popover searchentry, .settings passwordentry {
+    background: alpha(@window_fg_color, .08);
+    color: @window_fg_color;
+    border: 1px solid @soopr_panel_border;
+    border-radius: 10px;
+    padding: 6px 9px;
+    box-shadow: none;
+}
+popover entry:focus-within, popover search:focus-within,
+.settings passwordentry:focus-within { border-color: @accent; }
+popover text, popover search > text { background: transparent; color: @window_fg_color; }

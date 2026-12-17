@@ -47,6 +47,17 @@ pub fn clamp_blur_passes(cfg_passes: u32, phys_w: i32, phys_h: i32) -> (u8, u8) 
     (clamped, fbo_depth)
 }
 
+/// Match the CSS radius in device pixels, including fractional scales and short layers.
+pub(super) fn layer_radius_phys(
+    logical: f64,
+    scale: f64,
+    size: smithay::utils::Size<i32, Physical>,
+) -> f32 {
+    (logical * scale)
+        .max(0.)
+        .min(f64::from(size.w.min(size.h).max(0)) * 0.5) as f32
+}
+
 /// Computes the explicit physical damage expansion radius `R_phys` mitigating `Smithay#1363`
 /// (`02_WM_SPEC.md` §2.3D line 338).
 #[must_use]
@@ -396,6 +407,8 @@ impl PyramidGpuHandles {
 
 #[derive(Debug, Default)]
 pub struct OutputBlurState {
+    pub launcher: crate::state::Reveal,
+    pub launcher_ids: CachedBlurElementIds,
     pub pyramid: Option<Arc<PyramidGpuHandles>>,
     pub full_damage_pending: bool,
     pub xray_dirty: bool,
@@ -1464,6 +1477,7 @@ where
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct LiveParameters {
+    clip: Rectangle<i32, Physical>,
     geometry: Rectangle<i32, Physical>,
     radius_bits: u32,
     mask_commit: Option<CommitCounter>,
@@ -1537,10 +1551,12 @@ impl CachedBlurElementIds {
         radius_bits: u32,
         mask_commit: Option<CommitCounter>,
         geometry: Rectangle<i32, Physical>,
+        clip: Rectangle<i32, Physical>,
         cfg: &BlurConfig,
     ) -> (Id, CommitCounter) {
         let id = self.live_id(index);
         let parameters = LiveParameters {
+            clip,
             geometry,
             radius_bits,
             mask_commit,
@@ -1588,6 +1604,19 @@ mod tests {
         AnimatedWallpaperDetector, XrayRebuildPolicy, clamp_blur_passes,
         compute_blur_expand_radius_phys, outset_rect_clamped,
     };
+
+    #[test]
+    fn waybar_mask_scales_and_fits_layer() {
+        // Popup and capsule must sample identical masks at rest and scale with the spring.
+        for factor in [0.16, 0.18, 0.26, 0.28, 1., 1.012] {
+            assert_eq!(
+                super::layer_radius_phys(12. * factor, 1.5, (235, 41).into()),
+                (18. * factor) as f32
+            );
+        }
+        assert_eq!(super::layer_radius_phys(12., 1.5, (1500, 41).into()), 18.);
+        assert_eq!(super::layer_radius_phys(24., 1., (1200, 26).into()), 13.);
+    }
 
     #[test]
     fn repeated_partial_redraws_reuse_only_their_own_layer()

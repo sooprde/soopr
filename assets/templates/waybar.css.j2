@@ -23,9 +23,9 @@
 @define-color error_text {{ colors.error_text.hex }};
 @define-color status_info {{ colors.status_info.hex }};
 
-/* Bidirectional sRGB adaptive top-bar scrim & crisp typography (bar_bg_alpha = {{ bar_bg_alpha }}) */
+/* Wallpaper-aware color and the selected surface opacity. */
 @define-color bar_bg_base {{ bar_bg_base.hex }};
-@define-color bar_bg {{ bar_bg }};
+@define-color bar_bg {{ bar_bg_base | alpha(waybar_opacity) }};
 @define-color bar_fg {{ bar_fg.hex }};
 {% if is_light %}
 @define-color bar_fg_dim {{ bar_fg | alpha(0.72) }};
@@ -37,7 +37,25 @@
 @define-color bar_border {{ bar_fg | alpha(0.12) }};
 {% endif %}
 
-window#waybar {
-    background-color: @bar_bg;
+#custom-power:hover {
+    background-color: alpha(@status_error, 0.20);
+}
+
+window#waybar,
+tooltip,
+tooltip.background {
+    background: @bar_bg;
     color: @bar_fg;
+    border: none;
+    border-radius: 12px;
+    box-shadow: none;
+}
+
+tooltip > box,
+tooltip box,
+tooltip label,
+tooltip decoration {
+    background-color: transparent;
+    background: transparent;
+    box-shadow: none;
 }

@@ -3,7 +3,7 @@ use std::{
     collections::VecDeque,
     fs,
     io::{self, Read, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     rc::Rc,
@@ -38,7 +38,7 @@ use soopr_core::{
 use soopr_ipc::{
     Action, DpmsAction, Event, IpcDirection, LayerInfo, LayerInteractivityInfo, LayerLevelInfo,
     MAX_REQUEST_LINE_BYTES, OutputInfo, RectInfo, Reply, Request, Response, WindowInfo,
-    WindowModeInfo, WorkspaceInfo, encode_ndjson_line,
+    WindowModeInfo, WorkspaceInfo, WorkspaceModeInfo, WorkspaceModes, encode_ndjson_line,
 };
 
 use crate::{
@@ -65,6 +65,69 @@ pub const SMITHAY_PINNED_REV: &str = "840be4e6db402d2c3d92e624955e805a68604454";
 /// enforce the exact userspace `MAX_QUEUED_EVENTS` (`256`) ring quota across all Linux sysctl configs,
 /// while healthy streaming clients continue receiving `1 MiB`+ bursts via `calloop` `EPOLLOUT`.
 const KERNEL_SOCKET_SNDBUF_BYTES: usize = 4_096;
+
+fn signal_caught(status: &str, sig: i32) -> bool {
+    if !(1..=64).contains(&sig) {
+        return false;
+    }
+    let bit = 1u64 << (sig - 1);
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigCgt:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        .is_some_and(|mask| mask & bit != 0)
+}
+
+fn notify_waybar(display: &str, modes: bool, minimized: bool) {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return;
+    };
+    let uid = rustix::process::getuid().as_raw();
+    let display = format!("WAYLAND_DISPLAY={display}");
+    for entry in processes.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .and_then(Pid::from_raw)
+        else {
+            continue;
+        };
+        let dir = entry.path();
+        if !entry.metadata().is_ok_and(|meta| meta.uid() == uid)
+            || !fs::read(dir.join("comm")).is_ok_and(|name| name == b"waybar\n")
+        {
+            continue;
+        }
+        // A manually started bar may have a different session ID. Match our
+        // Wayland display and pin the process before checking its handlers.
+        let Ok(fd) = pidfd_open(pid, PidfdFlags::empty()) else {
+            continue;
+        };
+        if !fs::read(dir.join("environ"))
+            .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == display.as_bytes()))
+        {
+            continue;
+        }
+        for (dirty, offset) in [(modes, 8), (minimized, 9)] {
+            if !dirty {
+                continue;
+            }
+            let sig = libc::SIGRTMIN() + offset;
+            // An unhandled real-time signal terminates Waybar during startup/reload.
+            if let Ok(status) = fs::read_to_string(dir.join("status"))
+                && status.lines().any(|line| line == "Name:\twaybar")
+                && signal_caught(&status, sig)
+            {
+                // SAFETY: these are valid Linux real-time signals.
+                let signal = unsafe { Signal::from_raw_unchecked(sig) };
+                let _ = pidfd_send_signal(&fd, signal);
+            }
+        }
+    }
+}
 
 new_key_type! {
     /// Generational key for connected IPC client sockets.
@@ -159,6 +222,7 @@ struct IpcClient {
 pub struct PendingIpcEvents {
     pub outputs_dirty: bool,
     pub workspaces_dirty: bool,
+    pub minimized_dirty: bool,
     pub activated_workspace: Option<(u64, String, String, bool)>,
     pub windows_full_dirty: bool,
     pub changed_windows: IndexSet<WindowId>,
@@ -763,7 +827,28 @@ impl State {
             }),
             Request::Outputs => Ok(Response::Outputs(self.build_ipc_outputs())),
             Request::Workspaces => Ok(Response::Workspaces(self.build_ipc_workspaces())),
+            Request::WorkspaceModes => Ok(Response::WorkspaceModes(self.build_workspace_modes())),
             Request::Windows => Ok(Response::Windows(self.build_ipc_windows())),
+            Request::Minimized => Ok(Response::Minimized(
+                self.core
+                    .minimized
+                    .keys()
+                    .rev()
+                    .filter_map(|&id| {
+                        let win = self.core.windows.get(id)?;
+                        Some(soopr_ipc::MinimizedWindow {
+                            id: id.data().as_ffi(),
+                            app_id: win.app_id.clone(),
+                            title: win.title.clone(),
+                            tier: match win.tier {
+                                soopr_config::schema::WindowTier::Workspace => "workspace",
+                                soopr_config::schema::WindowTier::Popup => "popup",
+                            }
+                            .into(),
+                        })
+                    })
+                    .collect(),
+            )),
             Request::ActiveWindow => Ok(Response::ActiveWindow(self.build_ipc_active_window())),
             Request::Layers => Ok(Response::Layers(self.build_ipc_layers())),
             Request::Dispatch(action) => {
@@ -855,24 +940,7 @@ impl State {
                     }
                 }
                 self.core.active_theme = theme;
-                match &mut self.backend {
-                    Backend::Winit(wb) => {
-                        wb.full_redraw = 4;
-                    }
-                    Backend::Tty(_) => {
-                        for (_, out_rt) in &mut self.core.outputs {
-                            out_rt.damage_tracker =
-                                smithay::backend::renderer::damage::OutputDamageTracker::from_output(
-                                    &out_rt.output,
-                                );
-                        }
-                    }
-                    #[cfg(test)]
-                    Backend::Headless => {}
-                }
-                for out_rt in self.core.outputs.values_mut() {
-                    out_rt.blur_state.mark_xray_dirty();
-                }
+                self.mark_full_redraw();
                 self.core.ipc.mark_theme_changed();
                 self.sync_layout_and_focus();
                 Ok(Response::Handled)
@@ -895,6 +963,9 @@ impl State {
                 let win_id = self
                     .find_window_by_raw_id(id)
                     .ok_or_else(|| format!("no mapped window with id {id}"))?;
+                if self.core.minimized.contains_key(&win_id) {
+                    return self.restore_minimized(win_id);
+                }
                 self.core.focused_on_demand_layer = None;
                 if let Some(ws_id) = self.core.layout.window_workspace(&win_id)
                     && let Some(ws) = self.core.layout.workspaces.get(ws_id)
@@ -938,6 +1009,25 @@ impl State {
                 self.sync_layout_and_focus();
                 Ok(())
             }
+            Action::MinimizeFocused => {
+                let id = self.core.focused_window.ok_or("no focused window")?;
+                self.minimize_window(id)
+            }
+            Action::RestoreMinimized { id } => {
+                let window = self.minimized_id(id)?;
+                self.restore_minimized(window)
+            }
+            Action::CloseMinimized { id } => {
+                let window = self.minimized_id(Some(id))?;
+                self.core
+                    .windows
+                    .get(window)
+                    .ok_or("window no longer exists")?
+                    .toplevel
+                    .send_close();
+                // Keep it on the shelf until the client actually unmaps or closes.
+                Ok(())
+            }
             Action::CloseActive => {
                 if let Some(win_id) = self.core.focused_window
                     && let Some(win) = self.core.windows.get(win_id)
@@ -956,23 +1046,33 @@ impl State {
                 Ok(())
             }
             Action::ToggleFloating => {
-                if let Some(win_id) = self.core.focused_window {
-                    self.core.layout.apply(LayoutOp::SetMode {
-                        window: win_id,
-                        mode: TargetMode::ToggleFloating,
-                    });
-                    self.sync_layout_and_focus();
+                if let Some(id) = self.core.focused_window {
+                    self.toggle_window_floating(id);
                 }
                 Ok(())
             }
             Action::ToggleFullscreen => {
-                if let Some(win_id) = self.core.focused_window {
+                if let Some(win_id) = self
+                    .core
+                    .focused_window
+                    .filter(|&id| self.core.is_workspace_window(id))
+                {
                     self.core.layout.apply(LayoutOp::SetMode {
                         window: win_id,
                         mode: TargetMode::ToggleFullscreen,
                     });
                     self.sync_layout_and_focus();
                 }
+                Ok(())
+            }
+            Action::ToggleWorkspaceMode => {
+                let id = self.core.resolve_workspace_id(None)?;
+                self.set_workspace_mode(id, Some(self.core.workspace_mode(id).toggled()));
+                Ok(())
+            }
+            Action::SetWorkspaceMode { id, mode } => {
+                let id = self.core.resolve_workspace_id(id)?;
+                self.set_workspace_mode(id, mode);
                 Ok(())
             }
             Action::Workspace { index } => {
@@ -1062,6 +1162,29 @@ impl State {
         }
     }
 
+    fn minimized_id(&self, raw: Option<u64>) -> Result<WindowId, String> {
+        self.core
+            .minimized
+            .keys()
+            .rev()
+            .find(|id| raw.is_none_or(|value| value == id.data().as_ffi()))
+            .copied()
+            .ok_or_else(|| "no matching minimized window".into())
+    }
+
+    fn refresh_waybar(&self, modes: bool, minimized: bool) {
+        if cfg!(test) || self.core.ipc.socket_path.as_os_str().is_empty() {
+            return;
+        }
+        let display = self.core.wayland_socket_name.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("waybar-refresh".into())
+            .spawn(move || notify_waybar(&display, modes, minimized))
+        {
+            tracing::warn!(%error, "Could not refresh Waybar");
+        }
+    }
+
     fn find_window_by_raw_id(&self, raw_id: u64) -> Option<WindowId> {
         self.core
             .windows
@@ -1074,6 +1197,21 @@ impl State {
     /// subscribers are connected.
     pub fn flush_coalesced_ipc_events(&mut self) {
         let current_focus_raw = self.core.focused_window.map(|id| id.data().as_ffi());
+
+        // Coalesce mode changes, workspace switches and focus crossing outputs, even
+        // when no client is subscribed to the event stream.
+        let active = self.core.active_workspace_id();
+        let modes = &mut self.core.workspace_modes;
+        let mode_dirty = modes.refresh_pending || modes.last_active != active;
+        if mode_dirty {
+            modes.refresh_pending = false;
+            modes.last_active = active;
+            self.core.ipc.mark_workspaces_dirty();
+        }
+        let minimized_dirty = std::mem::take(&mut self.core.ipc.pending.minimized_dirty);
+        if mode_dirty || minimized_dirty {
+            self.refresh_waybar(mode_dirty, minimized_dirty);
+        }
 
         // Detect active workspace changes across monitors cleanly at end of tick.
         let mut ws_switch_to_emit: Option<(u64, String, String, bool)> = None;
@@ -1256,6 +1394,46 @@ impl State {
         }
 
         list
+    }
+
+    fn build_workspace_modes(&self) -> WorkspaceModes {
+        let core = &self.core;
+        let active = core.active_workspace_id();
+        let workspaces = core
+            .layout
+            .numbered_workspaces
+            .values()
+            .chain(core.layout.special_workspaces.values())
+            .filter_map(|&id| {
+                let ws = core.layout.workspaces.get(id)?;
+                let mut workspace_windows = 0;
+                let mut popup_windows = 0;
+                for window in ws
+                    .elements
+                    .keys()
+                    .filter_map(|wid| core.windows.get(*wid))
+                    .filter(|w| w.is_mapped)
+                {
+                    match window.tier {
+                        soopr_config::schema::WindowTier::Workspace => workspace_windows += 1,
+                        soopr_config::schema::WindowTier::Popup => popup_windows += 1,
+                    }
+                }
+                Some(WorkspaceModeInfo {
+                    id: id.data().as_ffi(),
+                    name: workspace_display_name(&ws.kind),
+                    active: Some(id) == active,
+                    effective_mode: core.workspace_mode(id),
+                    mode_override: core.workspace_override(id),
+                    workspace_windows,
+                    popup_windows,
+                })
+            })
+            .collect();
+        WorkspaceModes {
+            default_mode: core.default_workspace_mode(),
+            workspaces,
+        }
     }
 
     #[must_use]
@@ -1513,6 +1691,29 @@ mod tests {
     use super::{IpcClient, IpcServerState, MAX_CONCURRENT_IPC_CLIENTS, MAX_QUEUED_EVENTS};
     use crate::state::State;
 
+    #[test]
+    fn waybar_requires_a_handler_for_each_realtime_signal() {
+        let mode = libc::SIGRTMIN() + 8;
+        let minimized = libc::SIGRTMIN() + 9;
+        for (sig, other) in [(mode, minimized), (minimized, mode)] {
+            let bit = 1u64 << (sig - 1);
+            for invalid in [
+                "",
+                "SigCgt: 0",
+                "SigCgt: invalid",
+                "SigIgn: ffffffffffffffff",
+            ] {
+                assert!(!super::signal_caught(invalid, sig));
+            }
+            let status = format!("Name:\twaybar\nSigCgt:\t{bit:016x}\n");
+            assert!(super::signal_caught(&status, sig));
+            assert!(!super::signal_caught(&status, other));
+        }
+        for invalid in [-1, 0, 65] {
+            assert!(!super::signal_caught("SigCgt: ffffffffffffffff", invalid));
+        }
+    }
+
     fn temp_sock_path(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1522,6 +1723,476 @@ mod tests {
             "soopr-ipc-test-{tag}-{}-{nanos}.sock",
             std::process::id()
         ))
+    }
+
+    /// Check layout configures and Smithay's set_minimized callback over a Wayland socket.
+    #[test]
+    fn xdg_and_ipc_share_minimized_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
+        use slotmap::{Key, SlotMap};
+        use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
+        use soopr_core::{
+            geometry::{LogicalRect, OutputScale},
+            id::OutputId,
+            layout::{ElementInfo, LayoutOp},
+        };
+        use soopr_ipc::Action;
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            sync::Arc,
+        };
+
+        fn send(
+            socket: &mut UnixStream,
+            object: u32,
+            opcode: u32,
+            args: &[u32],
+        ) -> std::io::Result<()> {
+            let header = ((8 + args.len() as u32 * 4) << 16) | opcode;
+            for word in [object, header].iter().chain(args) {
+                socket.write_all(&word.to_ne_bytes())?;
+            }
+            Ok(())
+        }
+        fn word(stream: &mut impl Read) -> std::io::Result<u32> {
+            let mut bytes = [0; 4];
+            stream.read_exact(&mut bytes)?;
+            Ok(u32::from_ne_bytes(bytes))
+        }
+        fn event(socket: &mut UnixStream) -> std::io::Result<(u32, u32, Vec<u8>)> {
+            let object = word(socket)?;
+            let header = word(socket)?;
+            let mut payload = vec![0; ((header >> 16).saturating_sub(8)) as usize];
+            socket.read_exact(&mut payload)?;
+            Ok((object, header & 0xffff, payload))
+        }
+        let (_events, mut display, mut state) = State::new_headless_for_test()?;
+        let output = SlotMap::<OutputId, ()>::with_key().insert(());
+        state.core.layout.apply(LayoutOp::AddOutput {
+            id: output,
+            logical_rect: LogicalRect::new(0., 0., 1000., 720.),
+            scale: OutputScale::new(1.),
+        });
+        let (mut socket, server) = UnixStream::pair()?;
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+        let _client = display
+            .handle()
+            .insert_client(server, Arc::new(crate::state::ClientState::default()))?;
+        send(&mut socket, 1, 1, &[2])?; // wl_display.get_registry
+        display.dispatch_clients(&mut state)?;
+        display.flush_clients()?;
+        let mut bound = 0;
+        while bound < 2 {
+            let (object, _, payload) = event(&mut socket)?;
+            if object != 2 {
+                continue;
+            }
+            let mut fields = payload.as_slice();
+            let name = word(&mut fields)?;
+            let len = word(&mut fields)?;
+            let interface = fields.get(..len as usize).ok_or("malformed global")?;
+            let id = match interface {
+                b"wl_compositor\0" => 3,
+                b"xdg_wm_base\0" => 4,
+                _ => continue,
+            };
+            let mut args = vec![name, len];
+            for &chunk in fields
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(len.div_ceil(4) as usize)
+            {
+                args.push(u32::from_ne_bytes(chunk));
+            }
+            args.extend([1, id]);
+            send(&mut socket, 2, 0, &args)?; // wl_registry.bind
+            bound += 1;
+        }
+        send(&mut socket, 3, 0, &[5])?; // wl_compositor.create_surface
+        send(&mut socket, 4, 2, &[6, 5])?; // xdg_wm_base.get_xdg_surface
+        send(&mut socket, 6, 1, &[7])?; // xdg_surface.get_toplevel
+        send(&mut socket, 5, 6, &[])?; // initial wl_surface.commit
+        display.dispatch_clients(&mut state)?;
+        // Supply the mapped layout entry without allocating a client GPU buffer.
+        let (id, win) = state
+            .core
+            .windows
+            .iter_mut()
+            .next()
+            .ok_or("missing toplevel")?;
+        win.is_mapped = true;
+        win.decoration = Some(DecorationMode::ServerSide);
+        win.app_id = "kitty".into();
+        win.title = "Shell".into();
+        state.core.layout.apply(LayoutOp::InsertTiled {
+            window: id,
+            info: ElementInfo::default(),
+            target_ws: None,
+        });
+        state.sync_layout_and_focus();
+        let raw = id.data().as_ffi();
+        // Exercise the actual layout sync with a mapped xdg_toplevel.
+        let active = state.core.resolve_workspace_id(None)?;
+        let cascade = state.core.cascade_rect(active, 0).ok_or("missing area")?;
+        state.execute_ipc_request(Request::Dispatch(Action::ToggleWorkspaceMode))?;
+        let floating = state
+            .core
+            .windows
+            .get(id)
+            .ok_or("missing floating window")?;
+        assert_eq!(floating.mode, crate::state::WindowMode::Floating);
+        assert!((floating.render_rect.width - cascade.width).abs() <= 1.);
+        let floating_size = (
+            floating.render_rect.width.round() as i32,
+            floating.render_rect.height.round() as i32 - crate::state::HEADER_HEIGHT,
+        );
+        state.execute_ipc_request(Request::Dispatch(Action::ToggleWorkspaceMode))?;
+        let tiled = state.core.windows.get(id).ok_or("missing tiled window")?;
+        assert_eq!(tiled.mode, crate::state::WindowMode::Tiled);
+        assert!(tiled.saved_floating_rect.is_some());
+        assert!(tiled.render_rect.width > cascade.width);
+        let tiled_size = (
+            tiled.render_rect.width.round() as i32,
+            tiled.render_rect.height.round() as i32,
+        );
+        // wl_display.sync bounds the configure events for these two transitions.
+        send(&mut socket, 1, 0, &[8])?;
+        display.dispatch_clients(&mut state)?;
+        display.flush_clients()?;
+        let mut sizes = Vec::new();
+        loop {
+            let (object, opcode, data) = event(&mut socket)?;
+            if object == 8 {
+                break;
+            }
+            if object == 7 && opcode == 0 {
+                let mut data = data.as_slice();
+                sizes.push((word(&mut data)? as i32, word(&mut data)? as i32));
+            }
+        }
+        assert!(sizes.ends_with(&[floating_size, tiled_size]), "{sizes:?}");
+        send(&mut socket, 7, 13, &[])?; // xdg_toplevel.set_minimized
+        display.dispatch_clients(&mut state)?;
+        let Response::Minimized(items) = state.execute_ipc_request(Request::Minimized)? else {
+            return Err("invalid minimized response".into());
+        };
+        assert_eq!(
+            serde_json::to_value(items)?,
+            serde_json::json!([
+                {"id": raw, "app_id": "kitty", "title": "Shell", "tier": "workspace"}
+            ])
+        );
+        assert!(state.core.ipc.pending.minimized_dirty);
+        assert_eq!(state.core.focused_window, None);
+        state.execute_ipc_dispatch(Action::Workspace { index: 2 })?;
+        let dest = state.core.resolve_workspace_id(None)?;
+        state.execute_ipc_dispatch(Action::RestoreMinimized { id: None })?;
+        assert_eq!(state.core.layout.window_workspace(&id), Some(dest));
+        assert_eq!(state.core.focused_window, Some(id));
+        assert!(
+            state
+                .execute_ipc_dispatch(Action::CloseMinimized { id: raw })
+                .is_err()
+        );
+        state.execute_ipc_dispatch(Action::MinimizeFocused)?;
+        state.execute_ipc_dispatch(Action::RestoreMinimized { id: Some(raw) })?;
+        use crate::state::HeaderAction;
+        use soopr_core::layout::WindowPlacement;
+        state.execute_ipc_dispatch(Action::ToggleFloating)?;
+        assert_eq!(
+            state.core.layout.window_placement(&id),
+            Some(WindowPlacement::Floating)
+        );
+        for workspace_float in [false, true] {
+            let before = state
+                .core
+                .windows
+                .get(id)
+                .ok_or("missing float")?
+                .render_rect;
+            state.activate_header_button(id, HeaderAction::ToggleMaximize);
+            let win = state
+                .core
+                .windows
+                .get(id)
+                .ok_or("missing maximized window")?;
+            assert!(win.is_maximized && win.saved_floating_rect.is_some());
+            assert_eq!(win.mode, crate::state::WindowMode::Floating);
+            assert_eq!(win.header_height(WindowPlacement::Floating), 28);
+            assert_eq!(
+                state.core.layout.window_placement(&id),
+                Some(WindowPlacement::Floating)
+            );
+            let area = state
+                .core
+                .layout
+                .output_working_area(state.core.layout.focused_output.ok_or("missing output")?)
+                .ok_or("missing work area")?;
+            assert!(area.x >= state.core.config.general.gaps_out, "{area:?}");
+            assert_eq!(win.render_rect, area);
+            // Verify the actual xdg_toplevel.configure array, including the SSD inset.
+            send(&mut socket, 1, 0, &[9])?;
+            display.dispatch_clients(&mut state)?;
+            display.flush_clients()?;
+            let mut maximized = false;
+            loop {
+                let (object, opcode, data) = event(&mut socket)?;
+                if object == 9 {
+                    break;
+                }
+                if object == 7 && opcode == 0 {
+                    let mut data = data.as_slice();
+                    let size = (word(&mut data)?, word(&mut data)?);
+                    let len = word(&mut data)? / 4;
+                    maximized = false;
+                    for _ in 0..len {
+                        maximized |= word(&mut data)? == 1; // xdg_toplevel.state.maximized
+                    }
+                    if maximized {
+                        assert_eq!(size, (area.width as u32, area.height as u32 - 28));
+                    }
+                }
+            }
+            assert!(maximized);
+            state.activate_header_button(id, HeaderAction::ToggleMaximize);
+            let restored = state
+                .core
+                .windows
+                .get(id)
+                .ok_or("missing restored window")?;
+            assert!(!restored.is_maximized);
+            assert_eq!(restored.render_rect, before);
+            if workspace_float {
+                state.activate_header_button(id, HeaderAction::ToggleMaximize);
+                state.execute_ipc_dispatch(Action::ToggleWorkspaceMode)?;
+                let tiled = state.core.windows.get(id).ok_or("missing tiled window")?;
+                assert_eq!(tiled.mode, crate::state::WindowMode::Tiled);
+                assert!(!tiled.is_maximized);
+            }
+            state.execute_ipc_dispatch(Action::ToggleWorkspaceMode)?;
+            assert_eq!(
+                state
+                    .core
+                    .windows
+                    .get(id)
+                    .ok_or("missing float")?
+                    .render_rect,
+                before
+            );
+        }
+        // A click without motion must not restore. A drag keeps the pointer on the header.
+        use smithay::backend::input::ButtonState;
+        use smithay::input::pointer::{ButtonEvent, MotionEvent};
+        use smithay::utils::SERIAL_COUNTER;
+        let before = state
+            .core
+            .windows
+            .get(id)
+            .ok_or("missing float")?
+            .render_rect;
+        state.activate_header_button(id, HeaderAction::ToggleMaximize);
+        let pointer = state.core.pointer.clone();
+        let serial = SERIAL_COUNTER.next_serial();
+        let location = (500., 24.).into();
+        pointer.motion(
+            &mut state,
+            None,
+            &MotionEvent {
+                location,
+                serial,
+                time: smithay::backend::input::InputTime::now(),
+            },
+        );
+        pointer.button(
+            &mut state,
+            &ButtonEvent {
+                button: 0x110,
+                state: ButtonState::Pressed,
+                serial,
+                time: smithay::backend::input::InputTime::now(),
+            },
+        );
+        state.core.header_button = Some(crate::state::HeaderPress::PendingDrag(id, serial));
+        state.resume_header_drag((501., 25.).into());
+        assert!(
+            state
+                .core
+                .windows
+                .get(id)
+                .is_some_and(|win| win.is_maximized)
+        );
+        state.resume_header_drag((510., 50.).into());
+        let dragged = state.core.windows.get(id).ok_or("missing dragged float")?;
+        assert!(!dragged.is_maximized);
+        // Moving a fractional rectangle can change the difference of snapped edges by one pixel.
+        assert!((dragged.render_rect.width - before.width).abs() <= 1.);
+        assert!((dragged.render_rect.height - before.height).abs() <= 1.);
+        pointer.button(
+            &mut state,
+            &ButtonEvent {
+                button: 0x110,
+                state: ButtonState::Released,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: smithay::backend::input::InputTime::now(),
+            },
+        );
+        // Even when the layout clamps to gap + border, hit testing and painting must use
+        // the popup-specific 8px offset and the cursor captured at map.
+        let dock = state.core.windows.get_mut(id).ok_or("missing dock")?;
+        dock.tier = soopr_config::schema::WindowTier::Popup;
+        dock.top_anchor = Some((soopr_config::schema::WindowAnchor::TopCursor, 500.));
+        state.sync_layout_and_focus();
+        let mut visible = state.core.layout.visible_windows_for_output(output);
+        let tiers =
+            crate::workspace::prepare_scene(&state.core.layout, &state.core.windows, &mut visible);
+        let popup = tiers
+            .popups
+            .first()
+            .ok_or("missing anchored popup")?
+            .render_rect;
+        assert_eq!(popup.y, 8.);
+        assert_eq!(popup.x + popup.width / 2., 500.);
+        // The same floating entry must cover the full output for shell overlays.
+        let shell = state.core.windows.get_mut(id).ok_or("missing shell")?;
+        shell.app_id = "soopr-launcher".into();
+        shell.top_anchor = None;
+        state.sync_layout_and_focus();
+        let mut visible = state.core.layout.visible_windows_for_output(output);
+        let scene =
+            crate::workspace::prepare_scene(&state.core.layout, &state.core.windows, &mut visible);
+        assert_eq!(
+            scene
+                .overlays
+                .first()
+                .ok_or("missing launcher")?
+                .render_rect,
+            state
+                .core
+                .layout
+                .monitors
+                .get(&output)
+                .ok_or("missing output")?
+                .logical_rect
+        );
+        assert!(scene.popups.is_empty());
+        let shell = state.core.windows.get_mut(id).ok_or("missing shell")?;
+        shell.is_mapped = false;
+        let scene =
+            crate::workspace::prepare_scene(&state.core.layout, &state.core.windows, &mut visible);
+        assert!(scene.overlays.is_empty());
+        let shell = state.core.windows.get_mut(id).ok_or("missing shell")?;
+        shell.is_mapped = true;
+        shell.app_id = "kitty".into();
+        state.activate_header_button(id, HeaderAction::Close);
+        state.activate_header_button(id, HeaderAction::Minimize);
+        state.execute_ipc_dispatch(Action::CloseMinimized { id: raw })?;
+        display.flush_clients()?;
+        let mut close_events = 0;
+        while close_events < 2 {
+            let (object, opcode, _) = event(&mut socket)?;
+            if object == 7 && opcode == 1 {
+                close_events += 1;
+            }
+        }
+        assert!(state.core.minimized.contains_key(&id));
+        send(&mut socket, 7, 0, &[])?; // xdg_toplevel.destroy
+        display.dispatch_clients(&mut state)?;
+        assert!(state.core.minimized.is_empty());
+        assert!(
+            state
+                .execute_ipc_dispatch(Action::RestoreMinimized { id: Some(raw) })
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_modes_follow_live_config_until_overridden() -> Result<(), String> {
+        use slotmap::SlotMap;
+        use soopr_core::{
+            geometry::{LogicalRect, OutputScale},
+            id::OutputId,
+            layout::LayoutOp,
+        };
+        use soopr_ipc::{
+            Action,
+            WorkspaceMode::{Floating, Tiling},
+        };
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        let output = SlotMap::<OutputId, ()>::with_key().insert(());
+        state.core.layout.apply(LayoutOp::AddOutput {
+            id: output,
+            logical_rect: LogicalRect::new(0., 0., 1200., 900.),
+            scale: OutputScale::new(1.),
+        });
+        let first = state.core.resolve_workspace_id(None)?;
+        assert_eq!(state.core.workspace_override(first), None);
+        assert_eq!(state.core.workspace_mode(first), Tiling);
+        state.execute_ipc_request(Request::Dispatch(Action::ToggleWorkspaceMode))?;
+        assert_eq!(state.core.workspace_override(first), Some(Floating));
+        state.execute_ipc_dispatch(Action::ToggleWorkspaceMode)?;
+        assert_eq!(state.core.workspace_override(first), Some(Tiling));
+        state.execute_ipc_request(Request::SetConfig {
+            dotted_key: "workspace.default_mode".into(),
+            toml_value: "floating".into(),
+            persist: false,
+        })?;
+        assert_eq!(state.core.workspace_mode(first), Tiling);
+        state.execute_ipc_dispatch(Action::Workspace { index: 2 })?;
+        let second = state.core.resolve_workspace_id(None)?;
+        assert_ne!(first, second);
+        assert_eq!(state.core.workspace_override(second), None);
+        assert_eq!(state.core.workspace_mode(second), Floating);
+        for expected in [Tiling, Floating] {
+            state.execute_ipc_request(Request::Dispatch(Action::ToggleWorkspaceMode))?;
+            assert_eq!(state.core.workspace_mode(second), expected);
+            assert_eq!(state.core.workspace_override(second), Some(expected));
+            assert!(state.core.workspace_modes.refresh_pending);
+            state.flush_coalesced_ipc_events();
+        }
+        let Response::WorkspaceModes(snapshot) =
+            state.execute_ipc_request(Request::WorkspaceModes)?
+        else {
+            return Err("expected workspace-modes".into());
+        };
+        assert_eq!(snapshot.default_mode, Floating);
+        let current = snapshot
+            .workspaces
+            .iter()
+            .find(|w| w.active)
+            .ok_or("missing active workspace")?;
+        assert_eq!((current.workspace_windows, current.popup_windows), (0, 0));
+        assert_eq!(current.name, "2");
+        state.execute_ipc_dispatch(Action::SetWorkspaceMode {
+            id: Some(current.id),
+            mode: Some(Tiling),
+        })?;
+        assert_eq!(state.core.workspace_mode(second), Tiling);
+        state.execute_ipc_dispatch(Action::SetWorkspaceMode {
+            id: None,
+            mode: None,
+        })?;
+        assert_eq!(state.core.workspace_mode(second), Floating);
+        state.execute_ipc_request(Request::SetConfig {
+            dotted_key: "workspace.default_mode".into(),
+            toml_value: "'tiling'".into(),
+            persist: false,
+        })?;
+        assert_eq!(state.core.workspace_mode(second), Tiling);
+        assert!(
+            state
+                .execute_ipc_dispatch(Action::SetWorkspaceMode {
+                    id: Some(99),
+                    mode: None
+                })
+                .is_err()
+        );
+        assert!(state.core.workspace_modes.refresh_pending);
+        state.flush_coalesced_ipc_events();
+        assert_eq!(state.core.workspace_modes.last_active, Some(second));
+        assert!(!state.core.workspace_modes.refresh_pending);
+        Ok(())
     }
 
     #[test]

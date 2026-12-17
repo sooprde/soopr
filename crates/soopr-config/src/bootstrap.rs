@@ -23,7 +23,6 @@ const DEFAULT_GTK3_CSS: &str = include_str!("../../../defaults/gtk-3.0/gtk.css")
 const DEFAULT_GTK4_CSS: &str = include_str!("../../../defaults/gtk-4.0/gtk.css");
 const DEFAULT_KITTY_CONF: &str = include_str!("../../../defaults/kitty/kitty.conf");
 const DEFAULT_FUZZEL_INI: &str = include_str!("../../../defaults/fuzzel/fuzzel.ini");
-const DEFAULT_ROFI_RASI: &str = include_str!("../../../defaults/rofi/config.rasi");
 const DEFAULT_HYPRIDLE_CONF: &str = include_str!("../../../defaults/hypr/hypridle.conf");
 const DEFAULT_HYPRLOCK_CONF: &str = include_str!("../../../defaults/hypr/hyprlock.conf");
 
@@ -41,7 +40,6 @@ const COMPANION_DEFAULTS: &[(&str, &str)] = &[
     ("gtk-4.0/gtk.css", DEFAULT_GTK4_CSS),
     ("kitty/kitty.conf", DEFAULT_KITTY_CONF),
     ("fuzzel/fuzzel.ini", DEFAULT_FUZZEL_INI),
-    ("rofi/config.rasi", DEFAULT_ROFI_RASI),
     ("hypr/hypridle.conf", DEFAULT_HYPRIDLE_CONF),
     ("hypr/hyprlock.conf", DEFAULT_HYPRLOCK_CONF),
 ];
@@ -51,7 +49,7 @@ const COMPANION_DEFAULTS: &[(&str, &str)] = &[
 pub struct BootstrapOptions {
     /// Replace soopr.toml and, when included, Waybar, SwayNC and GTK defaults.
     pub force_soopr_toml: bool,
-    /// Also seed companion Wayland app configs (`waybar`, `swaync`, `kitty`, `fuzzel`, `rofi`, `hypridle`, `hyprlock`)
+    /// Also seed companion Wayland app configs (`waybar`, `swaync`, `kitty`, `fuzzel`, `hypridle`, `hyprlock`)
     /// preserving existing files unless covered by `force_soopr_toml`.
     pub include_companions: bool,
 }
@@ -279,6 +277,7 @@ pub fn bootstrap_user_config_dir(
                         | "swaync/style.css"
                         | "gtk-3.0/gtk.css"
                         | "gtk-4.0/gtk.css"
+                        | "hypr/hyprlock.conf"
                 );
             if dest.exists() && !overwrite {
                 report.skipped_existing.push(dest);
@@ -320,9 +319,13 @@ pub fn ensure_initial_theme_cache_rendered(preset: &str, force: bool) -> bool {
     let theme_cache_dir = default_xdg_cache_root().join("soopr").join("theme");
     if !force
         && theme_cache_dir.join("waybar.css").is_file()
+        && ["power", "minimized", "ws-tiling", "ws-floating"]
+            .iter()
+            .all(|name| theme_cache_dir.join(format!("icons/{name}.svg")).is_file())
         && theme_cache_dir.join("swaync.css").is_file()
         && theme_cache_dir.join("gtk3.css").is_file()
         && theme_cache_dir.join("gtk4.css").is_file()
+        && theme_cache_dir.join("hyprlock.conf").is_file()
         && theme_cache_dir.join("kitty.conf").is_file()
     {
         return true;
@@ -344,11 +347,21 @@ pub fn ensure_initial_theme_cache_rendered(preset: &str, force: bool) -> bool {
             .is_ok_and(|st| st.success())
     };
 
+    // During first-session startup prefer [theme].preset over a caller's
+    // fallback. An explicit init --theme still wins when forcing a render.
+    let initial = if force {
+        None
+    } else {
+        crate::load_and_validate_config(&crate::default_config_path())
+            .ok()
+            .map(|validated| validated.config.theme.preset.clone())
+    };
+    let preset = initial.as_deref().unwrap_or(preset);
     if run_render(preset) {
         return true;
     }
-    if preset != "catppuccin-mocha" {
-        return run_render("catppuccin-mocha");
+    if preset != "dark" {
+        return run_render("dark");
     }
     false
 }
@@ -360,6 +373,73 @@ mod tests {
         DEFAULT_SWAYNC_CONFIG, DEFAULT_SWAYNC_STYLE, DEFAULT_WAYBAR_CONFIG, DEFAULT_WAYBAR_STYLE,
         adapt_swaync_backlight_device,
     };
+
+    #[test]
+    fn desktop_commands_and_legacy_config() -> Result<(), crate::ConfigError> {
+        let path = std::path::Path::new("soopr.toml");
+        for text in [DEFAULT_SOOPR_TOML, ""] {
+            let cfg = crate::parse_and_validate_str(text, path)?.config;
+            assert_eq!(cfg.general.terminal, ["kitty"]);
+            for (key, program) in [("Space", "soopr-launcher"), ("Return", "kitty")] {
+                assert!(cfg.bind.iter().any(|b| b.mods == ["SUPER"]
+                    && b.key == key
+                    && b.action == crate::BindAction::Spawn(vec![program.to_owned()])));
+            }
+        }
+        for text in [DEFAULT_SOOPR_TOML, include_str!("../../../install.sh")] {
+            for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+                assert!(!matches!(token, "rofi" | "rofi-wayland" | "foot"));
+            }
+        }
+        let legacy = crate::parse_and_validate_str(
+            "[general]\nlegacy = true\nterminal = ['custom-term', '--flag']",
+            path,
+        )?;
+        assert!(legacy.config.bind.iter().any(|b| b.key == "Return"
+            && b.action == crate::BindAction::Spawn(vec!["custom-term".into(), "--flag".into()])));
+        Ok(())
+    }
+
+    #[test]
+    fn settings_defaults_compile() -> Result<(), crate::schema::ConfigError> {
+        let validated = crate::schema::parse_and_validate_str(
+            DEFAULT_SOOPR_TOML,
+            std::path::Path::new("soopr.toml"),
+        )?;
+        assert_eq!(validated.config.workspace.default_mode, "tiling");
+        assert_eq!(
+            validated
+                .config
+                .autostart
+                .commands
+                .iter()
+                .filter(|cmd| cmd.as_slice() == ["waybar"])
+                .count(),
+            1
+        );
+        for app in [
+            "soopr-settings",
+            "soopr-wallpaper-picker",
+            "soopr-clock",
+            "soopr-minimized-dock",
+            "soopr-monitor",
+            "soopr-launcher",
+            "soopr-power",
+        ] {
+            assert!(validated.placement_rules.iter().any(|r| {
+                r.tier == Some(crate::schema::WindowTier::Popup) && r.matches(app, "")
+            }));
+        }
+        assert!(
+            validated
+                .config
+                .autostart
+                .commands
+                .iter()
+                .any(|cmd| cmd.first().is_some_and(|arg| arg == "hypridle"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn force_replaces_only_managed_defaults() -> Result<(), Box<dyn std::error::Error>> {
@@ -378,6 +458,7 @@ mod tests {
             "swaync/style.css",
             "gtk-3.0/gtk.css",
             "gtk-4.0/gtk.css",
+            "hypr/hyprlock.conf",
         ] {
             let path = root.join(rel);
             originals.push((path.clone(), fs::read(&path)?));
@@ -400,6 +481,53 @@ mod tests {
     }
 
     #[test]
+    fn default_clock_rule_is_anchored_and_floating() -> Result<(), toml::de::Error> {
+        let cfg: crate::schema::SooprConfig = toml::from_str(DEFAULT_SOOPR_TOML)?;
+        assert_eq!(cfg.decoration.blur.passes, 5);
+        assert!(cfg.window_rule.iter().any(|rule| {
+            rule.match_app_id.as_deref() == Some("^soopr-monitor$")
+                && rule.anchor == Some(crate::schema::WindowAnchor::TopLeft)
+                && rule.float == Some(true)
+                && rule.size == Some([860., 580.])
+        }));
+        assert!(DEFAULT_SOOPR_TOML.contains(
+            r#"mods = ["CTRL", "SHIFT"]
+key = "Escape"
+action = { spawn = ["soopr-monitor"] }"#
+        ));
+        assert!(
+            cfg.window_rule
+                .iter()
+                .any(
+                    |rule| rule.match_app_id.as_deref() == Some("^soopr-minimized-dock$")
+                        && rule.anchor == Some(crate::schema::WindowAnchor::TopCursor)
+                )
+        );
+        assert!(
+            cfg.layer_rule
+                .iter()
+                .any(|rule| rule.match_namespace.as_deref() == Some("^waybar$")
+                    && rule.rounding == Some(12.0))
+        );
+        assert_eq!(cfg.theme.surface_style, "glass");
+        assert!(
+            cfg.autostart
+                .commands
+                .iter()
+                .any(|cmd| cmd == &["soopr-check-updates"])
+        );
+        assert!(cfg.window_rule.iter().any(|rule| {
+            rule.anchors_top_right("soopr-clock", "Clock")
+                && rule.anchors_top_right("org.soopr.Clock", "Clock")
+                && rule.rounding == Some(20.0)
+                && !rule.anchors_top_right("other", "Clock")
+                && rule.float == Some(true)
+                && rule.size == Some([356.0, 396.0])
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn swaync_control_center_and_waybar_defaults_are_bootstrapped_without_mako() {
         let rels: Vec<&str> = COMPANION_DEFAULTS.iter().map(|(rel, _)| *rel).collect();
         for expected in [
@@ -416,8 +544,44 @@ mod tests {
         assert!(DEFAULT_GTK3_CSS.contains(".cache/soopr/theme/gtk3.css"));
         assert!(!DEFAULT_GTK3_CSS.contains("gtk4.css"));
         assert!(!DEFAULT_GTK3_CSS.contains("--"));
+        assert!(
+            super::DEFAULT_HYPRLOCK_CONF.contains("source = ~/.cache/soopr/theme/hyprlock.conf")
+        );
         assert!(DEFAULT_GTK4_CSS.contains(".cache/soopr/theme/gtk4.css"));
         assert!(!DEFAULT_GTK4_CSS.contains("gtk3.css"));
+
+        assert!(DEFAULT_SOOPR_TOML.contains(r#"surface_style = "glass""#));
+        for css in [DEFAULT_WAYBAR_STYLE, DEFAULT_SWAYNC_STYLE] {
+            assert!(css.contains("tooltip.background"));
+            assert!(css.contains("tooltip label"));
+        }
+        assert!(DEFAULT_SWAYNC_STYLE.contains(".cache/soopr/theme/swaync.css"));
+        assert!(DEFAULT_SWAYNC_STYLE.contains("background: @cc_panel_bg;"));
+        for selector in ["window#waybar {", "tooltip.background {"] {
+            let block = DEFAULT_WAYBAR_STYLE
+                .split_once(selector)
+                .and_then(|(_, body)| body.split_once('}'))
+                .map(|(body, _)| body)
+                .unwrap_or_default();
+            for rule in [
+                "background: @bar_bg;",
+                "border: none;",
+                "border-radius: 12px;",
+            ] {
+                assert!(block.contains(rule));
+            }
+        }
+        assert!(DEFAULT_WAYBAR_STYLE.contains("tooltip > box,\ntooltip box,\ntooltip label,\ntooltip decoration {\n    background-color: transparent;\n    background: transparent;\n    box-shadow: none;"));
+        for module in ["cpu", "memory"] {
+            let start = format!(r#""{module}": {{"#);
+            assert!(
+                DEFAULT_WAYBAR_CONFIG
+                    .split_once(&start)
+                    .is_some_and(|(_, body)| body
+                        .trim_start()
+                        .starts_with(r#""on-click": "soopr-monitor""#))
+            );
+        }
 
         // SwayNC layout: floating top-right ~340px panel with the macOS Control Center widget order.
         assert!(DEFAULT_SWAYNC_CONFIG.contains("\"positionX\": \"right\""));
@@ -444,6 +608,7 @@ mod tests {
             "hotspot",
             "swaync-client -d",
             "soopr-wallpaper-picker",
+            "soopr-settings",
             "hyprlock",
         ] {
             assert!(
@@ -455,21 +620,53 @@ mod tests {
         assert!(DEFAULT_SWAYNC_STYLE.contains("\"Inter\""));
         assert!(DEFAULT_SWAYNC_STYLE.contains("border-radius: 16px"));
 
-        // Waybar: adaptive scrim import, Inter sans-serif typography, dynamic numeric workspaces, and custom/clock.
+        // Waybar: adaptive scrim import, Inter sans-serif typography, dynamic numeric workspaces, and native clock.
         assert!(DEFAULT_WAYBAR_STYLE.contains(".cache/soopr/theme/waybar.css"));
         assert!(DEFAULT_WAYBAR_STYLE.contains("\"Inter\""));
         assert!(DEFAULT_WAYBAR_STYLE.contains("@bar_bg"));
-        assert!(DEFAULT_WAYBAR_STYLE.contains("#custom-clock"));
+        assert!(DEFAULT_WAYBAR_STYLE.contains("border-radius: 12px;"));
+        assert!(DEFAULT_WAYBAR_STYLE.contains("window#waybar {\n    border: none;"));
+        for name in ["power", "minimized", "ws-tiling", "ws-floating"] {
+            assert!(DEFAULT_WAYBAR_STYLE.contains(&format!("theme/icons/{name}.svg")));
+        }
+        assert!(DEFAULT_WAYBAR_STYLE.contains("#clock"));
+        for class in ["tiling", "floating"] {
+            assert!(DEFAULT_WAYBAR_STYLE.contains(&format!("#custom-ws-mode.{class}")));
+        }
+        assert!(!DEFAULT_WAYBAR_STYLE.contains("cursor:"));
+        assert!(DEFAULT_WAYBAR_STYLE.contains("#custom-minimized:hover"));
+        assert!(DEFAULT_WAYBAR_CONFIG.contains(r#""signal": 9"#));
+        assert!(
+            DEFAULT_WAYBAR_CONFIG
+                .contains("sooprctl minimized --json | soopr-minimized-dock --waybar")
+        );
+        assert!(DEFAULT_SOOPR_TOML.contains(r#"["sooprctl", "dispatch", "minimize-focused"]"#));
+        assert!(DEFAULT_WAYBAR_CONFIG.contains(r#""signal": 8"#));
+        assert!(DEFAULT_WAYBAR_CONFIG.contains("sooprctl workspace-modes --waybar"));
+        for click in ["on-click", "on-click-right"] {
+            assert!(DEFAULT_WAYBAR_CONFIG.contains(&format!(
+                r#""{click}": "PATH=/usr/local/bin:$PATH sooprctl dispatch toggle-workspace-mode""#
+            )));
+        }
         assert!(DEFAULT_WAYBAR_CONFIG.contains("\"ext/workspaces\""));
         assert!(DEFAULT_WAYBAR_CONFIG.contains("\"ignore-hidden\": true"));
         assert!(DEFAULT_WAYBAR_CONFIG.contains("\"sort-by-name\": false"));
         assert!(DEFAULT_WAYBAR_CONFIG.contains("\"sort-by-coordinates\": true"));
         assert!(DEFAULT_WAYBAR_CONFIG.contains("swaync-client -t -sw"));
-        assert!(DEFAULT_WAYBAR_CONFIG.contains("sooprtheme cycle --wallpaper"));
-        assert!(DEFAULT_WAYBAR_CONFIG.contains("\"custom/clock\""));
-        assert!(DEFAULT_WAYBAR_CONFIG.contains("date '+%^a %I:%M %p'"));
+        assert!(DEFAULT_WAYBAR_CONFIG.contains(r#""tooltip-format": "Control Center""#));
+        assert!(!DEFAULT_WAYBAR_CONFIG.contains("sooprtheme cycle --wallpaper"));
+        assert!(DEFAULT_WAYBAR_STYLE.contains("\"JetBrains Mono\", monospace"));
+        assert!(DEFAULT_WAYBAR_CONFIG.contains("\"clock\""));
         assert!(!DEFAULT_WAYBAR_CONFIG.contains("{:%^a"));
+        assert!(DEFAULT_WAYBAR_CONFIG.contains(r#""on-click": "soopr-clock""#));
+        assert!(
+            DEFAULT_WAYBAR_CONFIG.contains(r#""tooltip-format": "{:%A, %d %B %Y\n%I:%M:%S %p}""#)
+        );
+        assert!(!DEFAULT_WAYBAR_CONFIG.contains("calendar"));
+        assert!(DEFAULT_SOOPR_TOML.contains("passes = 5"));
 
+        assert!(DEFAULT_SOOPR_TOML.contains(r#"spawn = ["soopr-settings"]"#));
+        assert!(DEFAULT_SOOPR_TOML.contains(r#"key = "comma""#));
         // Autostart & live wallpaper cycling in embedded `soopr.toml`.
         assert!(DEFAULT_SOOPR_TOML.contains("sooprtheme wallpaper"));
         assert!(DEFAULT_SOOPR_TOML.contains("spawn = [\"soopr-wallpaper-picker\"]"));

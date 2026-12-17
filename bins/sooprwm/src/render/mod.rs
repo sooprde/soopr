@@ -65,7 +65,7 @@ use soopr_config::{BlurConfig, ShadowConfig, truncate_match_subject};
 use soopr_core::{
     animation::{ThemeAnimPalette, WindowAnimTrack},
     geometry::{LogicalRect, OutputScale, snap_border_width},
-    id::{OutputId, WindowId, WorkspaceId},
+    id::{OutputId, WindowId},
     layout::{PositionedWindow, WindowPlacement},
     rules::{BlurMode, DynamicRuleOverrides, RuleEngine},
 };
@@ -93,7 +93,11 @@ use crate::{
         shaders::{CompiledShaders, GlesRenderBackend},
         shadow::{ShadowElement, ShadowParams},
     },
-    state::{ClosingWindowVisual, CoreState, OutputRuntime, State, WindowCore, WindowVisualState},
+    state::{
+        AnchoredEffects, BarEffects, BarMotion, BarSurface, ClosingAnimation, ClosingLayer,
+        CoreState, HEADER_HEIGHT, HeaderAction, OutputRuntime, State, WindowCore,
+        WindowVisualState, header_buttons,
+    },
 };
 
 smithay::backend::renderer::element::render_elements! {
@@ -269,9 +273,23 @@ pub fn build_output_render_elements(
     let mut scratch = std::mem::take(&mut rt.render_elements_scratch);
     scratch.clear();
 
+    let scale = rt.output.current_scale().fractional_scale();
+    core.capture
+        .cursors
+        .configure(core.config.theme.cursor_size, &core.active_theme);
+    let cursor =
+        core.capture
+            .cursors
+            .resolve(&core.cursor_status, scale, core.active_theme.is_dark, None);
     let mut sink = VecElementSink(&mut scratch);
     let scene_state = build_output_render_elements_generic(
-        renderer, core, output_id, true, false, None, &mut sink,
+        renderer,
+        core,
+        output_id,
+        true,
+        false,
+        cursor.as_ref(),
+        &mut sink,
     );
 
     if let Some(out_rt) = core.outputs.get_mut(output_id) {
@@ -374,7 +392,273 @@ impl<E> ElementSink<E> for SmallVecElementSink<'_, E> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct HeaderStyle {
+    width: i32,
+    scale: f64,
+    radius: f64,
+    hover: Option<HeaderAction>,
+    maximized: bool,
+    dark: bool,
+}
+
+#[derive(Debug)]
+pub struct HeaderBuffer {
+    style: HeaderStyle,
+    title: String,
+    buffer: MemoryRenderBuffer,
+}
+
+impl HeaderBuffer {
+    fn new(style: HeaderStyle, title: &str) -> Option<Self> {
+        let (pixels, size) = header_paint::draw(&style, title)?;
+        let buffer = MemoryRenderBuffer::from_slice(
+            &pixels,
+            Fourcc::Argb8888,
+            size,
+            1,
+            Transform::Normal,
+            None,
+        );
+        Some(Self {
+            style,
+            title: title.to_owned(),
+            buffer,
+        })
+    }
+}
+
+/// Right half is clipped by the output, giving a rounded tab flush with the edge.
+pub struct EdgePaint {
+    dark: bool,
+    opacity: f32,
+    buffer: MemoryRenderBuffer,
+}
+
+impl EdgePaint {
+    fn new(dark: bool, opacity: f32) -> Self {
+        // Supersample the capsule and two round-ended chevron strokes.
+        let mut pixels = Vec::with_capacity(48 * 128 * 4);
+        let base = if dark { 0.09 } else { 0.97 };
+        let ink = if dark { 1. } else { 0.06 };
+        for y in 0..128 {
+            for x in 0..48 {
+                let x = (f64::from(x) + 0.5) / 2.;
+                let y = ((f64::from(y) + 0.5) / 2. - 32.).abs();
+                let distance = (24. - x).hypot((y - 8.).max(0.));
+                let mask = (0.5 + 2. * (24. - distance)).clamp(0., 1.);
+                let t = ((x - 9. + y) * 0.5).clamp(0., 5.);
+                let stroke = (0.5 + 2. * (0.9 - (x - 9. - t).hypot(y - t))).clamp(0., 1.);
+                let alpha = f64::from(opacity) * mask * (1. - stroke);
+                let c = ((ink * stroke + base * alpha) * 255.).round() as u8;
+                pixels.extend_from_slice(&[c, c, c, ((stroke + alpha) * 255.).round() as u8]);
+            }
+        }
+        Self {
+            dark,
+            opacity,
+            buffer: MemoryRenderBuffer::from_slice(
+                &pixels,
+                Fourcc::Argb8888,
+                (48, 128),
+                2,
+                Transform::Normal,
+                None,
+            ),
+        }
+    }
+}
+
+/// Rasterize a small premultiplied ARGB strip with the system font stack. No
+/// Cairo/Pango handles outlive this call or cross into the renderer.
+mod header_paint {
+    use super::{HEADER_HEIGHT, HeaderAction, HeaderStyle, header_buttons};
+    use std::{
+        f64::consts::{PI, TAU},
+        ffi::{c_char, c_void},
+    };
+
+    type Handle = *mut c_void;
+
+    #[link(name = "cairo")]
+    unsafe extern "C" {
+        fn cairo_image_surface_create_for_data(
+            data: *mut u8,
+            format: i32,
+            width: i32,
+            height: i32,
+            stride: i32,
+        ) -> Handle;
+        fn cairo_surface_destroy(surface: Handle);
+        fn cairo_create(surface: Handle) -> Handle;
+        fn cairo_destroy(cr: Handle);
+        fn cairo_status(cr: Handle) -> i32;
+        fn cairo_scale(cr: Handle, x: f64, y: f64);
+        fn cairo_set_source_rgba(cr: Handle, r: f64, g: f64, b: f64, a: f64);
+        fn cairo_move_to(cr: Handle, x: f64, y: f64);
+        fn cairo_line_to(cr: Handle, x: f64, y: f64);
+        fn cairo_arc(cr: Handle, x: f64, y: f64, radius: f64, start: f64, end: f64);
+        fn cairo_fill(cr: Handle);
+        fn cairo_stroke(cr: Handle);
+        fn cairo_set_line_width(cr: Handle, width: f64);
+        fn cairo_rectangle(cr: Handle, x: f64, y: f64, width: f64, height: f64);
+        fn cairo_set_line_cap(cr: Handle, cap: i32);
+        fn cairo_set_line_join(cr: Handle, join: i32);
+        fn cairo_close_path(cr: Handle);
+    }
+
+    #[link(name = "pangocairo-1.0")]
+    #[link(name = "pango-1.0")]
+    #[link(name = "gobject-2.0")]
+    unsafe extern "C" {
+        fn pango_cairo_create_layout(cr: Handle) -> Handle;
+        fn pango_cairo_show_layout(cr: Handle, layout: Handle);
+        fn pango_font_description_from_string(name: *const c_char) -> Handle;
+        fn pango_font_description_free(font: Handle);
+        fn pango_layout_set_font_description(layout: Handle, font: Handle);
+        fn pango_layout_set_text(layout: Handle, text: *const c_char, len: i32);
+        fn pango_layout_set_width(layout: Handle, width: i32);
+        fn pango_layout_set_ellipsize(layout: Handle, mode: i32);
+        fn pango_layout_set_single_paragraph_mode(layout: Handle, single: i32);
+        fn pango_layout_get_pixel_size(layout: Handle, width: *mut i32, height: *mut i32);
+        fn g_object_unref(object: Handle);
+    }
+
+    pub(super) fn draw(style: &HeaderStyle, title: &str) -> Option<(Vec<u8>, (i32, i32))> {
+        let w = f64::from(style.width);
+        let h = f64::from(HEADER_HEIGHT);
+        let width = (w * style.scale).ceil() as i32;
+        let height = (h * style.scale).ceil() as i32;
+        if !(1..=32767).contains(&width) || !(1..=256).contains(&height) || w <= 0. {
+            return None;
+        }
+        let stride = width * 4;
+        let mut pixels = vec![0_u8; usize::try_from(stride * height).ok()?];
+        let r = style.radius.min(w / 2.).clamp(0., h);
+        let fg = if style.dark { 1. } else { 0.05 };
+        let text_len = title
+            .char_indices()
+            .nth(128)
+            .map_or(title.len(), |(end, _)| end);
+        let text_len = i32::try_from(text_len).ok()?;
+        // SAFETY: ARGB32 has four bytes per pixel. Dimensions above bound the stride
+        // and allocation. Cairo returns error objects on failure. It has exclusive
+        // access to pixels until both references are destroyed. Pango copies the
+        // explicit-length UTF-8 and font description. All handles are released here.
+        let status = unsafe {
+            const ARGB32: i32 = 0;
+            let surface = cairo_image_surface_create_for_data(
+                pixels.as_mut_ptr(),
+                ARGB32,
+                width,
+                height,
+                stride,
+            );
+            let cr = cairo_create(surface);
+            cairo_scale(cr, f64::from(width) / w, f64::from(height) / h);
+            if style.dark {
+                cairo_set_source_rgba(cr, 0.09, 0.11, 0.16, 0.78);
+            } else {
+                cairo_set_source_rgba(cr, 0.96, 0.97, 1., 0.78);
+            }
+            cairo_move_to(cr, 0., h);
+            cairo_arc(cr, r, r, r, PI, 1.5 * PI);
+            cairo_arc(cr, w - r, r, r, 1.5 * PI, TAU);
+            cairo_line_to(cr, w, h);
+            cairo_fill(cr);
+            cairo_set_source_rgba(cr, fg, fg, fg, 0.16);
+            cairo_rectangle(cr, 0., h - 1., w, 1.);
+            cairo_fill(cr);
+
+            let buttons = header_buttons(w);
+            let [(.., left), ..] = buttons;
+            let margin = (r * 0.65).max(11.);
+            if left > margin + 28. {
+                let layout = pango_cairo_create_layout(cr);
+                let font = pango_font_description_from_string(c"Inter Medium 12px".as_ptr());
+                pango_layout_set_font_description(layout, font);
+                pango_font_description_free(font);
+                pango_layout_set_text(layout, title.as_ptr().cast(), text_len);
+                pango_layout_set_single_paragraph_mode(layout, 1);
+                pango_layout_set_width(layout, ((left - margin - 17.) * 1024.) as i32);
+                const ELLIPSIZE_END: i32 = 3;
+                pango_layout_set_ellipsize(layout, ELLIPSIZE_END);
+                let mut text_height = 0;
+                pango_layout_get_pixel_size(layout, std::ptr::null_mut(), &mut text_height);
+                cairo_move_to(cr, margin, (h - f64::from(text_height)) * 0.5);
+                cairo_set_source_rgba(cr, fg, fg, fg, 0.94);
+                pango_cairo_show_layout(cr, layout);
+                g_object_unref(layout);
+            }
+            for (action, x) in buttons {
+                let y = h / 2.;
+                let hover = style.hover == Some(action);
+                let close = hover && action == HeaderAction::Close;
+                if close {
+                    cairo_set_source_rgba(cr, 0.91, 0.25, 0.32, 0.95);
+                } else {
+                    cairo_set_source_rgba(cr, fg, fg, fg, if hover { 0.28 } else { 0.11 });
+                }
+                cairo_move_to(cr, x, y);
+                cairo_arc(cr, x, y, (w / 6.).min(9.5), 0., TAU);
+                cairo_fill(cr);
+                let ink = if close { 1. } else { fg };
+                cairo_set_source_rgba(cr, ink, ink, ink, 0.96);
+                cairo_set_line_width(cr, 1.65);
+                cairo_set_line_cap(cr, 1); // CAIRO_LINE_CAP_ROUND
+                cairo_set_line_join(cr, 1); // CAIRO_LINE_JOIN_ROUND
+                match action {
+                    HeaderAction::Minimize => {
+                        cairo_move_to(cr, x - 4.7, y + 2.);
+                        cairo_line_to(cr, x + 4.7, y + 2.);
+                    }
+                    HeaderAction::ToggleMaximize => {
+                        let (left, top, right, bottom) = if style.maximized {
+                            // Only the visible edges of the rear square.
+                            cairo_move_to(cr, x - 1.8, y - 2.8);
+                            cairo_arc(cr, x - 0.3, y - 3.5, 1.5, PI, 1.5 * PI);
+                            cairo_arc(cr, x + 3.5, y - 3.5, 1.5, 1.5 * PI, TAU);
+                            cairo_arc(cr, x + 3.5, y + 0.3, 1.5, 0., 0.5 * PI);
+                            cairo_line_to(cr, x + 2.8, y + 1.8);
+                            (x - 5., y - 1.8, x + 1.8, y + 5.)
+                        } else {
+                            (x - 4.5, y - 4.5, x + 4.5, y + 4.5)
+                        };
+                        let r = 1.5;
+                        cairo_move_to(cr, left, top + r);
+                        cairo_arc(cr, left + r, top + r, r, PI, 1.5 * PI);
+                        cairo_arc(cr, right - r, top + r, r, 1.5 * PI, TAU);
+                        cairo_arc(cr, right - r, bottom - r, r, 0., 0.5 * PI);
+                        cairo_arc(cr, left + r, bottom - r, r, 0.5 * PI, PI);
+                        cairo_close_path(cr);
+                    }
+                    HeaderAction::Close => {
+                        cairo_move_to(cr, x - 4., y - 4.);
+                        cairo_line_to(cr, x + 4., y + 4.);
+                        cairo_move_to(cr, x + 4., y - 4.);
+                        cairo_line_to(cr, x - 4., y + 4.);
+                    }
+                    HeaderAction::Drag => {}
+                }
+                cairo_stroke(cr);
+            }
+            let status = cairo_status(cr);
+            cairo_destroy(cr);
+            cairo_surface_destroy(surface);
+            status
+        };
+        (status == 0).then_some((pixels, (width, height)))
+    }
+}
+
 struct SceneRenderCtx {
+    output_id: OutputId,
+    bar_open: Duration,
+    bar_rect: LogicalRect,
+    pointer: Point<f64, Logical>,
+    bar_retract: bool,
+    dark: bool,
+    header_hover: Option<(WindowId, HeaderAction)>,
     ctx_id: ErasedContextId,
     now: Duration,
     scale: Scale<f64>,
@@ -435,6 +719,7 @@ where
 
     core.clock.sync_live();
     let now = core.clock.now();
+    ClosingAnimation::prune(&mut core.closing_windows, now);
     let mut any_anim_active = !core.theme_anim.is_complete_at(now);
     let sampled_theme = core.theme_anim.tick(now);
     let theme_anim_running = any_anim_active;
@@ -462,7 +747,7 @@ where
 
     // Snapshot mapped `(DesktopLayerSurface, local_origin)` pairs per layer and immediately drop
     // `LayerMap` guard (`Architectural Invariant #3`).
-    let (overlay_layers, top_layers, bottom_layers, background_layers) = {
+    let (overlay_layers, top_layers, bottom_layers, background_layers, bar_rect) = {
         let map = layer_map_for_output(&output_handle);
         let collect_level = |lvl: WlrLayer| -> Vec<(DesktopLayerSurface, Point<i32, Logical>)> {
             map.layers_on(lvl)
@@ -480,8 +765,16 @@ where
         let tp = collect_level(WlrLayer::Top);
         let bt = collect_level(WlrLayer::Bottom);
         let bg = collect_level(WlrLayer::Background);
+        let zone = map.non_exclusive_zone();
+        let loc = output_handle.current_location().to_f64();
+        let bar = LogicalRect::new(
+            loc.x + f64::from(zone.loc.x),
+            loc.y,
+            f64::from(zone.size.w),
+            f64::from(zone.loc.y.max(1)),
+        );
         drop(map);
-        (ov, tp, bt, bg)
+        (ov, tp, bt, bg, bar)
     };
 
     let mode_size = output_handle
@@ -554,8 +847,8 @@ where
                         (cursor_phys - cursor_buf.hotspot).to_f64(),
                         &cursor_buf.buffer,
                         Some(1.0),
-                        None,
-                        None,
+                        Some(Rectangle::from_size(cursor_buf.source_size.to_f64())),
+                        Some(cursor_buf.logical_size),
                         Kind::Cursor,
                     ) {
                         sink.push(SooprRenderElement::from(mem_elem));
@@ -571,6 +864,7 @@ where
     // ONLY the active `LockSurface` (if alive and mapped) over a full-output opaque blackout buffer.
     // Zero normal windows, popups, non-lock layer-shell surfaces, closing snapshots, or scanout!
     if session_is_locked {
+        core.edge = Default::default();
         if let Some(ref ls) = out_rt.lock_surface
             && (!ls.alive() || !core.session_lock.matches_lock(ls.ext_session_lock()))
         {
@@ -638,19 +932,13 @@ where
     }
 
     // Tick per-output workspace slide and scratchpad dim tracks.
-    let slide_info = if let Some(mut anim) = out_rt.workspace_anim.take() {
-        if anim.is_complete_at(now) {
-            None
-        } else {
-            let sampled = anim.tick(now);
-            let outgoing_ws = anim.outgoing_workspace;
-            out_rt.workspace_anim = Some(anim);
-            any_anim_active = true;
-            Some((outgoing_ws, sampled))
-        }
-    } else {
-        None
-    };
+    let slide = crate::workspace::WorkspaceSlide::sample(
+        &mut out_rt.workspace_anim,
+        now,
+        f64::from(output_phys_size.w) / frac_scale,
+    );
+    let sliding = out_rt.workspace_anim.is_some();
+    any_anim_active |= sliding;
 
     let current_dim_alpha = out_rt.special_dim_anim.tick(now).clamp(0.0, 0.95);
     if !out_rt.special_dim_anim.is_complete_at(now) {
@@ -659,17 +947,11 @@ where
 
     core.layout
         .visible_windows_for_output_into(output_id, &mut out_rt.windows_scratch);
-    if let Some((outgoing_ws, _)) = slide_info {
-        core.layout.regular_workspace_windows_for_output_into(
-            output_id,
-            outgoing_ws,
-            &mut out_rt.outgoing_windows_scratch,
-        );
-    } else {
-        out_rt.outgoing_windows_scratch.clear();
-    }
+    let tiers =
+        crate::workspace::prepare_scene(&core.layout, &core.windows, &mut out_rt.windows_scratch);
+    out_rt.outgoing_windows_scratch.clear();
 
-    let has_fullscreen = out_rt.windows_scratch.iter().any(|w| {
+    let has_fullscreen = tiers.workspace.iter().any(|w| {
         !w.is_in_special_workspace && matches!(w.placement, WindowPlacement::Fullscreen { .. })
     });
 
@@ -701,6 +983,15 @@ where
     let xray_commit = out_rt.blur_state.xray_commit;
 
     let ctx = SceneRenderCtx {
+        output_id,
+        bar_rect,
+        pointer: pointer_loc,
+        bar_open: BarMotion::Open.duration(&core.config.animations),
+        bar_retract: !BarMotion::Retract
+            .duration(&core.config.animations)
+            .is_zero(),
+        dark: core.active_theme.is_dark,
+        header_hover: core.header_hover,
         ctx_id,
         now,
         scale,
@@ -742,212 +1033,451 @@ where
         sink.extend(dnd_elems);
     }
 
-    // 3. `Layer::Overlay` surfaces & popups (always above fullscreen, e.g., Fuzzel/OSD).
-    let count_before_top_layers = sink.len();
-    push_layer_list_elements(
-        renderer,
-        &overlay_layers,
-        &core.rules,
-        &mut core.tracked_layers,
-        &mut core.popup_blur_ids,
-        &ctx,
-        false,
-        false,
-        sink,
-    );
-
-    // 4. `Layer::Top` surfaces & popups (Waybar hides behind fullscreen windows per `02_WM_SPEC.md` §2.4,
-    // while `Exclusive` launchers on `Layer::Top` remain visible above fullscreen).
-    push_layer_list_elements(
-        renderer,
-        &top_layers,
-        &core.rules,
-        &mut core.tracked_layers,
-        &mut core.popup_blur_ids,
-        &ctx,
-        has_fullscreen,
-        false,
-        sink,
-    );
-    if sink.len() > count_before_top_layers {
-        non_cursor_occluder_above = true;
+    macro_rules! render_popups {
+        ($items:expr) => {
+            if !$items.is_empty() {
+                non_cursor_occluder_above = true;
+                for special in [true, false] {
+                    let (offset, alpha) = ((0., 0.), 1.);
+                    push_group_popups(
+                        renderer,
+                        &core.windows,
+                        &mut core.popup_blur_ids,
+                        $items,
+                        special,
+                        offset,
+                        alpha,
+                        &ctx,
+                        sink,
+                    );
+                    let _ = push_group_windows(
+                        renderer,
+                        &mut core.windows,
+                        &mut core.anim_tracks,
+                        &mut core.window_visuals,
+                        &core.rule_overrides,
+                        &core.blur_regions,
+                        $items,
+                        special,
+                        true,
+                        offset,
+                        alpha,
+                        false,
+                        &mut any_anim_active,
+                        &ctx,
+                        sink,
+                    );
+                }
+            }
+        };
     }
 
-    // 5. Special / Scratchpad overlay workspace (when open or fading out) + `dim_special` backdrop!
-    if is_special_open || current_dim_alpha > 0.001 {
-        non_cursor_occluder_above = true;
+    if core.edge.output == Some(output_id) {
+        let edge = &mut core.edge;
+        edge.shown &= tiers.overlays.is_empty();
+        let duration = if core.config.animations.enabled {
+            Duration::from_millis(180)
+        } else {
+            Duration::ZERO
+        };
+        let (progress, moving) = edge.reveal.sample(edge.shown, now, duration);
+        any_anim_active |= moving;
+        edge.width = f64::from(progress) * 24.;
+        if !moving && !edge.shown {
+            edge.output = None;
+            edge.paint = None;
+        } else if progress > 0. {
+            let theme = &core.config.theme;
+            let opacity =
+                theme
+                    .glass_opacity
+                    .unwrap_or(match (theme.surface_style.as_str(), ctx.dark) {
+                        ("solid", _) => 1.,
+                        ("frosted", true) => 0.74,
+                        ("frosted", false) => 0.80,
+                        (_, true) => 0.48,
+                        (_, false) => 0.62,
+                    });
+            if !edge
+                .paint
+                .as_ref()
+                .is_some_and(|p| p.dark == ctx.dark && p.opacity == opacity)
+            {
+                edge.paint = Some(EdgePaint::new(ctx.dark, opacity));
+            }
+            let origin = Point::<f64, Logical>::from((
+                f64::from(output_phys_size.w) / frac_scale - edge.width,
+                edge.center - 32.,
+            ));
+            if let Some(paint) = edge.paint.as_ref()
+                && let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    origin.to_physical(scale),
+                    &paint.buffer,
+                    Some(1.),
+                    None,
+                    None,
+                    Kind::Unspecified,
+                )
+            {
+                non_cursor_occluder_above = true;
+                sink.push(SooprRenderElement::from(element));
+                if opacity < 1. && ctx.blur_cfg.enabled {
+                    let rect = Rectangle::new(
+                        origin.to_physical_precise_round(scale),
+                        Size::<f64, Logical>::from((48., 64.)).to_physical_precise_round(scale),
+                    );
+                    push_full_box_blur(
+                        BlurMode::Live,
+                        &mut edge.blur,
+                        rect,
+                        (24. * frac_scale) as f32,
+                        1.,
+                        None,
+                        &ctx,
+                        sink,
+                    );
+                }
+            }
+        }
     }
-    if is_special_open {
+
+    // Reconcile against the visible, committed scene on every frame. Destruction,
+    // null-buffer commits and workspace removal all reverse the same fade.
+    let launcher = tiers.overlays.iter().any(|item| {
+        core.windows.get(item.window).is_some_and(|w| {
+            w.app_id == "soopr-launcher"
+                && w.is_overlay()
+                && w.toplevel.alive()
+                && surface_has_committed_buffer(w.toplevel.wl_surface())
+        })
+    });
+    let duration = if launcher {
+        ctx.bar_open
+    } else {
+        BarMotion::Retract.duration(&core.config.animations)
+    };
+    let (cover, moving) = out_rt.blur_state.launcher.sample(launcher, now, duration);
+    any_anim_active |= moving;
+    render_popups!(tiers.overlays);
+    for ws in [active_special_ws, active_regular_ws].into_iter().flatten() {
+        push_closing_windows(
+            &mut core.closing_windows,
+            ClosingLayer::Overlay(ws),
+            (0., 0.),
+            1.,
+            &mut any_anim_active,
+            &ctx,
+            sink,
+        );
+    }
+    // Compositing the cached wallpaper over the whole desktop fades even
+    // shadows, Waybar and client menus uniformly. Skip covered passes at rest.
+    if cover > 0. {
+        push_full_box_blur(
+            BlurMode::Xray,
+            &mut out_rt.blur_state.launcher_ids,
+            output_phys_geo,
+            0.,
+            cover,
+            None,
+            &ctx,
+            sink,
+        );
+    }
+    let mut scanout_state = DirectScanoutSceneState::default();
+    if cover < 1. {
+        // 3. `Layer::Overlay` surfaces & popups (always above fullscreen, e.g., Fuzzel/OSD).
+        let count_before_top_layers = sink.len();
+        push_layer_list_elements(
+            renderer,
+            &overlay_layers,
+            &core.rules,
+            &mut core.tracked_layers,
+            &mut core.bar_surfaces,
+            &mut any_anim_active,
+            &mut core.popup_blur_ids,
+            &ctx,
+            false,
+            false,
+            sink,
+        );
+
+        // Overlay snapshots stay above fullscreen during retract, just like the live panel.
+        push_closing_windows(
+            &mut core.closing_windows,
+            ClosingLayer::ControlCenter(output_id),
+            (0., 0.),
+            1.,
+            &mut any_anim_active,
+            &ctx,
+            sink,
+        );
+
+        // 4. `Layer::Top` surfaces & popups (Waybar hides behind fullscreen windows per `02_WM_SPEC.md` §2.4,
+        // while `Exclusive` launchers on `Layer::Top` remain visible above fullscreen).
+        push_layer_list_elements(
+            renderer,
+            &top_layers,
+            &core.rules,
+            &mut core.tracked_layers,
+            &mut core.bar_surfaces,
+            &mut any_anim_active,
+            &mut core.popup_blur_ids,
+            &ctx,
+            has_fullscreen,
+            false,
+            sink,
+        );
+        if !has_fullscreen {
+            push_closing_windows(
+                &mut core.closing_windows,
+                ClosingLayer::Waybar(output_id),
+                (0., 0.),
+                1.,
+                &mut any_anim_active,
+                &ctx,
+                sink,
+            );
+        }
+
+        if sink.len() > count_before_top_layers {
+            non_cursor_occluder_above = true;
+        }
+
+        let in_offset = (slide.incoming, 0.);
+        let in_alpha = 1.;
+
+        render_popups!(tiers.popups);
+        let windows = tiers.workspace;
+        // An unmapped bar window still belongs above ordinary workspace windows.
+        for (ws, offset, alpha) in [
+            (active_special_ws, (0., 0.), 1.),
+            (active_regular_ws, (0., 0.), 1.),
+        ] {
+            if let Some(ws) = ws {
+                push_closing_windows(
+                    &mut core.closing_windows,
+                    ClosingLayer::Anchored(ws),
+                    offset,
+                    alpha,
+                    &mut any_anim_active,
+                    &ctx,
+                    sink,
+                );
+            }
+        }
+
+        for &(outgoing_ws, _) in &slide.outgoing {
+            push_closing_windows(
+                &mut core.closing_windows,
+                ClosingLayer::Anchored(outgoing_ws),
+                (0., 0.),
+                1.,
+                &mut any_anim_active,
+                &ctx,
+                sink,
+            );
+        }
+
+        // A regular fullscreen window also covers scratchpad windows and their dim backdrop.
+        let current_dim_alpha = if has_fullscreen {
+            0.0
+        } else {
+            current_dim_alpha
+        };
+        let is_special_open = is_special_open && !has_fullscreen;
+        // 5. Special / Scratchpad overlay workspace (when open or fading out) + `dim_special` backdrop!
+        if is_special_open || current_dim_alpha > 0.001 {
+            non_cursor_occluder_above = true;
+        }
+        if is_special_open {
+            push_group_popups(
+                renderer,
+                &core.windows,
+                &mut core.popup_blur_ids,
+                windows,
+                true,
+                (0.0, 0.0),
+                1.0,
+                &ctx,
+                sink,
+            );
+            let _ = push_group_windows(
+                renderer,
+                &mut core.windows,
+                &mut core.anim_tracks,
+                &mut core.window_visuals,
+                &core.rule_overrides,
+                &core.blur_regions,
+                windows,
+                true,
+                true,
+                (0.0, 0.0),
+                1.0,
+                false,
+                &mut any_anim_active,
+                &ctx,
+                sink,
+            );
+            if let Some(spec_ws) = active_special_ws {
+                push_closing_windows(
+                    &mut core.closing_windows,
+                    ClosingLayer::Workspace(spec_ws),
+                    (0.0, 0.0),
+                    1.0,
+                    &mut any_anim_active,
+                    &ctx,
+                    sink,
+                );
+            }
+        }
+        if current_dim_alpha > 0.001
+            && let Some(mon) = core.layout.monitors.get(&output_id)
+        {
+            let dim_w = (mon.logical_rect.width.round() as i32).max(1);
+            let dim_h = (mon.logical_rect.height.round() as i32).max(1);
+            out_rt.special_dim_buffer.update(
+                Size::from((dim_w, dim_h)),
+                [0.0, 0.0, 0.0, current_dim_alpha],
+            );
+            let dim_elem = SolidColorRenderElement::from_buffer(
+                &out_rt.special_dim_buffer,
+                Point::<i32, Physical>::from((0, 0)),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            );
+            sink.push(SooprRenderElement::from(dim_elem));
+        }
+
+        // 6. Regular workspace popups, live windows, closing windows, & sliding outgoing workspace.
+        let count_before_reg_popups = sink.len();
         push_group_popups(
             renderer,
             &core.windows,
             &mut core.popup_blur_ids,
-            &out_rt.windows_scratch,
-            true,
-            (0.0, 0.0),
-            1.0,
+            windows,
+            false,
+            in_offset,
+            in_alpha,
             &ctx,
             sink,
         );
-        let _ = push_group_windows(
+        if sink.len() > count_before_reg_popups {
+            non_cursor_occluder_above = true;
+        }
+
+        scanout_state = push_group_windows(
             renderer,
             &mut core.windows,
             &mut core.anim_tracks,
             &mut core.window_visuals,
             &core.rule_overrides,
             &core.blur_regions,
-            &out_rt.windows_scratch,
-            true,
-            true,
-            (0.0, 0.0),
-            1.0,
+            windows,
+            false,
+            non_cursor_occluder_above || sliding,
+            in_offset,
+            in_alpha,
             false,
             &mut any_anim_active,
             &ctx,
             sink,
         );
-        if let Some(spec_ws) = active_special_ws {
-            push_closing_windows_for_workspace(
+
+        if let Some(reg_ws) = active_regular_ws {
+            push_closing_windows(
                 &mut core.closing_windows,
-                spec_ws,
-                (0.0, 0.0),
-                1.0,
+                ClosingLayer::Workspace(reg_ws),
+                in_offset,
+                in_alpha,
+                &mut any_anim_active,
+                &ctx,
+                sink,
+            );
+        }
+
+        for (outgoing_ws, dx) in slide.outgoing {
+            let out_offset = (dx, 0.);
+            core.layout.regular_workspace_windows_for_output_into(
+                output_id,
+                outgoing_ws,
+                &mut out_rt.outgoing_windows_scratch,
+            );
+            let outgoing = crate::workspace::prepare_scene(
+                &core.layout,
+                &core.windows,
+                &mut out_rt.outgoing_windows_scratch,
+            )
+            .workspace;
+            push_group_popups(
+                renderer,
+                &core.windows,
+                &mut core.popup_blur_ids,
+                outgoing,
+                false,
+                out_offset,
+                1.,
+                &ctx,
+                sink,
+            );
+            let _ = push_group_windows(
+                renderer,
+                &mut core.windows,
+                &mut core.anim_tracks,
+                &mut core.window_visuals,
+                &core.rule_overrides,
+                &core.blur_regions,
+                outgoing,
+                false,
+                true,
+                out_offset,
+                1.,
+                true,
+                &mut any_anim_active,
+                &ctx,
+                sink,
+            );
+            push_closing_windows(
+                &mut core.closing_windows,
+                ClosingLayer::Workspace(outgoing_ws),
+                out_offset,
+                1.,
                 &mut any_anim_active,
                 &ctx,
                 sink,
             );
         }
     }
-    if current_dim_alpha > 0.001
-        && let Some(mon) = core.layout.monitors.get(&output_id)
-    {
-        let dim_w = (mon.logical_rect.width.round() as i32).max(1);
-        let dim_h = (mon.logical_rect.height.round() as i32).max(1);
-        out_rt.special_dim_buffer.update(
-            Size::from((dim_w, dim_h)),
-            [0.0, 0.0, 0.0, current_dim_alpha],
-        );
-        let dim_elem = SolidColorRenderElement::from_buffer(
-            &out_rt.special_dim_buffer,
-            Point::<i32, Physical>::from((0, 0)),
-            scale,
-            1.0,
-            Kind::Unspecified,
-        );
-        sink.push(SooprRenderElement::from(dim_elem));
-    }
-
-    // 6. Regular workspace popups, live windows, closing windows, & sliding outgoing workspace.
-    let (in_offset, in_alpha) = match slide_info {
-        Some((_, s)) => ((s.incoming_dx, s.incoming_dy), s.incoming_alpha),
-        None => ((0.0, 0.0), 1.0),
-    };
-
-    let count_before_reg_popups = sink.len();
-    push_group_popups(
-        renderer,
-        &core.windows,
-        &mut core.popup_blur_ids,
-        &out_rt.windows_scratch,
-        false,
-        in_offset,
-        in_alpha,
-        &ctx,
-        sink,
-    );
-    if sink.len() > count_before_reg_popups {
-        non_cursor_occluder_above = true;
-    }
-
-    let mut scanout_state = push_group_windows(
-        renderer,
-        &mut core.windows,
-        &mut core.anim_tracks,
-        &mut core.window_visuals,
-        &core.rule_overrides,
-        &core.blur_regions,
-        &out_rt.windows_scratch,
-        false,
-        non_cursor_occluder_above || slide_info.is_some(),
-        in_offset,
-        in_alpha,
-        false,
-        &mut any_anim_active,
-        &ctx,
-        sink,
-    );
-
-    if let Some(reg_ws) = active_regular_ws {
-        push_closing_windows_for_workspace(
-            &mut core.closing_windows,
-            reg_ws,
-            in_offset,
-            in_alpha,
-            &mut any_anim_active,
-            &ctx,
-            sink,
-        );
-    }
-
-    if let Some((outgoing_ws, s)) = slide_info {
-        let out_offset = (s.outgoing_dx, s.outgoing_dy);
-        let _ = push_group_windows(
-            renderer,
-            &mut core.windows,
-            &mut core.anim_tracks,
-            &mut core.window_visuals,
-            &core.rule_overrides,
-            &core.blur_regions,
-            &out_rt.outgoing_windows_scratch,
-            false,
-            true,
-            out_offset,
-            s.outgoing_alpha,
-            true,
-            &mut any_anim_active,
-            &ctx,
-            sink,
-        );
-        push_closing_windows_for_workspace(
-            &mut core.closing_windows,
-            outgoing_ws,
-            out_offset,
-            s.outgoing_alpha,
-            &mut any_anim_active,
-            &ctx,
-            sink,
-        );
-    }
-
-    // Prune completed closing window animations once their final frame passes.
-    core.closing_windows
-        .retain(|c| !c.track.is_complete_at(now));
-    if !core.closing_windows.is_empty() {
-        any_anim_active = true;
-    }
-
     if any_anim_active {
         scanout_state.scanout_eligible = false;
     }
 
     // 7. `Layer::Bottom` & `Layer::Background` (skipped when occluded by settled Fullscreen scanout).
     if !(has_fullscreen && scanout_state.scanout_eligible) {
-        push_layer_list_elements(
-            renderer,
-            &bottom_layers,
-            &core.rules,
-            &mut core.tracked_layers,
-            &mut core.popup_blur_ids,
-            &ctx,
-            false,
-            false,
-            sink,
-        );
+        if cover < 1. {
+            push_layer_list_elements(
+                renderer,
+                &bottom_layers,
+                &core.rules,
+                &mut core.tracked_layers,
+                &mut core.bar_surfaces,
+                &mut any_anim_active,
+                &mut core.popup_blur_ids,
+                &ctx,
+                false,
+                false,
+                sink,
+            );
+        }
         push_layer_list_elements(
             renderer,
             &background_layers,
             &core.rules,
             &mut core.tracked_layers,
+            &mut core.bar_surfaces,
+            &mut any_anim_active,
             &mut core.popup_blur_ids,
             &ctx,
             false,
@@ -963,6 +1493,215 @@ where
     scanout_state
 }
 
+// The clip shader works in surface space. Border and blur share the
+// scaled outline, with only the latter taking physical pixels.
+fn window_radii(
+    rounding: Option<f64>,
+    default: f64,
+    scale: (f64, f64),
+    output_scale: f64,
+) -> (f64, f64, f32) {
+    let surface = rounding.unwrap_or(default).max(0.0);
+    let logical = surface * scale.0.min(scale.1);
+    (surface, logical, (logical * output_scale) as f32)
+}
+
+/// PopupManager enumerates the whole popup tree under a root. GTK input regions
+/// describe hit testing only and may be empty, full, or unset.
+fn bar_style(rules: &RuleEngine, namespace: &str, is_layer: bool) -> Option<BarStyle> {
+    let fallback = match (namespace, is_layer) {
+        ("waybar", false) => 12.,
+        ("swaync-control-center", true) => 18.,
+        _ => return None,
+    };
+    let rule = rules.evaluate_layer(namespace);
+    Some(BarStyle {
+        is_layer,
+        blur: rule.blur.unwrap_or(BlurMode::Live),
+        radius: rule.geometry_corner_radius.unwrap_or(fallback).max(0.),
+        ignore_alpha: rule.ignore_alpha.unwrap_or(0.02),
+    })
+}
+
+struct BarStyle {
+    is_layer: bool,
+    blur: BlurMode,
+    radius: f64,
+    ignore_alpha: f32,
+}
+
+fn push_bar_surface<R>(
+    renderer: &mut R,
+    surface: &WlSurface,
+    origin: Point<f64, Logical>,
+    visuals: &mut AHashMap<ObjectId, BarSurface>,
+    style: BarStyle,
+    ctx: &SceneRenderCtx,
+    out: &mut impl ElementSink<SooprRenderElement<R>>,
+) -> Option<bool>
+where
+    R: GlesRenderBackend,
+    R::TextureId: Texture + Clone + Send + 'static,
+{
+    // Use the committed buffer extent, including GTK's transparent margins.
+    let size = smithay::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
+        state.surface_size()
+    })??;
+    if size.w <= 0 || size.h <= 0 {
+        return None;
+    }
+    let target = LogicalRect::new(
+        origin.x + ctx.output_loc.x,
+        origin.y + ctx.output_loc.y,
+        f64::from(size.w),
+        f64::from(size.h),
+    );
+    let visual = visuals.entry(surface.id()).or_insert_with(|| BarSurface {
+        target,
+        pivot: BarMotion::pivot(
+            ctx.bar_rect,
+            target,
+            ctx.pointer,
+            if style.is_layer {
+                soopr_config::schema::WindowAnchor::TopRight
+            } else {
+                soopr_config::schema::WindowAnchor::TopCursor
+            },
+        ),
+        is_layer: style.is_layer,
+        surface: surface.clone(),
+        output: ctx.output_id,
+        opened: Some(ctx.now),
+        last_frame: None,
+        effects: BarEffects {
+            blur: BlurMode::None,
+            mask: None,
+            shadow: None,
+            blur_ids: CachedBlurElementIds::default(),
+        },
+    });
+    visual.output = ctx.output_id;
+    visual.target = target;
+    let (rect, alpha) = BarMotion::sample_open(
+        &mut visual.opened,
+        target,
+        visual.pivot,
+        ctx.now,
+        ctx.bar_open,
+    );
+    let active = visual.opened.is_some();
+    if alpha <= 0.001 {
+        return Some(active);
+    }
+
+    let scale = (rect.width / target.width, rect.height / target.height);
+    let pos: Point<i32, Physical> =
+        (Point::from((rect.x, rect.y)) - ctx.output_loc).to_physical_precise_round(ctx.scale);
+    let elems: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+        renderer,
+        surface,
+        pos,
+        ctx.scale,
+        alpha,
+        Kind::Unspecified,
+    );
+    let id = Id::from_wayland_resource(surface);
+    let Some(root) = elems.iter().find(|el| el.id() == &id) else {
+        // A failed import must not fall through to a full-size first frame.
+        return Some(active);
+    };
+    let bounds = RescaleRenderElement::from_element(root, pos, scale).geometry(ctx.scale);
+    let radius = style.radius;
+    visual.effects.mask = None;
+    visual.effects.blur = style.blur;
+    if ctx.blur_cfg.enabled
+        && style.blur != BlurMode::None
+        && let WaylandSurfaceTexture::Texture(texture) = root.texture()
+        && let Some(texture) = renderer.extract_gles_texture(texture)
+        && texture.format().is_some()
+    {
+        visual.effects.mask = Some(BlurMaskSurfaceInfo {
+            texture,
+            src: root.src(),
+            dst: bounds,
+            transform: root.transform(),
+            ignore_alpha: style.ignore_alpha,
+        });
+    }
+    visual.last_frame = if ctx.bar_retract {
+        capture_surface_snapshot(
+            renderer,
+            root,
+            (target.width, target.height),
+            (0, 0).into(),
+            radius,
+        )
+        .map(|snapshot| (rect, alpha, ctx.ctx_id.clone(), snapshot))
+    } else {
+        None
+    };
+    let commit = root.current_commit();
+    for el in elems {
+        if el.id() == &id
+            && radius > 0.
+            && let Some(sh) = &ctx.shaders
+        {
+            let view = el.view();
+            let buf = el.buffer_size();
+            let uniforms = compute_clipped_surface_uniforms(
+                (target.width, target.height),
+                (f64::from(buf.w), f64::from(buf.h)),
+                view.src,
+                (f64::from(view.dst.w), f64::from(view.dst.h)),
+                (0., 0.),
+                (0., 0.),
+                scale,
+                el.transform(),
+                radius,
+                ctx.frac_scale,
+            );
+            let inner = if active {
+                ClippedInner::RescaledSurface(RescaleRenderElement::from_element(el, pos, scale))
+            } else {
+                ClippedInner::Surface(el)
+            };
+            out.push(SooprRenderElement::from(ClippedSurfaceElement::new(
+                inner,
+                sh.clipped_surface.clone(),
+                uniforms,
+                radius * scale.0.min(scale.1),
+                LogicalRect::new(0., 0., rect.width, rect.height),
+            )));
+        } else if active {
+            out.push(SooprRenderElement::from(
+                RescaleRenderElement::from_element(el, pos, scale),
+            ));
+        } else {
+            out.push(SooprRenderElement::from(el));
+        }
+    }
+    if ctx.blur_cfg.enabled && style.blur != BlurMode::None {
+        let mask = visual
+            .effects
+            .mask
+            .clone()
+            .map_or(MaskInput::CommitOnly(commit), |m| {
+                MaskInput::WithSurface(m, commit)
+            });
+        push_full_box_blur(
+            style.blur,
+            &mut visual.effects.blur_ids,
+            bounds,
+            blur::layer_radius_phys(radius * scale.0.min(scale.1), ctx.frac_scale, bounds.size),
+            alpha,
+            mask,
+            ctx,
+            out,
+        );
+    }
+    Some(active)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Internal render helper operating across disjoint layer/rule/blur tables"
@@ -972,6 +1711,8 @@ fn push_layer_list_elements<R>(
     layers: &[(DesktopLayerSurface, Point<i32, Logical>)],
     rules: &RuleEngine,
     tracked_layers: &mut AHashMap<ObjectId, TrackedLayerSurface>,
+    bar_surfaces: &mut AHashMap<ObjectId, BarSurface>,
+    any_anim_active: &mut bool,
     popup_blur_ids: &mut AHashMap<ObjectId, CachedBlurElementIds>,
     ctx: &SceneRenderCtx,
     only_exclusive: bool,
@@ -1001,6 +1742,23 @@ fn push_layer_list_elements<R>(
                 layer_loc.x + f64::from(popup_rel_loc.x - popup_geo.loc.x),
                 layer_loc.y + f64::from(popup_rel_loc.y - popup_geo.loc.y),
             ));
+            if matches!(popup, smithay::desktop::PopupKind::Xdg(_))
+                && let Some(style) = bar_style(rules, layer.namespace(), false)
+                && smithay::desktop::find_popup_root_surface(&popup)
+                    .is_ok_and(|root| &root == layer.wl_surface())
+                && let Some(active) = push_bar_surface(
+                    renderer,
+                    popup.wl_surface(),
+                    popup_logical,
+                    bar_surfaces,
+                    style,
+                    ctx,
+                    out,
+                )
+            {
+                *any_anim_active |= active;
+                continue;
+            }
             let popup_phys: Point<i32, Physical> =
                 popup_logical.to_physical_precise_round(ctx.scale);
             let popup_elems: Vec<WaylandSurfaceRenderElement<R>> =
@@ -1050,6 +1808,20 @@ fn push_layer_list_elements<R>(
         }
         let layer_loc = local_loc.to_f64();
         let layer_phys: Point<i32, Physical> = layer_loc.to_physical_precise_round(ctx.scale);
+        if let Some(style) = bar_style(rules, layer.namespace(), true)
+            && let Some(active) = push_bar_surface(
+                renderer,
+                layer.wl_surface(),
+                layer_loc,
+                bar_surfaces,
+                style,
+                ctx,
+                out,
+            )
+        {
+            *any_anim_active |= active;
+            continue;
+        }
         let dyn_layer = rules.evaluate_layer(truncate_match_subject(layer.namespace()));
 
         if is_background_layer
@@ -1182,7 +1954,8 @@ fn push_layer_list_elements<R>(
         .to_physical_precise_round::<_, i32>(ctx.scale);
 
         let bg_bounds = Rectangle::new((0, 0).into(), eff_size);
-        let corner_radius_phys = (corner_radius * ctx.frac_scale).max(0.0) as f32;
+        let corner_radius_phys =
+            blur::layer_radius_phys(corner_radius, ctx.frac_scale, layer_phys_bounds.size);
         if !matches!(dyn_layer.blur, Some(BlurMode::Xray | BlurMode::None))
             && let Some(rects) = resolve_surface_blur_region(layer.wl_surface(), bg_bounds)
         {
@@ -1253,7 +2026,10 @@ fn push_group_popups<R>(
             let popup_geo = popup.geometry();
             let popup_logical = Point::<f64, Logical>::from((
                 item.render_rect.x + ws_offset.0 + f64::from(popup_rel_loc.x - popup_geo.loc.x),
-                item.render_rect.y + ws_offset.1 + f64::from(popup_rel_loc.y - popup_geo.loc.y),
+                item.render_rect.y
+                    + f64::from(win.header_height(item.placement))
+                    + ws_offset.1
+                    + f64::from(popup_rel_loc.y - popup_geo.loc.y),
             ));
             let popup_phys: Point<i32, Physical> =
                 (popup_logical - ctx.output_loc).to_physical_precise_round(ctx.scale);
@@ -1270,7 +2046,9 @@ fn push_group_popups<R>(
             let blur_rects = resolve_surface_blur_region(popup.wl_surface(), bounds);
             let blur_origin_local = Point::<f64, Logical>::from((
                 item.render_rect.x + ws_offset.0 - ctx.output_loc.x + f64::from(popup_rel_loc.x),
-                item.render_rect.y + ws_offset.1 - ctx.output_loc.y + f64::from(popup_rel_loc.y),
+                item.render_rect.y + f64::from(win.header_height(item.placement)) + ws_offset.1
+                    - ctx.output_loc.y
+                    + f64::from(popup_rel_loc.y),
             ));
             for el in popup_elems {
                 out.push(SooprRenderElement::from(el));
@@ -1421,6 +2199,31 @@ where
     }
 
     let track = anim_tracks.get_mut(win_id)?;
+    if !window_visuals.contains_key(win_id) {
+        window_visuals.insert(win_id, WindowVisualState::default());
+    }
+
+    let vis = window_visuals.get_mut(win_id)?;
+    if !vis.opening_started && !is_outgoing {
+        if !win.is_maximized
+            && item.placement == WindowPlacement::Floating
+            && let Some(compact) = win.entrance(BarMotion::Open, ctx.bar_rect, item.render_rect)
+        {
+            if !crate::protocols::session::surface_has_committed_buffer(win.toplevel.wl_surface()) {
+                return None;
+            }
+            let opening = BarMotion::Open.track(
+                item.render_rect,
+                compact,
+                track.opacity.target(),
+                ctx.now,
+                ctx.bar_open,
+            );
+            track.rect = opening.rect;
+            track.opacity = opening.opacity;
+        }
+        vis.opening_started = true;
+    }
     let track_active = !track.is_complete_at(ctx.now);
     if track_active {
         *any_anim_active = true;
@@ -1450,10 +2253,6 @@ where
         sampled.rect.width,
         sampled.rect.height,
     );
-
-    if !window_visuals.contains_key(win_id) {
-        window_visuals.insert(win_id, WindowVisualState::default());
-    }
 
     if is_fullscreen {
         let is_scanout_candidate = item.is_fullscreen_direct_scanout_candidate
@@ -1511,10 +2310,8 @@ where
         return None;
     }
 
-    let corner_radius = dyn_rule
-        .rounding
-        .unwrap_or(ctx.default_corner_radius)
-        .max(0.0);
+    let header = win.header_height(item.placement);
+    let content_h = (local_rect.height - f64::from(header)).max(1.);
     let comm_w = win_geo_rect
         .map(|g| f64::from(g.size.w))
         .or_else(|| win.last_acked_size.map(|s| f64::from(s.w)))
@@ -1523,25 +2320,30 @@ where
     let comm_h = win_geo_rect
         .map(|g| f64::from(g.size.h))
         .or_else(|| win.last_acked_size.map(|s| f64::from(s.h)))
-        .unwrap_or(item.render_rect.height)
+        .unwrap_or(item.render_rect.height - f64::from(header))
         .max(1.0);
 
-    let needs_rescale =
-        (local_rect.width - comm_w).abs() > 1.0 || (local_rect.height - comm_h).abs() > 1.0;
+    let needs_rescale = (local_rect.width - comm_w).abs() > 1.0 || (content_h - comm_h).abs() > 1.0;
     let eff_sx = if needs_rescale {
         (local_rect.width / comm_w).clamp(0.05, 4.0)
     } else {
         1.0
     };
     let eff_sy = if needs_rescale {
-        (local_rect.height / comm_h).clamp(0.05, 4.0)
+        (content_h / comm_h).clamp(0.05, 4.0)
     } else {
         1.0
     };
 
+    let (corner_radius, scaled_radius, corner_radius_phys) = window_radii(
+        dyn_rule.rounding,
+        ctx.default_corner_radius,
+        (eff_sx, eff_sy),
+        ctx.frac_scale,
+    );
     let surf_logical = Point::<f64, Logical>::from((
         local_rect.x - f64::from(win_geo_loc.x) * eff_sx,
-        local_rect.y - f64::from(win_geo_loc.y) * eff_sy,
+        local_rect.y + f64::from(header) - f64::from(win_geo_loc.y) * eff_sy,
     ));
     let surf_phys: Point<i32, Physical> = surf_logical.to_physical_precise_round(ctx.scale);
 
@@ -1553,8 +2355,6 @@ where
         final_alpha,
         Kind::Unspecified,
     );
-    let vis = window_visuals.get_mut(win_id)?;
-
     let root_el_opt = raw_elems.iter().find(|e| e.id() == &root_id);
     let root_is_opaque =
         root_el_opt.is_some_and(|el| surface_element_is_fully_opaque(el, ctx.scale, final_alpha));
@@ -1564,6 +2364,23 @@ where
     let root_mask_commit = root_el_opt.map(|e| e.current_commit());
 
     if !is_outgoing && let Some(root_el) = root_el_opt {
+        vis.anchored = win
+            .entrance(BarMotion::Retract, ctx.bar_rect, item.render_rect)
+            .filter(|_| !win.is_maximized && item.placement == WindowPlacement::Floating)
+            .map(|compact| {
+                let blur = if root_is_opaque || blur_regions.contains_key(win_id) {
+                    BlurMode::None
+                } else {
+                    dyn_rule.blur.unwrap_or(ctx.blur_cfg.default_window_mode)
+                };
+                AnchoredEffects {
+                    overlay: win.is_overlay(),
+                    compact,
+                    blur,
+                    shadow: !dyn_rule.no_shadow,
+                    focused: item.is_focused,
+                }
+            });
         vis.last_snapshot = capture_surface_snapshot(
             renderer,
             root_el,
@@ -1573,8 +2390,6 @@ where
         )
         .map(|s| (ctx.ctx_id.clone(), s));
     }
-
-    let scaled_radius = corner_radius * eff_sx.min(eff_sy);
 
     // 1. Hollow Oklab gradient border ring (`border.frag`).
     if ctx.snapped_border > 0.0
@@ -1597,6 +2412,50 @@ where
         )));
     }
 
+    if header > 0 {
+        let hover = ctx
+            .header_hover
+            .filter(|(id, _)| *id == win_id)
+            .map(|(_, action)| action);
+        let title = if win.title.is_empty() {
+            &win.app_id
+        } else {
+            &win.title
+        };
+        let style = HeaderStyle {
+            width: item.configure_size.0.max(1),
+            scale: ctx.frac_scale,
+            radius: corner_radius,
+            hover,
+            maximized: win.is_maximized,
+            dark: ctx.dark,
+        };
+        if vis
+            .header
+            .as_ref()
+            .is_none_or(|old| old.style != style || old.title != *title)
+        {
+            vis.header = HeaderBuffer::new(style, title);
+        }
+        let origin = Point::<f64, Logical>::from((local_rect.x, local_rect.y));
+        if let Some(cache) = &vis.header
+            && let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                origin.to_physical(ctx.scale),
+                &cache.buffer,
+                Some(final_alpha),
+                None,
+                Some((local_rect.width.round().max(1.) as i32, header).into()),
+                Kind::Unspecified,
+            )
+        {
+            out.push(SooprRenderElement::from(element));
+        }
+    }
+
+    // Include the header in the clipping rectangle so the shared seam stays square.
+    let inset = f64::from(header) / eff_sy;
+    let clip_y = f64::from(win_geo_loc.y) - inset;
     // 2. Surface tree (single-pass SDF rounded-corner & CSD-crop via `clipped_surface.frag`).
     let need_clip_shader = corner_radius > 0.0 || has_csd_crop;
     for el in raw_elems {
@@ -1610,11 +2469,11 @@ where
             let view = el.view();
             let buf_log = el.buffer_size();
             let uniforms = compute_clipped_surface_uniforms(
-                (comm_w, comm_h),
+                (comm_w, comm_h + inset),
                 (f64::from(buf_log.w), f64::from(buf_log.h)),
                 view.src,
                 (f64::from(view.dst.w), f64::from(view.dst.h)),
-                (f64::from(win_geo_loc.x), f64::from(win_geo_loc.y)),
+                (f64::from(win_geo_loc.x), clip_y),
                 sub_off,
                 (eff_sx, eff_sy),
                 el.transform(),
@@ -1623,9 +2482,9 @@ where
             );
             let clip_local = LogicalRect::new(
                 (f64::from(win_geo_loc.x) - sub_off.0) * eff_sx,
-                (f64::from(win_geo_loc.y) - sub_off.1) * eff_sy,
+                (clip_y - sub_off.1) * eff_sy,
                 comm_w * eff_sx,
-                comm_h * eff_sy,
+                (comm_h + inset) * eff_sy,
             );
             let inner = if needs_rescale {
                 ClippedInner::RescaledSurface(RescaleRenderElement::from_element(
@@ -1659,13 +2518,12 @@ where
             (local_rect.width.max(1.0), local_rect.height.max(1.0)).into(),
         )
         .to_physical_precise_round::<_, i32>(ctx.scale);
-        let corner_radius_phys = (scaled_radius * ctx.frac_scale).max(0.0) as f32;
 
         if let Some(req_rects) = blur_regions.get(win_id) {
             push_blur_regions_for_rects(
                 req_rects,
                 &mut vis.blur_ids,
-                Point::from((local_rect.x, local_rect.y)),
+                Point::from((local_rect.x, local_rect.y + f64::from(header))),
                 (eff_sx, eff_sy),
                 win_phys_rect,
                 corner_radius_phys,
@@ -1674,7 +2532,7 @@ where
                 ctx,
                 out,
             );
-        } else if !root_is_opaque {
+        } else if !root_is_opaque || header > 0 {
             let blur_mode = dyn_rule.blur.unwrap_or(ctx.blur_cfg.default_window_mode);
             push_full_box_blur(
                 blur_mode,
@@ -1794,8 +2652,14 @@ fn push_full_box_blur<R>(
             }));
         }
         BlurMode::Live => {
-            let (id, commit) =
-                blur_ids.live_id_and_commit(0, state_key, mask_commit, clipped_phys, &ctx.blur_cfg);
+            let (id, commit) = blur_ids.live_id_and_commit(
+                0,
+                state_key,
+                mask_commit,
+                clipped_phys,
+                phys_rect,
+                &ctx.blur_cfg,
+            );
             out.push(SooprRenderElement::from(LiveBlurElement {
                 id,
                 commit,
@@ -1886,38 +2750,25 @@ fn push_blur_regions_for_rects<R>(
             continue;
         }
 
-        let is_full_window = corner_radius_phys > 0.0
-            && (bounded.loc.x - surface_phys_bounds.loc.x).abs() <= 2
-            && (bounded.loc.y - surface_phys_bounds.loc.y).abs() <= 2
-            && (bounded.size.w - surface_phys_bounds.size.w).abs() <= 2
-            && (bounded.size.h - surface_phys_bounds.size.h).abs() <= 2;
-        let eff_r = if is_full_window {
-            corner_radius_phys
-        } else {
-            0.0
-        };
-        let clip_orig = if is_full_window {
-            surface_phys_bounds.loc
-        } else {
-            bounded.loc
-        };
-        let clip_sz = if is_full_window {
-            surface_phys_bounds.size
-        } else {
-            bounded.size
-        };
-
-        let state_key = (eff_r.round() as u32) ^ alpha_bits;
-        let (id, commit) =
-            blur_ids.live_id_and_commit(idx, state_key, mask_commit, bounded, &ctx.blur_cfg);
+        // Damage and capture are region-local, but even a partial region at
+        // a corner must be clipped against the full rounded surface.
+        let state_key = (corner_radius_phys.round() as u32) ^ alpha_bits;
+        let (id, commit) = blur_ids.live_id_and_commit(
+            idx,
+            state_key,
+            mask_commit,
+            bounded,
+            surface_phys_bounds,
+            &ctx.blur_cfg,
+        );
         out.push(SooprRenderElement::from(LiveBlurElement {
             id,
             commit,
             phys_geometry: bounded,
             capture_bounds: ctx.capture_bounds(bounded),
-            clip_origin_phys: clip_orig,
-            clip_size_phys: clip_sz,
-            corner_radius_phys: eff_r,
+            clip_origin_phys: surface_phys_bounds.loc,
+            clip_size_phys: surface_phys_bounds.size,
+            corner_radius_phys,
             alpha,
             passes: ctx.blur_passes,
             fbo_depth: ctx.blur_fbo_depth,
@@ -1931,9 +2782,9 @@ fn push_blur_regions_for_rects<R>(
     }
 }
 
-fn push_closing_windows_for_workspace<R>(
-    closing_windows: &mut [ClosingWindowVisual],
-    workspace_id: WorkspaceId,
+fn push_closing_windows<R>(
+    closing_windows: &mut [ClosingAnimation],
+    layer: ClosingLayer,
     ws_offset: (f64, f64),
     ws_alpha: f32,
     any_anim_active: &mut bool,
@@ -1946,16 +2797,20 @@ fn push_closing_windows_for_workspace<R>(
         return;
     };
 
-    for closing in closing_windows {
-        if closing.workspace != Some(workspace_id) || closing.context_id != ctx.ctx_id {
+    for ClosingAnimation {
+        frame: closing,
+        track,
+    } in closing_windows
+    {
+        if closing.layer != layer || closing.context_id != ctx.ctx_id {
             continue;
         }
-        let (rect, opacity) = closing.track.tick(ctx.now);
+        let (rect, opacity) = track.tick(ctx.now);
         if closing.last_sampled != Some((rect, opacity)) {
             closing.last_sampled = Some((rect, opacity));
             closing.commit.increment();
         }
-        if !closing.track.is_complete_at(ctx.now) {
+        if !track.is_complete_at(ctx.now) {
             *any_anim_active = true;
         }
 
@@ -2014,6 +2869,62 @@ fn push_closing_windows_for_workspace<R>(
             program: sh.clipped_surface.clone(),
             uniforms,
         }));
+        if let Some(effects) = closing.effects.as_mut() {
+            let local = LogicalRect::new(local_x, local_y, rect.width, rect.height);
+            let bounds = Rectangle::<f64, Logical>::new(
+                (local_x, local_y).into(),
+                (rect.width, rect.height).into(),
+            )
+            .to_physical_precise_round::<_, i32>(ctx.scale);
+            let radius = closing.snapshot.corner_radius_logical * sx.min(sy);
+            if ctx.blur_cfg.enabled && effects.blur != BlurMode::None {
+                let mask = effects.mask.clone().map(|mut info| {
+                    info.dst = phys_geometry;
+                    MaskInput::WithSurface(info, closing.commit)
+                });
+                push_full_box_blur(
+                    effects.blur,
+                    &mut effects.blur_ids,
+                    bounds,
+                    blur::layer_radius_phys(radius, ctx.frac_scale, bounds.size),
+                    eff_alpha,
+                    mask,
+                    ctx,
+                    out,
+                );
+            }
+            if ctx.shadow_cfg.enabled
+                && let Some((shadow, focused)) = &mut effects.shadow
+            {
+                let params = ShadowParams::compute(
+                    local,
+                    radius,
+                    &ctx.shadow_cfg,
+                    ctx.sampled_theme.shadow_color,
+                    *focused,
+                    eff_alpha,
+                    ctx.frac_scale,
+                );
+                out.push(SooprRenderElement::from(shadow.build_element(
+                    &ctx.ctx_id,
+                    &sh.shadow,
+                    params,
+                )));
+            }
+        }
+    }
+}
+
+// A fast SHM upload consumes the attachment before Smithay builds a surface
+// view. Its tree traversal can then skip the root. Only finish committed
+// callbacks still left after send_frame, never the next pending commit.
+fn finish_layer_callbacks(layer: WlrLayer, attrs: &mut SurfaceAttributes, frame_time: Duration) {
+    if !matches!(layer, WlrLayer::Background | WlrLayer::Bottom) {
+        return;
+    }
+    let millis = u32::try_from(frame_time.as_millis() & u128::from(u32::MAX)).unwrap_or_default();
+    for callback in attrs.frame_callbacks.drain(..) {
+        callback.done(millis);
     }
 }
 
@@ -2237,6 +3148,11 @@ pub fn post_render_output(
         layer.send_frame(output, frame_time, Some(Duration::ZERO), |surf, states| {
             surface_primary_scanout_output(surf, states).or_else(|| Some(output.clone()))
         });
+        let level = layer.layer();
+        compositor::with_states(layer.wl_surface(), |states| {
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            finish_layer_callbacks(level, attrs.current(), frame_time);
+        });
     }
 
     for item in visible_windows {
@@ -2434,11 +3350,16 @@ pub fn drain_surface_tree_callbacks_dual(root: &WlSurface, now_ms: u32) {
 pub struct CursorBuffer {
     pub buffer: MemoryRenderBuffer,
     pub hotspot: Point<i32, Physical>,
+    source_size: Size<i32, Logical>,
+    logical_size: Size<i32, Logical>,
 }
 
 #[derive(Default, Debug)]
 pub struct CursorCache {
-    // XCURSOR_THEME is fixed for the session. Polarity selects the Catppuccin variant.
+    // The default arrow and all named shapes share one generation across outputs.
+    size: Option<u32>,
+    theme: Option<&'static str>,
+    dark: Option<bool>,
     buffers: std::cell::RefCell<AHashMap<CursorKey, CursorBuffer>>,
 }
 
@@ -2457,6 +3378,21 @@ fn named_icon(status: &CursorImageStatus) -> Option<CursorIcon> {
 }
 
 impl CursorCache {
+    pub fn configure(&mut self, size: Option<u32>, active: &soopr_ipc::ThemeGpuUniforms) {
+        let dark = active.is_dark;
+        // A selected preset takes precedence over an inherited desktop cursor.
+        let managed = matches!(
+            active.theme_name.as_str(),
+            "catppuccin-mocha" | "catppuccin-latte"
+        );
+        if self.size != size || self.dark != Some(dark) || self.theme.is_some() != managed {
+            self.size = size;
+            self.dark = Some(dark);
+            self.theme = managed.then(|| cursor_theme("", dark));
+            self.buffers.get_mut().clear();
+        }
+    }
+
     pub fn resolve(
         &self,
         status: &CursorImageStatus,
@@ -2465,7 +3401,10 @@ impl CursorCache {
         default: Option<&CursorBuffer>,
     ) -> Option<CursorBuffer> {
         let icon = named_icon(status)?;
-        if icon == CursorIcon::Default
+        // KMS preloads an arrow at the session size. A live override must bypass it.
+        if self.size.is_none()
+            && self.theme.is_none()
+            && icon == CursorIcon::Default
             && let Some(buffer) = default
         {
             return Some(buffer.clone());
@@ -2473,13 +3412,14 @@ impl CursorCache {
         let key = CursorKey {
             dark,
             icon,
-            scale_milli: (scale.clamp(0.5, 4.0) * 1000.0).round() as u32,
+            scale_milli: (scale.clamp(0.25, soopr_config::schema::MAX_OUTPUT_SCALE) * 1000.0)
+                .round() as u32,
         };
         let mut buffers = self.buffers.try_borrow_mut().ok()?;
         Some(
             buffers
                 .entry(key)
-                .or_insert_with(|| create_cursor_buffer(scale, dark, icon))
+                .or_insert_with(|| create_cursor_buffer(scale, dark, icon, self.size, self.theme))
                 .clone(),
         )
     }
@@ -2489,10 +3429,9 @@ fn cursor_names(icon: &CursorIcon) -> impl Iterator<Item = &str> {
     std::iter::once(icon.name()).chain(icon.alt_names().iter().copied())
 }
 
-fn themed_cursor(size: u32, is_dark: bool, icon: CursorIcon) -> Option<CursorBuffer> {
-    let name = std::env::var("XCURSOR_THEME").unwrap_or_default();
-    let name = if matches!(
-        name.as_str(),
+fn cursor_theme(name: &str, is_dark: bool) -> &str {
+    if matches!(
+        name,
         "" | "catppuccin-mocha-light-cursors" | "catppuccin-latte-dark-cursors"
     ) {
         if is_dark {
@@ -2501,8 +3440,11 @@ fn themed_cursor(size: u32, is_dark: bool, icon: CursorIcon) -> Option<CursorBuf
             "catppuccin-latte-dark-cursors"
         }
     } else {
-        &name
-    };
+        name
+    }
+}
+
+fn themed_cursor(size: u32, scale: f64, name: &str, icon: CursorIcon) -> Option<CursorBuffer> {
     let theme = xcursor::CursorTheme::load(name);
     let user =
         std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share/icons"));
@@ -2518,45 +3460,93 @@ fn themed_cursor(size: u32, is_dark: bool, icon: CursorIcon) -> Option<CursorBuf
             })
         })?;
     let images = xcursor::parser::parse_xcursor(&std::fs::read(path).ok()?)?;
+    let target = (f64::from(size) * scale).round() as u32;
     let image = images
         .into_iter()
         .filter(|i| {
-            (1..=64).contains(&i.width)
-                && (1..=64).contains(&i.height)
+            (1..=512).contains(&i.width)
+                && (1..=512).contains(&i.height)
                 && i.xhot < i.width
                 && i.yhot < i.height
         })
-        .min_by_key(|i| i.size.abs_diff(size))?;
-    // Xcursor stores little-endian premultiplied ARGB in file order.
+        .min_by_key(|i| i.size.abs_diff(target))?;
+    // XCursor nominal sizes are only for frame selection. The actual frame
+    // can be rectangular or larger than its nominal size.
+    cursor_frame(
+        &image.pixels_rgba,
+        (image.width as i32, image.height as i32).into(),
+        (image.xhot as i32, image.yhot as i32).into(),
+        size,
+        scale,
+    )
+}
+
+fn cursor_frame(
+    pixels: &[u8],
+    source: Size<i32, Logical>,
+    hotspot: Point<i32, Logical>,
+    size: u32,
+    scale: f64,
+) -> Option<CursorBuffer> {
+    // Buffer scale is one. Always sample the entire bitmap, scaling only
+    // the destination and mapping each hotspot axis to its rounded extent.
+    let len = source.w.checked_mul(source.h)?.checked_mul(4)?;
+    if pixels.len() != usize::try_from(len).ok()? {
+        return None;
+    }
+    let factor = f64::from(size) / f64::from(source.w.max(source.h));
+    let logical = |n| (f64::from(n) * factor).round().max(1.0) as i32;
+    let dst = Size::from((logical(source.w), logical(source.h)));
+    let physical = |pos, src, dest| {
+        let extent = (f64::from(dest) * scale).round().max(1.0);
+        (f64::from(pos) * extent / f64::from(src))
+            .round()
+            .min(extent - 1.0) as i32
+    };
     Some(CursorBuffer {
         buffer: MemoryRenderBuffer::from_slice(
-            &image.pixels_rgba,
+            pixels,
             Fourcc::Argb8888,
-            (image.width as i32, image.height as i32),
+            (source.w, source.h),
             1,
             Transform::Normal,
             None,
         ),
-        hotspot: (image.xhot as i32, image.yhot as i32).into(),
+        hotspot: (
+            physical(hotspot.x, source.w, dst.w),
+            physical(hotspot.y, source.h, dst.h),
+        )
+            .into(),
+        source_size: source,
+        logical_size: dst,
     })
 }
 
+pub(crate) fn cursor_size(size: Option<u32>) -> u32 {
+    size.or_else(|| std::env::var("XCURSOR_SIZE").ok()?.parse().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(24)
+}
+
 pub fn create_default_cursor_buffer(scale: f64, is_dark: bool) -> CursorBuffer {
-    create_cursor_buffer(scale, is_dark, CursorIcon::Default)
+    create_cursor_buffer(scale, is_dark, CursorIcon::Default, None, None)
 }
 
 /// Resolve once per output scale. Keep the built-in arrow for minimal systems.
 #[must_use]
-fn create_cursor_buffer(scale: f64, is_dark: bool, icon: CursorIcon) -> CursorBuffer {
-    let size = std::env::var("XCURSOR_SIZE")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|s| *s > 0)
-        .unwrap_or(24);
-    let dim = (f64::from(size) * scale.clamp(1.0, 2.5))
-        .round()
-        .clamp(8.0, 64.0) as i32;
-    if let Some(cursor) = themed_cursor(dim as u32, is_dark, icon) {
+fn create_cursor_buffer(
+    scale: f64,
+    is_dark: bool,
+    icon: CursorIcon,
+    size: Option<u32>,
+    theme: Option<&str>,
+) -> CursorBuffer {
+    let size = cursor_size(size).clamp(1, 128);
+    let scale = scale.clamp(0.25, soopr_config::schema::MAX_OUTPUT_SCALE);
+    let dim = (f64::from(size) * scale).round().max(1.0) as i32;
+    let configured = std::env::var("XCURSOR_THEME").unwrap_or_default();
+    let name = theme.unwrap_or_else(|| cursor_theme(&configured, is_dark));
+    if let Some(cursor) = themed_cursor(size, scale, name, icon) {
         return cursor;
     }
     let len = usize::try_from(dim.saturating_mul(dim).saturating_mul(4)).unwrap_or(24 * 24 * 4);
@@ -2605,8 +3595,11 @@ fn create_cursor_buffer(scale: f64, is_dark: bool, icon: CursorIcon) -> CursorBu
         }
     }
 
+    let side = size as i32;
     CursorBuffer {
         hotspot: Point::default(),
+        source_size: (dim, dim).into(),
+        logical_size: (side, side).into(),
         buffer: MemoryRenderBuffer::from_slice(
             &pixels,
             Fourcc::Argb8888,
@@ -2658,12 +3651,211 @@ pub fn init_output_scratch() -> (
 pub type OutputRenderRef<'a> = &'a OutputRuntime;
 
 #[cfg(test)]
-mod cursor_tests {
+mod tests {
+    #[test]
+    fn waybar_popup_and_control_center_repaint_through_retract() -> Result<(), String> {
+        use super::{BarMotion, BlurMode, Duration, LogicalRect, bar_style};
+        use crate::{backend::RedrawState, state::needs_animation_frame};
+        let cfg = soopr_config::parse_and_validate_str(
+            include_str!("../../../../defaults/soopr.toml"),
+            std::path::Path::new("soopr.toml"),
+        )
+        .map_err(|e| e.to_string())?;
+        let anim = &cfg.config.animations;
+        let rules = &cfg.rules;
+        assert!(bar_style(rules, "waybar", true).is_none());
+        assert!(bar_style(rules, "swaync-notification-window", true).is_none());
+        assert!(bar_style(rules, "other", false).is_none());
+        // The selector only accepts the root namespace and role, so an unset
+        // (full) input region takes exactly the same path as an empty one.
+        for (name, layer, radius) in [("waybar", false, 12.), ("swaync-control-center", true, 18.)]
+        {
+            let style = bar_style(rules, name, layer).ok_or("missing bar animation")?;
+            assert_eq!(style.blur, BlurMode::Live);
+            assert_eq!(style.radius, radius);
+            let target = LogicalRect::new(12., 35., 240., 60.);
+            let duration = BarMotion::Open.duration(anim);
+            let pivot = 38.;
+            let mut opened = Some(Duration::ZERO);
+            let needs = |active| needs_animation_frame(active, true, &RedrawState::Idle);
+            for now in [Duration::ZERO, duration / 2, duration] {
+                let (rect, alpha) =
+                    BarMotion::sample_open(&mut opened, target, pivot, now, duration);
+                assert_eq!(needs(opened.is_some()), now < duration);
+                let scale = (rect.width / target.width, rect.height / target.height);
+                let (_, _, clip_radius) = super::window_radii(Some(radius), 0., scale, 1.5);
+                let bounds = smithay::utils::Size::from((
+                    (rect.width * 1.5).round() as i32,
+                    (rect.height * 1.5).round() as i32,
+                ));
+                let blur_radius =
+                    super::blur::layer_radius_phys(radius * scale.0.min(scale.1), 1.5, bounds);
+                assert_eq!(clip_radius, blur_radius);
+                if now.is_zero() {
+                    assert_eq!((bounds.w, bounds.h), (137, 25));
+                }
+                if now.is_zero() {
+                    assert_eq!(alpha, 0.);
+                    assert_eq!(rect, BarMotion::Open.compact(target, pivot));
+                } else if now == duration {
+                    assert_eq!((rect, alpha), (target, 1.));
+                } else {
+                    assert!((0.0..1.).contains(&alpha));
+                }
+            }
+            let close = BarMotion::Retract.duration(anim);
+            let track = BarMotion::Retract.track(
+                target,
+                BarMotion::Retract.compact(target, pivot),
+                1.,
+                duration,
+                close,
+            );
+            assert!(needs(!track.is_complete_at(duration + close / 2)));
+            assert!(!needs(!track.is_complete_at(duration + close)));
+            assert!(!needs_animation_frame(true, false, &RedrawState::Idle));
+            assert!(!needs_animation_frame(true, true, &RedrawState::Queued));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn header_is_translucent_rounded_and_hover_changes_each_button() -> Result<(), String> {
+        use super::{HeaderAction, HeaderStyle, header_paint};
+        let mut style = HeaderStyle {
+            width: 300,
+            scale: 1.5,
+            radius: 14.,
+            hover: None,
+            maximized: false,
+            dark: true,
+        };
+        let draw = |style: &HeaderStyle| {
+            header_paint::draw(style, "Terminal — λ 🦀").ok_or("drawing header failed")
+        };
+        let (pixels, size) = draw(&style)?;
+        assert_eq!(size, (450, 42));
+        assert_eq!(pixels.get(3), Some(&0));
+        assert!(matches!(pixels.get(450 * 4 * 20 + 3), Some(1..=254)));
+        style.maximized = true;
+        assert_ne!(draw(&style)?.0, pixels);
+        style.maximized = false;
+        for action in [
+            HeaderAction::Minimize,
+            HeaderAction::ToggleMaximize,
+            HeaderAction::Close,
+        ] {
+            style.hover = Some(action);
+            assert!(draw(&style)?.0 != pixels);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clock_rule_controls_clip_border_and_blur() {
+        assert_eq!(
+            super::window_radii(Some(20.), 8., (1., 1.), 1.5),
+            (20., 20., 30.)
+        );
+        assert_eq!(
+            super::window_radii(Some(20.), 8., (0.8, 0.9), 1.25),
+            (20., 16., 20.)
+        );
+    }
+
     use super::{CursorIcon, CursorImageStatus, WlSurface, cursor_names, named_icon};
+    use smithay::reexports::wayland_server::protocol::wl_callback::{self, WlCallback};
     use smithay::reexports::wayland_server::{
         Client, DataInit, Dispatch, Display, DisplayHandle, protocol::wl_surface,
     };
+
+    #[test]
+    fn cursor_48_samples_the_full_frame_and_scales_the_hotspot() -> Result<(), String> {
+        for (width, height, scale, expected) in [
+            (32, 32, 1.0, (24, 12)),
+            (48, 48, 1.25, (30, 15)),
+            (80, 96, 2.0, (40, 24)),
+        ] {
+            let pixels = vec![255; (width * height * 4) as usize];
+            let mut cursor = super::cursor_frame(
+                &pixels,
+                (width, height).into(),
+                (width / 2, height / 4).into(),
+                48,
+                scale,
+            )
+            .ok_or("invalid frame")?;
+            assert_eq!(cursor.source_size, (width, height).into());
+            cursor.buffer.render().draw(|data| {
+                assert_eq!(data.len(), pixels.len());
+                assert_eq!(data.last(), Some(&255));
+                Ok::<_, String>(Vec::new())
+            })?;
+            assert_eq!(cursor.logical_size.h, 48);
+            assert_eq!(cursor.hotspot, expected.into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reload_replaces_named_and_preloaded_cursors() -> Result<(), String> {
+        let (_events, _display, mut state) = super::State::new_headless_for_test()?;
+        let arrow = CursorImageStatus::default_named();
+        let hand = CursorImageStatus::Named(CursorIcon::Pointer);
+        let old = super::create_default_cursor_buffer(1.0, true);
+        for (size, dark) in [(24, true), (36, true), (48, true), (48, false)] {
+            state.core.active_theme.is_dark = dark;
+            state.core.active_theme.theme_name = if dark {
+                "catppuccin-mocha"
+            } else {
+                "catppuccin-latte"
+            }
+            .into();
+            let mut config = soopr_config::ValidatedConfig::default();
+            std::sync::Arc::make_mut(&mut config.config)
+                .theme
+                .cursor_size = Some(size);
+            state.apply_validated_config(config);
+            if !dark {
+                // Theme IPC queues a redraw without requiring another size edit.
+                state.schedule_all_outputs_redraw();
+            }
+            let cache = &state.core.capture.cursors;
+            assert_eq!(cache.size, Some(size));
+            assert_eq!(cache.theme, Some(super::cursor_theme("", dark)));
+            assert!(cache.buffers.borrow().is_empty());
+            for status in [&arrow, &hand] {
+                let buffer = cache
+                    .resolve(status, 1.0, dark, Some(&old))
+                    .ok_or("cursor missing")?;
+                assert_eq!(
+                    buffer.logical_size.w.max(buffer.logical_size.h),
+                    size as i32
+                );
+            }
+            assert_eq!(cache.buffers.borrow().len(), 2);
+        }
+        let mocha = "catppuccin-mocha-light-cursors";
+        let latte = "catppuccin-latte-dark-cursors";
+        assert_eq!(super::cursor_theme(mocha, false), latte);
+        assert_eq!(super::cursor_theme(latte, true), mocha);
+        Ok(())
+    }
+
     struct TestServer;
+    impl Dispatch<WlCallback, ()> for TestServer {
+        fn request(
+            _: &mut Self,
+            _: &Client,
+            _: &WlCallback,
+            _: wl_callback::Request,
+            _: &(),
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, Self>,
+        ) {
+        }
+    }
+
     impl Dispatch<WlSurface, ()> for TestServer {
         fn request(
             _: &mut Self,
@@ -2699,6 +3891,47 @@ mod cursor_tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(named_icon(&CursorImageStatus::Surface(surface)), None);
         assert_eq!(named_icon(&CursorImageStatus::Hidden), None);
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_background_commits_finish_frames_across_vblank() -> Result<(), String> {
+        use super::{Duration, State, SurfaceAttributes, WlrLayer, finish_layer_callbacks};
+        use crate::{backend::RedrawState, render::blur::OutputBlurState};
+        use smithay::reexports::{calloop::EventLoop, wayland_server::Resource};
+
+        let event_loop = EventLoop::<State>::try_new().map_err(|e| e.to_string())?;
+        let display = Display::<TestServer>::new().map_err(|e| e.to_string())?;
+        let mut handle = display.handle();
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+        let client = handle
+            .insert_client(socket, std::sync::Arc::new(()))
+            .map_err(|e| e.to_string())?;
+        let mut attrs = SurfaceAttributes::default();
+        let mut blur = OutputBlurState::default();
+        let mut redraw = RedrawState::Idle;
+        for (tick, level) in [
+            (0, WlrLayer::Background),
+            (16, WlrLayer::Background),
+            (32, WlrLayer::Bottom),
+        ] {
+            let now = Duration::from_millis(tick);
+            let callback = client
+                .create_resource::<WlCallback, _, TestServer>(&handle, 1, ())
+                .map_err(|e| e.to_string())?;
+            attrs.frame_callbacks.push(callback.clone());
+            blur.on_background_commit(now);
+            assert!(std::mem::take(&mut blur.full_damage_pending));
+            assert!(std::mem::take(&mut blur.xray_dirty));
+            if !redraw.queue_redraw(&event_loop.handle()) {
+                assert!(redraw.on_vblank());
+            }
+            assert!(matches!(redraw, RedrawState::Queued));
+            finish_layer_callbacks(level, &mut attrs, now);
+            assert!(!callback.is_alive());
+            assert!(attrs.frame_callbacks.is_empty());
+            redraw.mark_waiting_for_vblank();
+        }
         Ok(())
     }
 }

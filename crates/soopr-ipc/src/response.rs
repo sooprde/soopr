@@ -44,6 +44,33 @@ pub struct WorkspaceInfo {
     pub focused_window_id: Option<u64>,
 }
 
+/// A separate snapshot keeps the original workspaces query and event format stable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceModes {
+    pub default_mode: crate::WorkspaceMode,
+    pub workspaces: Vec<WorkspaceModeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceModeInfo {
+    pub id: u64,
+    pub name: String,
+    pub active: bool,
+    pub effective_mode: crate::WorkspaceMode,
+    pub mode_override: Option<crate::WorkspaceMode>,
+    pub workspace_windows: usize,
+    pub popup_windows: usize,
+}
+
+/// Shelf entries are independent of workspace placement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinimizedWindow {
+    pub id: u64,
+    pub app_id: String,
+    pub title: String,
+    pub tier: String,
+}
+
 /// Exclusive window placement mode reported over IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,7 +145,9 @@ pub enum Response {
     },
     Outputs(Vec<OutputInfo>),
     Workspaces(Vec<WorkspaceInfo>),
+    WorkspaceModes(WorkspaceModes),
     Windows(Vec<WindowInfo>),
+    Minimized(Vec<MinimizedWindow>),
     ActiveWindow(Option<WindowInfo>),
     Layers(Vec<LayerInfo>),
 }

@@ -8,10 +8,12 @@ pub mod response;
 use serde::{Deserialize, Serialize};
 
 pub use event::Event;
-pub use request::{Action, DpmsAction, IpcDirection, MAX_REQUEST_LINE_BYTES, Request};
+pub use request::{
+    Action, DpmsAction, IpcDirection, MAX_REQUEST_LINE_BYTES, Request, WorkspaceMode,
+};
 pub use response::{
-    LayerInfo, LayerInteractivityInfo, LayerLevelInfo, OutputInfo, RectInfo, Reply, Response,
-    WindowInfo, WindowModeInfo, WorkspaceInfo,
+    LayerInfo, LayerInteractivityInfo, LayerLevelInfo, MinimizedWindow, OutputInfo, RectInfo,
+    Reply, Response, WindowInfo, WindowModeInfo, WorkspaceInfo, WorkspaceModeInfo, WorkspaceModes,
 };
 
 /// Environment variable pointing to `sooprwm`'s active Unix domain control socket.
@@ -113,6 +115,16 @@ mod tests {
             Request::Version,
             Request::Outputs,
             Request::Workspaces,
+            Request::WorkspaceModes,
+            Request::Dispatch(Action::ToggleWorkspaceMode),
+            Request::Dispatch(Action::SetWorkspaceMode {
+                id: Some(3),
+                mode: Some(super::WorkspaceMode::Floating),
+            }),
+            Request::Dispatch(Action::SetWorkspaceMode {
+                id: None,
+                mode: None,
+            }),
             Request::Windows,
             Request::ActiveWindow,
             Request::Layers,

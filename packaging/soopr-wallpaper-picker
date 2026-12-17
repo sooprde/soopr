@@ -14,6 +14,7 @@ os.environ["GTK_USE_PORTAL"] = "0"
 # GTK 4 can still select the desktop portal when a session bus is present.
 os.environ["GDK_DEBUG"] = ",".join(filter(None, (os.getenv("GDK_DEBUG"), "no-portals")))
 
+import cairo
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -32,15 +33,18 @@ FORMATS = {"png": (".png",), "jpeg": (".jpg", ".jpeg"), "webp": (".webp",)}
 CSS = """
 @define-color accent @accent_bg_color;
 @define-color on_accent @accent_fg_color;
-window.picker { background: @window_bg_color; color: @window_fg_color; border-radius: 18px; }
+window.picker { background: transparent; color: @window_fg_color; box-shadow: none; }
+.picker .panel { background: @soopr_panel_bg; border: 1px solid @soopr_panel_border;
+    border-radius: 18px; }
 .picker button { padding: 0; margin: 0; border: none; background: none;
     min-height: 0; min-width: 0; box-shadow: none; color: inherit; }
 .picker .heading { font-weight: 700; font-size: 16px; }
-.picker .close { border-radius: 50%; font-size: 19px; color: alpha(@window_fg_color, .75); }
-.picker .close:hover { background: alpha(@window_fg_color, .09); }
-.picker .tile { background: @card_bg_color; border-radius: 12px; }
-.picker .upload { background: alpha(@window_fg_color, .065); font-size: 32px;
-    box-shadow: inset 0 0 0 1px alpha(@window_fg_color, .12); }
+.picker .close { border-radius: 50%; font-size: 19px; color: alpha(@window_fg_color, .85);
+    background: alpha(@window_fg_color, .08); }
+.picker .close:hover { background: alpha(@window_fg_color, .16); }
+.picker .tile { background: @soopr_card_bg; border-radius: 12px; }
+.picker .upload { background: @soopr_card_bg; font-size: 32px;
+    box-shadow: inset 0 0 0 1px @soopr_panel_border; }
 .picker .ring { border-radius: 12px; }
 .picker .tile:hover .ring, .picker .upload:hover { box-shadow: inset 0 0 0 2px alpha(@accent, .65); }
 .picker .tile .ring.active { box-shadow: inset 0 0 0 2px @accent; }
@@ -127,6 +131,7 @@ def list_images():
 
 
 def set_wallpaper(path):
+    # The engine reads the saved preset and refreshes all clients in the same request.
     result = subprocess.run(["sooprtheme", "--json", "wallpaper", "--", str(path)],
                             capture_output=True, text=True, timeout=60)
     if result.returncode or json.loads(result.stdout).get("wallpaper_applied") is not True:
@@ -139,6 +144,35 @@ def close_panel():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+class ForegroundIcon(Gtk.DrawingArea):
+    # GTK caches drawing area snapshots even when the inherited color changes.
+    def do_css_changed(self, change):
+        Gtk.DrawingArea.do_css_changed(self, change)
+        self.queue_draw()
+
+
+def control_icon(close):
+    def paint(widget, cr, width, height):
+        Gdk.cairo_set_source_rgba(cr, widget.get_color())
+        cr.translate(width / 2, height / 2)
+        cr.set_line_width(1.65)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        if close:
+            cr.move_to(-4, -4)
+            cr.line_to(4, 4)
+            cr.move_to(4, -4)
+            cr.line_to(-4, 4)
+        else:
+            cr.move_to(-4.7, 2)
+            cr.line_to(4.7, 2)
+        cr.stroke()
+
+    icon = ForegroundIcon(content_width=12, content_height=12)
+    icon.set_draw_func(paint)
+    return icon
 
 
 class Picker(Gtk.ApplicationWindow):
@@ -154,32 +188,35 @@ class Picker(Gtk.ApplicationWindow):
         self.work.submit(close_panel)
         self.add_css_class("picker")
         self.connect("realize", self.set_app_id)
-        for file in (THEME / "gtk4.css", None):
-            provider = Gtk.CssProvider()
-            if file:
-                if not file.exists():
-                    continue
-                provider.load_from_path(str(file))
-            else:
-                provider.load_from_string(CSS)
-            Gtk.StyleContext.add_provider_for_display(
-                self.get_display(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        self.provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), self.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        self.load_style()
+        self.monitor = Gio.File.new_for_path(str(THEME / "gtk4.css")).monitor_file(
+            Gio.FileMonitorFlags.NONE, None)
+        self.monitor.connect("changed", self.load_style)
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self.key_pressed)
         self.add_controller(keys)
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["panel"],
+                       overflow=Gtk.Overflow.HIDDEN)
         self.set_child(body)
         header = Gtk.Box(height_request=46, margin_start=34, margin_end=26)
         header.append(Gtk.Label(label="Wallpaper", xalign=0, hexpand=True, css_classes=["heading"]))
-        close = Gtk.Button(label="×", css_classes=["close"], tooltip_text="Close",
-                           width_request=28, height_request=28, valign=Gtk.Align.CENTER)
-        close.set_cursor_from_name("pointer")
-        close.connect("clicked", lambda *_: self.close())
-        header.append(close)
+        controls = Gtk.Box(spacing=6)
+        for tooltip, action in (("Minimize", self.minimize), ("Close", self.close)):
+            control = Gtk.Button(child=control_icon(tooltip == "Close"), css_classes=["close"],
+                                 tooltip_text=tooltip,
+                                 width_request=28, height_request=28, valign=Gtk.Align.CENTER)
+            control.set_cursor_from_name("pointer")
+            control.connect("clicked", lambda _, callback=action: callback())
+            controls.append(control)
+        header.append(controls)
         body.append(header)
         overlay = Gtk.Overlay(vexpand=True)
         body.append(overlay)
         self.scroll = Gtk.ScrolledWindow(kinetic_scrolling=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.scroll.get_vscrollbar().set_cursor_from_name("pointer")
         overlay.set_child(self.scroll)
         self.fab = Gtk.Button(label="+", css_classes=["fab"], tooltip_text="Add wallpaper",
                               width_request=44, height_request=44, visible=False,
@@ -194,7 +231,25 @@ class Picker(Gtk.ApplicationWindow):
         self.show_grid([(None, False)] * 9)
         self.reload()
 
+    def load_style(self, *_):
+        try:
+            theme = (THEME / "gtk4.css").read_text()
+        except OSError:
+            theme = ""
+        if "@define-color soopr_panel_bg " not in theme:
+            try:
+                light = json.loads((THEME / "state.json").read_text()).get("preset") in ("light", "catppuccin-latte")
+            except (OSError, ValueError):
+                light = False
+            theme += f"""
+@define-color soopr_panel_bg alpha(@window_bg_color, {0.62 if light else 0.48});
+@define-color soopr_card_bg rgba(255,255,255,.08);
+@define-color soopr_panel_border rgba(255,255,255,.16);
+"""
+        self.provider.load_from_string(theme + "\n" + CSS)
+
     def shutdown(self, *_):
+        self.monitor.cancel()
         self.closed = True
         for pool in (self.work, self.thumbs):
             pool.shutdown(wait=False, cancel_futures=True)
@@ -340,6 +395,7 @@ class Picker(Gtk.ApplicationWindow):
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
             self.error(str(err))
             return
+        self.load_style()
         if path not in self.badges:
             self.reload()
             return

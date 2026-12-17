@@ -17,6 +17,7 @@ mod ipc_server;
 mod protocols;
 mod render;
 mod state;
+mod workspace;
 mod xwayland;
 
 use std::{
@@ -325,6 +326,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
                 if let Err(err) = dispatch_res {
                     tracing::error!(error = %err, "Failed to dispatch Wayland client requests");
                 }
+                state.reap_unmapped_bar_surfaces();
                 Ok(PostAction::Continue)
             },
         )
@@ -418,6 +420,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             ephemeral_config_toml: None,
             config: initial_validated.config,
             rules: initial_validated.rules,
+            placement_rules: initial_validated.placement_rules,
             keymap: initial_validated.keymap,
             active_submap: String::from("default"),
             config_watcher,
@@ -425,13 +428,17 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             theme_anim: ThemeColorAnim::settled(initial_palette),
             shaders: ShaderRegistry::default(),
             windows: SlotMap::with_key(),
+            minimized: Default::default(),
             anim_tracks: SecondaryMap::new(),
             window_visuals: SecondaryMap::new(),
             rule_overrides: SparseSecondaryMap::new(),
             blur_regions: SparseSecondaryMap::new(),
             popup_blur_ids: AHashMap::new(),
+            animation_timers: Default::default(),
+            bar_surfaces: AHashMap::new(),
             closing_windows: Vec::with_capacity(8),
             layout,
+            workspace_modes: Default::default(),
             surface_to_window: AHashMap::new(),
             tracked_layers: AHashMap::new(),
             focused_on_demand_layer: None,
@@ -442,6 +449,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             pointer: initialized_seat.pointer,
             touch: initialized_seat.touch,
             cursor_status: CursorImageStatus::default_named(),
+            edge: Default::default(),
+            header_hover: None,
+            header_button: None,
             dnd_icon: None,
             suppressed_keys: Vec::with_capacity(8),
             clipboard_suppression_counter: 0,
@@ -480,6 +490,8 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         "Wayland & NDJSON IPC sockets ready; Super+Return=terminal, Super+Shift+Space=float, Super+F=fullscreen, Super+S=scratchpad"
     );
 
+    // Seed the per-output workspace before the first keyboard or IPC switch.
+    state.core.sync_workspace_slides();
     if let Some(initial_output_id) = initial_winit_output {
         render_winit(&mut state, initial_output_id);
     }
@@ -488,6 +500,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         .run(None, &mut state, |state| {
             profiling::scope!("compositor_dispatch_tick");
             state.core.clock.sync_live();
+            state.pace_animations();
             state.flush_coalesced_ipc_events();
             if let Err(err) = state.core.display_handle.flush_clients() {
                 tracing::error!(error = %err, "Failed to flush Wayland clients");
@@ -519,6 +532,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             .remove_global::<State>(out_rt.global.clone());
     }
 
+    state.core.bar_surfaces.clear();
     state.core.closing_windows.clear();
     state.core.window_visuals.clear();
 

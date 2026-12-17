@@ -76,7 +76,7 @@ use crate::{
     input::constraints::is_input_grab_escape_hatch,
     protocols::layer::{hit_test_desktop_layer, surface_has_standard_or_fast_buffer},
     render::window_geometry_offset,
-    state::State,
+    state::{HeaderAction, HeaderPress, State, header_buttons},
 };
 
 /// Ordered terminal candidates spawned by `Super+Return` (`02_WM_SPEC.md` §4.2 + M1/M2 contract).
@@ -614,7 +614,13 @@ fn axis_delta(source: AxisSource, amount: Option<f64>, v120: Option<f64>) -> (f6
     {
         return (f64::from(units) * 15.0 / 120.0, Some(units));
     }
-    (amount.unwrap_or_default(), None)
+    let delta = amount.unwrap_or_default();
+    match source {
+        AxisSource::Finger | AxisSource::Continuous => (delta * 0.75, None),
+        // Legacy wheels sometimes provide a raw angle without high-resolution units.
+        AxisSource::Wheel => (delta.clamp(-15., 15.), None),
+        _ => (delta, None),
+    }
 }
 
 impl State {
@@ -913,7 +919,11 @@ impl State {
                 }
             }
             BindAction::ToggleFullscreen => {
-                if let Some(win_id) = self.core.focused_window {
+                if let Some(win_id) = self
+                    .core
+                    .focused_window
+                    .filter(|&id| self.core.is_workspace_window(id))
+                {
                     self.core.layout.apply(LayoutOp::SetMode {
                         window: win_id,
                         mode: TargetMode::ToggleFullscreen,
@@ -922,12 +932,8 @@ impl State {
                 }
             }
             BindAction::ToggleFloating => {
-                if let Some(win_id) = self.core.focused_window {
-                    self.core.layout.apply(LayoutOp::SetMode {
-                        window: win_id,
-                        mode: TargetMode::ToggleFloating,
-                    });
-                    self.sync_layout_and_focus();
+                if let Some(id) = self.core.focused_window {
+                    self.toggle_window_floating(id);
                 }
             }
             BindAction::Focus(dir) => {
@@ -1120,6 +1126,49 @@ impl State {
         );
     }
 
+    fn update_edge(&mut self, id: OutputId, pos: Point<f64, Logical>) {
+        let Some(mon) = self.core.layout.monitors.get(&id) else {
+            return;
+        };
+        let area = mon.logical_rect;
+        let before = self.core.edge.output;
+        let distance = area.x + area.width - pos.x;
+        if before.is_none() && distance > 2. {
+            return;
+        }
+        if self.is_session_locked()
+            || self.core.pointer.is_grabbed()
+            || self.core.keyboard.is_grabbed()
+            || self.core.header_button.is_some()
+            || self
+                .core
+                .focused_window
+                .and_then(|w| self.core.windows.get(w))
+                .is_some_and(crate::state::WindowCore::is_overlay)
+        {
+            self.core.edge.shown = false;
+        } else {
+            let top = self.core.outputs.get(id).map_or(40., |out| {
+                f64::from(
+                    smithay::desktop::layer_map_for_output(&out.output)
+                        .non_exclusive_zone()
+                        .loc
+                        .y,
+                )
+                .max(40.)
+            });
+            self.core
+                .edge
+                .motion(id, distance, pos.y - area.y, area.height, top);
+        }
+        if let Some(prev) = before {
+            self.schedule_output_redraw(prev);
+        }
+        if self.core.edge.shown && before != Some(id) {
+            self.schedule_output_redraw(id);
+        }
+    }
+
     fn on_pointer_motion_absolute<B: InputBackend>(
         &mut self,
         output_id: OutputId,
@@ -1154,8 +1203,11 @@ impl State {
         else {
             return;
         };
+        self.update_edge(output_id, pos);
+        self.resume_header_drag(pos);
         let serial = SERIAL_COUNTER.next_serial();
-        let scene_hit = self.hit_test_scene_on_output(output_id, pos);
+        let scene_hit = self.hit_test_decorated_scene(output_id, pos);
+        self.update_header_hover(scene_hit.as_ref());
 
         // `input.follow_mouse` policy (`02_WM_SPEC.md` §3.2):
         // - While locked (`ext-session-lock-v1`), moving onto another monitor focuses its `LockSurface`.
@@ -1167,8 +1219,8 @@ impl State {
                 self.core.layout.focused_output = Some(output_id);
                 self.sync_layout_and_focus();
             }
-        } else if self.core.config.input.follow_mouse == FollowMouseMode::Hover
-            && let Some((SceneHitOwner::Window(win_id), _, _)) = &scene_hit
+        } else if self.follow_window_hover()
+            && let Some((SceneHitOwner::Window(win_id), _)) = &scene_hit
             && self.core.focused_on_demand_layer.is_none()
             && !self.core.pointer.is_grabbed()
             && !self.core.keyboard.is_grabbed()
@@ -1184,7 +1236,7 @@ impl State {
             self.sync_layout_and_focus();
         }
 
-        let under = scene_hit.map(|(_, target, surf_loc)| (target, surf_loc));
+        let under = scene_hit.and_then(|(_, focus)| focus);
         let pointer = self.core.pointer.clone();
         let focus_before = self.pointer_focus_surface().map(|s| s.id());
         pointer.motion(
@@ -1314,16 +1366,19 @@ impl State {
         };
 
         let output_id = clamp_point_to_monitors(&monitors, pos).map_or(cand_output, |(id, _)| id);
+        self.update_edge(output_id, pos);
+        self.resume_header_drag(pos);
         let serial = SERIAL_COUNTER.next_serial();
-        let scene_hit = self.hit_test_scene_on_output(output_id, pos);
+        let scene_hit = self.hit_test_decorated_scene(output_id, pos);
+        self.update_header_hover(scene_hit.as_ref());
 
         if self.is_session_locked() {
             if self.core.layout.focused_output != Some(output_id) {
                 self.core.layout.focused_output = Some(output_id);
                 self.sync_layout_and_focus();
             }
-        } else if self.core.config.input.follow_mouse == FollowMouseMode::Hover
-            && let Some((SceneHitOwner::Window(win_id), _, _)) = &scene_hit
+        } else if self.follow_window_hover()
+            && let Some((SceneHitOwner::Window(win_id), _)) = &scene_hit
             && self.core.focused_on_demand_layer.is_none()
             && !self.core.pointer.is_grabbed()
             && !self.core.keyboard.is_grabbed()
@@ -1343,7 +1398,7 @@ impl State {
             self.core.layout.focused_output = Some(output_id);
         }
 
-        let under = scene_hit.map(|(_, target, surf_loc)| (target, surf_loc));
+        let under = scene_hit.and_then(|(_, focus)| focus);
         let focus_before = self.pointer_focus_surface().map(|s| s.id());
         pointer.motion(
             self,
@@ -1492,31 +1547,54 @@ impl State {
         if self.core.pointer.is_grabbed() || self.core.keyboard.is_grabbed() {
             return;
         }
+        let hit = self.hit_test_decorated_scene(output_id, pos);
+        self.focus_pressed_owner(output_id, hit.map(|(owner, _)| owner));
+    }
+
+    fn focus_pressed_owner(&mut self, output_id: OutputId, owner: Option<SceneHitOwner>) {
         if self.is_session_locked() {
-            if self.core.layout.focused_output != Some(output_id) {
-                self.core.layout.focused_output = Some(output_id);
-            }
+            self.core.layout.focused_output = Some(output_id);
             self.sync_layout_and_focus();
             return;
         }
-        match self.hit_test_scene_on_output(output_id, pos) {
-            Some((SceneHitOwner::Window(win_id), _, _)) => {
+        match owner {
+            Some(SceneHitOwner::Window(win_id) | SceneHitOwner::Header(win_id, _)) => {
                 self.core.focused_on_demand_layer = None;
                 self.core
                     .layout
                     .apply(LayoutOp::FocusWindow { window: win_id });
-                self.sync_layout_and_focus();
             }
-            Some((SceneHitOwner::Layer(layer), _, _))
+            Some(SceneHitOwner::Layer(layer))
                 if layer.cached_state().keyboard_interactivity
                     == KeyboardInteractivity::OnDemand
                     && self.is_layer_eligible_for_on_demand_focus(&layer) =>
             {
                 self.core.focused_on_demand_layer = Some(layer);
-                self.sync_layout_and_focus();
             }
-            _ => {}
+            Some(SceneHitOwner::Lock) => return,
+            other => {
+                let layer = match other {
+                    Some(SceneHitOwner::Layer(layer)) => {
+                        let state = layer.cached_state();
+                        Some((state.layer, state.keyboard_interactivity))
+                    }
+                    _ => None,
+                };
+                if !clears_toplevel_focus(layer) {
+                    return;
+                }
+                // Clear layout focus too, so the next sync unsets xdg Activated
+                // and does not immediately restore the old keyboard target.
+                self.core.focused_on_demand_layer = None;
+                if let Some(id) = self.core.layout.focused_window()
+                    && let Some(ws_id) = self.core.layout.window_workspace(&id)
+                    && let Some(ws) = self.core.layout.workspaces.get_mut(ws_id)
+                {
+                    ws.focused_window = None;
+                }
+            }
         }
+        self.sync_layout_and_focus();
     }
 
     fn on_touch_down<B: InputBackend>(&mut self, evt: B::TouchDownEvent) {
@@ -1768,6 +1846,98 @@ impl State {
         tool.frame(self, evt.time());
     }
 
+    fn follow_window_hover(&self) -> bool {
+        // Crossing the gap below Waybar must not dismiss the dock before the click.
+        self.core.config.input.follow_mouse == FollowMouseMode::Hover
+            && !self
+                .core
+                .focused_window
+                .and_then(|id| self.core.windows.get(id))
+                .is_some_and(|w| {
+                    w.top_anchor.is_some() && w.tier == soopr_config::schema::WindowTier::Popup
+                })
+    }
+
+    fn update_header_hover(&mut self, hit: Option<&SceneHit>) {
+        let hover = match hit {
+            Some((SceneHitOwner::Header(id, action), _)) if !self.core.pointer.is_grabbed() => {
+                Some((*id, *action))
+            }
+            _ => None,
+        };
+        if self.core.header_hover != hover {
+            self.core.header_hover = hover;
+            self.schedule_all_outputs_redraw();
+        }
+    }
+
+    pub fn refresh_pointer_target(&mut self) {
+        let pointer = self.core.pointer.clone();
+        if pointer.is_grabbed() {
+            return;
+        }
+        let location = pointer.current_location();
+        let hit = self
+            .output_at_or_focused(location)
+            .and_then(|output| self.hit_test_decorated_scene(output, location));
+        self.update_header_hover(hit.as_ref());
+        pointer.motion(
+            self,
+            hit.and_then(|(_, focus)| focus),
+            &MotionEvent {
+                location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::now(),
+            },
+        );
+        pointer.frame(self);
+    }
+
+    pub(crate) fn activate_header_button(&mut self, id: WindowId, action: HeaderAction) {
+        match action {
+            HeaderAction::Minimize => {
+                let _ = self.minimize_window(id);
+            }
+            HeaderAction::ToggleMaximize => {
+                let maximized = self
+                    .core
+                    .windows
+                    .get(id)
+                    .is_some_and(|win| win.is_maximized);
+                self.set_floating_maximized(id, !maximized, None);
+                self.refresh_pointer_target();
+            }
+            HeaderAction::Close => {
+                if let Some(win) = self.core.windows.get(id) {
+                    win.toplevel.send_close();
+                }
+            }
+            HeaderAction::Drag => {}
+        }
+    }
+
+    pub(crate) fn resume_header_drag(&mut self, pos: Point<f64, Logical>) {
+        let Some(HeaderPress::PendingDrag(id, serial)) = self.core.header_button else {
+            return;
+        };
+        let pointer = self.core.pointer.clone();
+        if !pointer.has_grab(serial) || self.is_session_locked() {
+            self.core.header_button = None;
+            return;
+        }
+        let Some(start) = pointer.grab_start_data() else {
+            return;
+        };
+        let delta = pos - start.location;
+        if delta.x.hypot(delta.y) < 4. {
+            return;
+        }
+        self.core.header_button = None;
+        if self.set_floating_maximized(id, false, Some((start.location.x, start.location.y))) {
+            self.start_pointer_move_grab(id, start, serial);
+        }
+    }
+
     fn on_pointer_button<B: InputBackend>(
         &mut self,
         output_id: OutputId,
@@ -1778,81 +1948,139 @@ impl State {
         let btn_state = evt.state();
         let pointer = self.core.pointer.clone();
 
+        if btn_state == ButtonState::Released {
+            match self.core.header_button {
+                Some(HeaderPress::PendingDrag(..)) if button == 0x110 => {
+                    self.core.header_button = None
+                }
+                Some(HeaderPress::Control(pressed)) if pressed == button => {
+                    self.core.header_button = None;
+                    self.refresh_pointer_target();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if btn_state == ButtonState::Pressed
             && !pointer.is_grabbed()
             && !self.core.keyboard.is_grabbed()
         {
             let pos = pointer.current_location();
-            let scene_hit = self.hit_test_scene_on_output(output_id, pos);
+            if button == 0x110
+                && !self.is_session_locked()
+                && let Some(mon) = self.core.layout.monitors.get(&output_id)
+                && self.core.edge.hit(
+                    output_id,
+                    mon.logical_rect.x + mon.logical_rect.width - pos.x,
+                    pos.y - mon.logical_rect.y,
+                )
+            {
+                self.core.header_button = Some(HeaderPress::Control(button));
+                self.core.edge.shown = false;
+                self.schedule_output_redraw(output_id);
+                self.spawn_command(&["soopr-launcher".to_owned()]);
+                return;
+            }
+            let scene_hit = self.hit_test_decorated_scene(output_id, pos);
+            self.update_header_hover(scene_hit.as_ref());
 
-            match scene_hit {
-                Some((SceneHitOwner::Window(win_id), target, surf_loc)) => {
-                    // Check `[[bindm]]` (`Super + LeftClick` move, `Super + RightClick` resize) first so
-                    // compositor grabs intercept the press cleanly without leaking clicks to the client!
-                    let mods_mask = modifiers_to_mask(self.core.keyboard.modifier_state());
-                    if let Some(mouse_action) = self.core.keymap.match_mouse(
-                        &self.core.active_submap,
-                        mods_mask,
-                        button,
-                        self.is_session_locked(),
-                    ) {
-                        let start_data = GrabStartData {
-                            focus: Some((target, surf_loc)),
+            if let Some((SceneHitOwner::Header(id, action), _)) = scene_hit {
+                const BTN_LEFT: u32 = 0x110;
+                self.core.header_button = Some(HeaderPress::Control(button));
+                if button != BTN_LEFT {
+                    return;
+                }
+                self.focus_pressed_owner(output_id, Some(SceneHitOwner::Window(id)));
+                if action == HeaderAction::Drag {
+                    self.core.header_button = None;
+                    pointer.motion(
+                        self,
+                        None,
+                        &MotionEvent {
+                            location: pos,
+                            serial,
+                            time: evt.time(),
+                        },
+                    );
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            button,
+                            state: btn_state,
+                            serial,
+                            time: evt.time(),
+                        },
+                    );
+                    pointer.frame(self);
+                    if self.core.windows.get(id).is_some_and(|w| w.is_maximized) {
+                        self.core.header_button = Some(HeaderPress::PendingDrag(id, serial));
+                        return;
+                    }
+                    self.start_pointer_move_grab(
+                        id,
+                        GrabStartData {
+                            focus: None,
                             button,
                             location: pos,
-                        };
-                        pointer.button(
-                            self,
-                            &ButtonEvent {
-                                button,
-                                state: btn_state,
-                                serial,
-                                time: evt.time(),
-                            },
-                        );
-                        pointer.frame(self);
+                        },
+                        serial,
+                    );
+                } else {
+                    self.activate_header_button(id, action);
+                }
+                return;
+            }
+            if let Some((SceneHitOwner::Window(win_id), Some((target, surf_loc)))) = &scene_hit {
+                let win_id = *win_id;
+                // Check `[[bindm]]` (`Super + LeftClick` move, `Super + RightClick` resize) first so
+                // compositor grabs intercept the press cleanly without leaking clicks to the client!
+                let mods_mask = modifiers_to_mask(self.core.keyboard.modifier_state());
+                if let Some(mouse_action) = self.core.keymap.match_mouse(
+                    &self.core.active_submap,
+                    mods_mask,
+                    button,
+                    self.is_session_locked(),
+                ) {
+                    let start_data = GrabStartData {
+                        focus: Some((target.clone(), *surf_loc)),
+                        button,
+                        location: pos,
+                    };
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            button,
+                            state: btn_state,
+                            serial,
+                            time: evt.time(),
+                        },
+                    );
+                    pointer.frame(self);
 
-                        self.core.focused_on_demand_layer = None;
-                        match mouse_action {
-                            BindAction::MoveWindow => {
-                                self.start_pointer_move_grab(win_id, start_data, serial);
-                                return;
-                            }
-                            BindAction::ResizeWindow => {
-                                self.start_pointer_resize_grab(win_id, start_data, None, serial);
-                                return;
-                            }
-                            other => {
-                                self.execute_bind_action(other);
-                                return;
-                            }
+                    self.core.focused_on_demand_layer = None;
+                    if matches!(
+                        mouse_action,
+                        BindAction::MoveWindow | BindAction::ResizeWindow
+                    ) {
+                        self.set_floating_maximized(win_id, false, Some((pos.x, pos.y)));
+                    }
+                    match mouse_action {
+                        BindAction::MoveWindow => {
+                            self.start_pointer_move_grab(win_id, start_data, serial);
+                            return;
+                        }
+                        BindAction::ResizeWindow => {
+                            self.start_pointer_resize_grab(win_id, start_data, None, serial);
+                            return;
+                        }
+                        other => {
+                            self.execute_bind_action(other);
+                            return;
                         }
                     }
-
-                    // Clicking a regular window releases any `OnDemand` layer focus (`02_WM_SPEC.md` §3.2 item 5)
-                    // and focuses/raises the clicked window.
-                    self.core.focused_on_demand_layer = None;
-                    self.core
-                        .layout
-                        .apply(LayoutOp::FocusWindow { window: win_id });
-                    self.sync_layout_and_focus();
                 }
-                Some((SceneHitOwner::Layer(layer), _, _))
-                    if layer.cached_state().keyboard_interactivity
-                        == KeyboardInteractivity::OnDemand
-                        && self.is_layer_eligible_for_on_demand_focus(&layer) =>
-                {
-                    self.core.focused_on_demand_layer = Some(layer);
-                    self.sync_layout_and_focus();
-                }
-                Some((SceneHitOwner::Lock, _, _)) => {
-                    if self.core.layout.focused_output != Some(output_id) {
-                        self.core.layout.focused_output = Some(output_id);
-                    }
-                    self.sync_layout_and_focus();
-                }
-                _ => {}
             }
+            self.focus_pressed_owner(output_id, scene_hit.map(|(owner, _)| owner));
         }
 
         pointer.button(
@@ -1899,6 +2127,16 @@ impl State {
         output_id: OutputId,
         pos: Point<f64, Logical>,
     ) -> Option<(SceneHitOwner, PointerFocusTarget, Point<f64, Logical>)> {
+        let (owner, focus) = self.hit_test_decorated_scene(output_id, pos)?;
+        let (target, loc) = focus?;
+        Some((owner, target, loc))
+    }
+
+    fn hit_test_decorated_scene(
+        &self,
+        output_id: OutputId,
+        pos: Point<f64, Logical>,
+    ) -> Option<SceneHit> {
         // M5b Fail-Closed `ext-session-lock-v1` Input Isolation (`02_WM_SPEC.md` §3.2 #1):
         // Only the active `LockSurface` on `output_id` may receive pointer/touch/tablet focus!
         if self.is_session_locked() {
@@ -1932,8 +2170,7 @@ impl State {
                 ) {
                     return Some((
                         SceneHitOwner::Lock,
-                        PointerFocusTarget(surf),
-                        surf_loc.to_f64(),
+                        Some((PointerFocusTarget(surf), surf_loc.to_f64())),
                     ));
                 }
             }
@@ -1945,17 +2182,24 @@ impl State {
             )?;
             return Some((
                 SceneHitOwner::Lock,
-                PointerFocusTarget(surf),
-                surf_loc.to_f64(),
+                Some((PointerFocusTarget(surf), surf_loc.to_f64())),
             ));
         }
 
-        let visible = self.core.layout.visible_windows_for_output(output_id);
-        let has_fullscreen = visible.iter().any(|w| {
+        let mut visible = self.core.layout.visible_windows_for_output(output_id);
+        let tiers =
+            crate::workspace::prepare_scene(&self.core.layout, &self.core.windows, &mut visible);
+        let has_fullscreen = tiers.workspace.iter().any(|w| {
             !w.is_in_special_workspace && matches!(w.placement, WindowPlacement::Fullscreen { .. })
         });
 
         let output_opt = self.core.outputs.get(output_id).map(|rt| rt.output.clone());
+
+        if !tiers.overlays.is_empty() {
+            return self
+                .hit_test_window_group(tiers.overlays, true, pos)
+                .or_else(|| self.hit_test_window_group(tiers.overlays, false, pos));
+        }
 
         // 1. `Layer::Overlay` (always frontmost).
         if let Some(ref output) = output_opt
@@ -1971,14 +2215,12 @@ impl State {
             return Some(hit);
         }
 
-        // 3. `SpecialWorkspace` popups & windows.
-        if let Some((win_id, target, loc)) = self.hit_test_window_group(&visible, true, pos) {
-            return Some((SceneHitOwner::Window(win_id), target, loc));
-        }
-
-        // 4. `RegularWorkspace` popups & windows.
-        if let Some((win_id, target, loc)) = self.hit_test_window_group(&visible, false, pos) {
-            return Some((SceneHitOwner::Window(win_id), target, loc));
+        for tier in [tiers.popups, tiers.workspace] {
+            for special in [true, false] {
+                if let Some(hit) = self.hit_test_window_group(tier, special, pos) {
+                    return Some(hit);
+                }
+            }
         }
 
         // 5. `Layer::Bottom` & `Layer::Background` (occluded when a regular window is fullscreen).
@@ -1999,7 +2241,7 @@ impl State {
         visible: &[soopr_core::layout::PositionedWindow<WindowId>],
         special_pass: bool,
         pos: Point<f64, Logical>,
-    ) -> Option<(WindowId, PointerFocusTarget, Point<f64, Logical>)> {
+    ) -> Option<SceneHit> {
         // First pass: popups belonging to windows in this group (front-to-back).
         for item in visible {
             if item.is_in_special_workspace != special_pass {
@@ -2020,7 +2262,10 @@ impl State {
                 let popup_geo = popup.geometry();
                 let popup_origin = Point::<i32, Logical>::from((
                     item.render_rect.x.round() as i32 + popup_rel_loc.x - popup_geo.loc.x,
-                    item.render_rect.y.round() as i32 + popup_rel_loc.y - popup_geo.loc.y,
+                    item.render_rect.y.round() as i32
+                        + win.header_height(item.placement)
+                        + popup_rel_loc.y
+                        - popup_geo.loc.y,
                 ));
                 if let Some((surf, surf_loc)) = under_from_surface_tree(
                     popup.wl_surface(),
@@ -2028,7 +2273,10 @@ impl State {
                     popup_origin,
                     WindowSurfaceType::ALL,
                 ) {
-                    return Some((item.window, PointerFocusTarget(surf), surf_loc.to_f64()));
+                    return Some((
+                        SceneHitOwner::Window(item.window),
+                        Some((PointerFocusTarget(surf), surf_loc.to_f64())),
+                    ));
                 }
             }
         }
@@ -2045,15 +2293,22 @@ impl State {
                 continue;
             }
             let wl_surface = win.toplevel.wl_surface();
+            let header = win.header_height(item.placement);
+            if let Some(action) = header_hit(item.render_rect, header, pos) {
+                return Some((SceneHitOwner::Header(item.window, action), None));
+            }
             let win_geo_loc = window_geometry_offset(wl_surface);
             let surf_origin = Point::<i32, Logical>::from((
                 item.render_rect.x.round() as i32 - win_geo_loc.x,
-                item.render_rect.y.round() as i32 - win_geo_loc.y,
+                item.render_rect.y.round() as i32 + header - win_geo_loc.y,
             ));
             if let Some((surf, surf_loc)) =
                 under_from_surface_tree(wl_surface, pos, surf_origin, WindowSurfaceType::ALL)
             {
-                return Some((item.window, PointerFocusTarget(surf), surf_loc.to_f64()));
+                return Some((
+                    SceneHitOwner::Window(item.window),
+                    Some((PointerFocusTarget(surf), surf_loc.to_f64())),
+                ));
             }
         }
 
@@ -2061,7 +2316,39 @@ impl State {
     }
 }
 
+fn clears_toplevel_focus(layer: Option<(WlrLayer, KeyboardInteractivity)>) -> bool {
+    matches!(
+        layer,
+        None | Some((
+            WlrLayer::Background | WlrLayer::Bottom,
+            KeyboardInteractivity::OnDemand
+        )) | Some((_, KeyboardInteractivity::None))
+    )
+}
+
+fn header_hit(rect: LogicalRect, height: i32, pos: Point<f64, Logical>) -> Option<HeaderAction> {
+    let x = pos.x - rect.x;
+    let y = pos.y - rect.y;
+    if x < 0. || x >= rect.width || y < 0. || y >= f64::from(height) {
+        return None;
+    }
+    let radius = (rect.width / 6.).min(10.);
+    for (action, cx) in header_buttons(rect.width) {
+        if (x - cx).hypot(y - f64::from(height) / 2.) <= radius {
+            return Some(action);
+        }
+    }
+    Some(HeaderAction::Drag)
+}
+
+// Server decorations participate in stacking but never forward events to a wl_surface.
+type SceneHit = (
+    SceneHitOwner,
+    Option<(PointerFocusTarget, Point<f64, Logical>)>,
+);
+
 enum SceneHitOwner {
+    Header(WindowId, HeaderAction),
     Window(WindowId),
     Layer(DesktopLayerSurface),
     Lock,
@@ -2072,7 +2359,7 @@ fn hit_test_wlr_layer_level(
     level: WlrLayer,
     only_exclusive: bool,
     pos: Point<f64, Logical>,
-) -> Option<(SceneHitOwner, PointerFocusTarget, Point<f64, Logical>)> {
+) -> Option<SceneHit> {
     let candidates: Vec<(DesktopLayerSurface, Point<i32, Logical>)> = {
         let map = layer_map_for_output(output);
         let list: Vec<_> = map
@@ -2105,8 +2392,7 @@ fn hit_test_wlr_layer_level(
         {
             return Some((
                 SceneHitOwner::Layer(layer),
-                PointerFocusTarget(surf),
-                global_surf_origin,
+                Some((PointerFocusTarget(surf), global_surf_origin)),
             ));
         }
     }
@@ -2184,6 +2470,56 @@ impl VirtualPointerHandler for State {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_floating_ssd_intercepts_header_and_all_controls() {
+        use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+        use super::{header_hit, HeaderAction, WindowPlacement};
+        use crate::state::header_height;
+
+        let rect = soopr_core::geometry::LogicalRect::new(100., 200., 400., 300.);
+        let height = header_height(Some(Mode::ServerSide), WindowPlacement::Floating);
+        assert_eq!(height, 28);
+        for (x, action) in [
+            (112., HeaderAction::Drag),
+            (434., HeaderAction::Minimize),
+            (459., HeaderAction::ToggleMaximize),
+            (484., HeaderAction::Close),
+        ] {
+            let pos = (x, 214.).into();
+            assert_eq!(header_hit(rect, height, pos), Some(action));
+            for decoration in [None, Some(Mode::ClientSide)] {
+                assert_eq!(
+                    header_hit(
+                        rect,
+                        header_height(decoration, WindowPlacement::Floating),
+                        pos
+                    ),
+                    None
+                );
+            }
+        }
+        assert_eq!(header_hit(rect, height, (484., 228.).into()), None);
+        assert_eq!(header_hit(rect, height, (99., 214.).into()), None);
+        for placement in [
+            WindowPlacement::Tiled,
+            WindowPlacement::Fullscreen { was_floating: true },
+        ] {
+            assert_eq!(header_height(Some(Mode::ServerSide), placement), 0);
+        }
+    }
+
+    #[test]
+    fn desktop_press_releases_toplevel_focus() {
+        use super::{KeyboardInteractivity as Key, WlrLayer as Layer, clears_toplevel_focus};
+        assert!(clears_toplevel_focus(None));
+        assert!(clears_toplevel_focus(Some((Layer::Background, Key::None))));
+        assert!(!clears_toplevel_focus(Some((
+            Layer::Overlay,
+            Key::Exclusive
+        ))));
+        assert!(!clears_toplevel_focus(Some((Layer::Top, Key::OnDemand))));
+    }
+
     use std::{os::unix::process::ExitStatusExt, process::Command, time::Duration};
 
     use slotmap::SlotMap;
@@ -2200,6 +2536,14 @@ mod tests {
     fn wheel_axis_uses_one_delta_per_detent() {
         use super::{AxisSource, axis_delta};
         assert_eq!(
+            axis_delta(AxisSource::Finger, Some(0.), Some(120.)),
+            (0., None)
+        );
+        assert_eq!(
+            axis_delta(AxisSource::Wheel, Some(-120.), None),
+            (-15., None)
+        );
+        assert_eq!(
             axis_delta(AxisSource::Wheel, Some(120.0), Some(120.0)),
             (15.0, Some(120))
         );
@@ -2209,11 +2553,11 @@ mod tests {
         );
         assert_eq!(
             axis_delta(AxisSource::Finger, Some(2.5), Some(120.0)),
-            (2.5, None)
+            (1.875, None)
         );
         assert_eq!(
             axis_delta(AxisSource::Continuous, Some(4.0), None),
-            (4.0, None)
+            (3.0, None)
         );
     }
 

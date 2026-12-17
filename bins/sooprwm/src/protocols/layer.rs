@@ -266,6 +266,16 @@ impl State {
                         tty_backend.gpus.single_renderer(&tty_backend.render_gpu)
                 {
                     should_install_hook = preprocess_shm_with_renderer(&mut renderer, surface);
+                } else if compositor::with_states(surface, |states| {
+                    states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .buffer
+                        .is_some()
+                }) {
+                    // Let the standard renderer pick up the new attachment on resume.
+                    clear_fast_shm_texture(surface);
                 }
             }
             #[cfg(test)]
@@ -612,34 +622,28 @@ where
             should_install_hook = true;
         }
 
-        let is_shm_new = {
+        let new_shm = {
             let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
-            match attrs_guard.current().buffer.as_ref() {
-                Some(BufferAssignment::NewBuffer(buf)) => {
-                    matches!(
+            let attrs = attrs_guard.current();
+            match attrs.buffer.as_ref() {
+                Some(BufferAssignment::NewBuffer(buf))
+                    if matches!(
                         smithay::backend::renderer::buffer_type(buf),
                         Some(BufferType::Shm)
-                    )
+                    ) =>
+                {
+                    Some((
+                        buf.clone(),
+                        attrs.buffer_scale.max(1),
+                        attrs.buffer_transform.into(),
+                    ))
                 }
-                _ => false,
+                _ => None,
             }
         };
 
-        if is_shm_new {
-            let (wl_buf, buffer_scale, buffer_transform) = {
-                let mut attrs_guard = states.cached_state.get::<SurfaceAttributes>();
-                let attrs = attrs_guard.current();
-                let Some(BufferAssignment::NewBuffer(buf)) = attrs.buffer.take() else {
-                    return;
-                };
-                let scale = attrs.buffer_scale.max(1);
-                let transform: Transform = attrs.buffer_transform.into();
-                attrs.damage.clear();
-                (buf, scale, transform)
-            };
-
+        if let Some((wl_buf, buffer_scale, buffer_transform)) = new_shm {
             let Some(dims) = buffer_dimensions(&wl_buf) else {
-                wl_buf.release();
                 if let Some(slot) = states.data_map.get::<FastShmUserData<R::TextureId>>()
                     && let Ok(mut guard) = slot.lock()
                 {
@@ -690,18 +694,25 @@ where
                                 });
                             }
                         }
+                        // Only consume and release a buffer once its replacement is ready.
+                        drop(guard);
+                        let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                        attrs.current().buffer = None;
+                        attrs.current().damage.clear();
+                        drop(attrs);
+                        wl_buf.release();
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Failed to upload background layer wl_shm buffer into renderer"
-                    );
+                    if let Some(slot) = states.data_map.get::<FastShmUserData<R::TextureId>>()
+                        && let Ok(mut guard) = slot.lock()
+                    {
+                        *guard = None;
+                    }
+                    tracing::warn!(error = %err, "Background SHM upload failed, falling back to Smithay");
                 }
             }
 
-            // Instant CPU memory release (`awww` immediately munmaps its ~19 MB SHM pool!).
-            wl_buf.release();
             return;
         }
 

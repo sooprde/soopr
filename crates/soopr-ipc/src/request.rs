@@ -24,6 +24,24 @@ pub enum DpmsAction {
     Toggle,
 }
 
+/// Layout used by ordinary toplevels on one workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceMode {
+    Tiling,
+    Floating,
+}
+
+impl WorkspaceMode {
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Tiling => Self::Floating,
+            Self::Floating => Self::Tiling,
+        }
+    }
+}
+
 /// Compositor action dispatched over `$SOOPR_SOCKET` via [`Request::Dispatch`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "params", rename_all = "snake_case")]
@@ -31,33 +49,70 @@ pub enum Action {
     /// Move focus to the nearest window (or neighboring monitor) in a cardinal direction.
     Focus(IpcDirection),
     /// Focus a specific mapped window by its arena FFI identifier.
-    FocusWindow { id: u64 },
+    FocusWindow {
+        id: u64,
+    },
     /// Swap the active tiled window with its neighbor in a cardinal direction.
     Swap(IpcDirection),
     /// Resize the active split ratio or floating window by `(dx, dy)` logical pixels.
-    Resize { dx: f64, dy: f64 },
+    Resize {
+        dx: f64,
+        dy: f64,
+    },
     /// Close the currently focused window (`xdg_toplevel.close`).
     CloseActive,
+    MinimizeFocused,
+    /// An omitted id restores the most recently minimized toplevel.
+    RestoreMinimized {
+        id: Option<u64>,
+    },
+    CloseMinimized {
+        id: u64,
+    },
     /// Close a specific mapped window by its arena FFI identifier.
-    CloseWindow { id: u64 },
+    CloseWindow {
+        id: u64,
+    },
     /// Toggle the active window between `Tiled` and `Floating`.
     ToggleFloating,
     /// Toggle the active window into or out of `Fullscreen`.
     ToggleFullscreen,
     /// Switch the focused output to numbered workspace `1..=10`.
-    Workspace { index: u8 },
+    Workspace {
+        index: u8,
+    },
+    ToggleWorkspaceMode,
+    /// No id targets the active workspace. No mode clears the override.
+    SetWorkspaceMode {
+        id: Option<u64>,
+        mode: Option<WorkspaceMode>,
+    },
     /// Move the focused window to numbered workspace `1..=10`.
-    MoveToWorkspace { index: u8, follow: bool },
+    MoveToWorkspace {
+        index: u8,
+        follow: bool,
+    },
     /// Toggle named scratchpad/special overlay workspace (e.g., `"scratch"`).
-    ToggleSpecial { name: String },
+    ToggleSpecial {
+        name: String,
+    },
     /// Move the focused window to a named special workspace.
-    MoveToSpecial { name: String, follow: bool },
+    MoveToSpecial {
+        name: String,
+        follow: bool,
+    },
     /// Spawn an external command with `WAYLAND_DISPLAY` and `SOOPR_SOCKET` injected.
-    Spawn { command: Vec<String> },
+    Spawn {
+        command: Vec<String>,
+    },
     /// Switch the active keybind submap (`"default"` resets to the root keymap).
-    Submap { name: String },
+    Submap {
+        name: String,
+    },
     /// Control output DPMS power state (`on`, `off`, or `toggle`).
-    Dpms { state: DpmsAction },
+    Dpms {
+        state: DpmsAction,
+    },
     /// Gracefully stop the `sooprwm` event loop.
     Exit,
 }
@@ -69,7 +124,9 @@ pub enum Request {
     Version,
     Outputs,
     Workspaces,
+    WorkspaceModes,
     Windows,
+    Minimized,
     ActiveWindow,
     Layers,
     Dispatch(Action),

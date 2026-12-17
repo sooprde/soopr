@@ -74,6 +74,16 @@
           "command": "soopr-wallpaper-picker"
         },
         {
+          "label": "󰒓  Settings",
+          "type": "normal",
+          "command": "soopr-settings"
+        },
+        {
+          "label": "󰑓  Reload Config",
+          "type": "normal",
+          "command": "sooprctl reload"
+        },
+        {
           "label": "󰌾  Lock",
           "type": "normal",
           "command": "sh -c 'swaync-client -cp -sw; hyprlock'"

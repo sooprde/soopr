@@ -7,6 +7,25 @@
     text-shadow: none;
 }
 
+tooltip,
+tooltip.background {
+    background: @cc_panel_bg;
+    color: @cc_fg;
+    border: 1px solid @cc_panel_border;
+    border-radius: 10px;
+    padding: 6px 10px;
+    box-shadow: none;
+}
+
+tooltip label {
+    background: transparent;
+    color: @cc_fg;
+    font-family: "Inter", sans-serif;
+    font-size: 11px;
+    text-shadow: none;
+    padding: 0;
+}
+
 /* Transparent full-surface layer so only the rounded panel is visible (and blurred by sooprwm). */
 .blank-window,
 .floating-notifications,
@@ -28,20 +47,23 @@
 .control-center .widgets > * {
     background: @cc_panel_bg;
     margin: 0;
-    border: none;
+    border: solid @cc_panel_border;
+    border-width: 0 1px;
     border-radius: 0;
     padding: 6px 14px;
 }
 
 .control-center .widgets > .widget-buttons-grid {
     border-radius: 18px 18px 0 0;
-    padding-top: 14px;
+    border-top-width: 1px;
+    padding-top: 12px;
 }
 
 .control-center .widgets > .widget-notifications {
     border-radius: 0 0 18px 18px;
+    border-bottom-width: 1px;
     padding-bottom: 10px;
-    min-height: 90px;
+    min-height: 54px;
 }
 
 .control-center-list,
@@ -50,7 +72,7 @@
 }
 
 .control-center-list-placeholder {
-    min-height: 90px;
+    min-height: 54px;
     color: @cc_fg_secondary;
 }
 
@@ -84,15 +106,15 @@
 }
 
 .widget-buttons-grid > flowbox > flowboxchild {
-    padding: 3px;
+    padding: 2px;
 }
 
 .widget-buttons-grid > flowbox > flowboxchild > button {
-    background-color: @cc_card_hover;
+    background: @cc_card_bg;
     color: @cc_fg;
     border: none;
     border-radius: 12px;
-    min-height: 38px;
+    min-height: 32px;
     padding: 0 10px;
     box-shadow: none;
     transition: background-color 160ms ease, color 160ms ease;
@@ -103,7 +125,7 @@
 }
 
 .widget-buttons-grid > flowbox > flowboxchild > button:hover {
-    background-color: @cc_card_border;
+    background-color: @cc_card_hover;
 }
 
 .widget-buttons-grid > flowbox > flowboxchild > button.toggle:checked,
