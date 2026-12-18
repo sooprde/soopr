@@ -2506,6 +2506,7 @@ dependencies = [
  "serde_json",
  "soopr-config",
  "soopr-ipc",
+ "zbus",
 ]
 
 [[package]]

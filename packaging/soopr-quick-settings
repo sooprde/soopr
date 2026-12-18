@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Transient battery, performance and Night Light controls."""
+import json
+import math
+import subprocess
+import sys
+
+import soopr_ui as ui
+from soopr_ui import Gdk, Gio, GLib, Gtk
+
+PROFILES = {"power_saver": "Power Saver", "balanced": "Balanced",
+            "performance": "Performance", "ultra": "Ultra"}
+WIDTH = 418
+CSS = """
+window.quick { background: transparent; border-radius: 20px; }
+.quick .panel {
+    padding: 12px; border-radius: 20px;
+    background: @soopr_panel_bg; border: 1px solid @soopr_panel_border;
+}
+.quick .quick-card {
+    color: @window_fg_color;
+    background: @soopr_card_bg; border: 1px solid @soopr_panel_border;
+    border-radius: 17px; padding: 12px;
+}
+.quick .heading { font-size: 14px; font-weight: 600; }
+.quick .percent { font-size: 24px; font-weight: bold; }
+.quick .badge {
+    padding: 3px 7px; border-radius: 7px; background: alpha(@window_fg_color, .12);
+    font-size: 11px; font-weight: bold;
+}
+.quick .muted { opacity: .9; font-size: 12px; }
+.quick .value { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.quick .segments { background: alpha(@window_fg_color, .07); border-radius: 12px; padding: 3px; }
+.quick .segments button {
+    background: transparent; border-radius: 10px; padding: 8px 6px;
+    border: 1px solid transparent; min-width: 0; min-height: 0;
+    font-size: 12px; font-weight: 600;
+    transition: background-color 170ms ease-out, border-color 170ms ease-out;
+}
+.quick .segments button:hover, .quick .segments button:focus-visible {
+    background: alpha(@window_fg_color, .12); border-color: @soopr_panel_border;
+}
+.quick .segments button.selected {
+    border-color: @accent_bg_color; background: alpha(@accent_bg_color, .25);
+}
+.quick switch { background: alpha(@window_fg_color, .18); border: none; }
+.quick switch:checked, .quick scale highlight { background: @accent_bg_color; }
+.quick switch slider, .quick scale slider { background: @window_fg_color; box-shadow: none; }
+.quick scale { padding: 6px 8px; }
+.quick scale trough { background: alpha(@window_fg_color, .18); min-height: 5px; }
+"""
+
+
+def ctl(*args):
+    try:
+        result = subprocess.run(["sooprctl", *args, "--json"], capture_output=True,
+                                text=True, check=True, timeout=2)
+        data = json.loads(result.stdout)
+        return data if isinstance(data, dict) else {}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+
+
+def number(value):
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
+def battery_details(data):
+    status = data.get("status", "Battery unavailable")
+    if status in ("No battery", "Battery unavailable"):
+        return "", status, {}
+    percent = data.get("percent")
+    level = f"{percent:.2f}".rstrip("0").rstrip(".") + "%" if number(percent) else "—"
+    rows = {}
+    seconds = data.get("seconds")
+    if number(seconds) and seconds and status in ("Charging", "Discharging"):
+        minutes = max(1, round(seconds / 60))
+        hours, minutes = divmod(minutes, 60)
+        rows["Time to full" if status == "Charging" else "Time remaining"] = (
+            f"{hours} h {minutes:02} min" if hours else f"{minutes} min")
+    for key, title, fmt in (("watts", "Power", "{:.2f} W"), ("health", "Battery health", "{:.1f}%"),
+                            ("cycles", "Cycle count", "{:.0f}")):
+        value = data.get(key)
+        if number(value):
+            rows[title] = fmt.format(value)
+    return level, status, rows
+
+
+def heading(symbol, title, end):
+    row = Gtk.Box(spacing=8)
+    row.append(ui.vector(symbol, 20))
+    row.append(Gtk.Label(label=title, xalign=0, hexpand=True, css_classes=["heading"]))
+    row.append(end)
+    return row
+
+
+class QuickSettings:
+    def __init__(self, window):
+        self.window = window
+        self.pending = self.refresh = self.subscription = 0
+        self.last_reading = None
+        window.set_resizable(False)
+        window.add_css_class("quick")
+        ui.style(window, CSS)
+        self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, css_classes=["panel"])
+        window.set_child(self.panel)
+        self.battery = self.card()
+        self.performance(self.card(), ctl("perf", "status"))
+        self.night_light(self.card(), ctl("night-light", "status"))
+        self.error = Gtk.Label(visible=False, wrap=True, css_classes=["muted"])
+        self.panel.append(self.error)
+        self.update_battery()
+        window.connect("map", self.mapped)
+        window.connect("unmap", self.closed)
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.keypress)
+        window.add_controller(keys)
+        ui.dismiss_on_focus_loss(window)
+
+    def mapped(self, *_):
+        # Sysfs can change between UPower events. Keep a relaxed rate sample
+        # while visible, and react immediately to charge and AC transitions.
+        self.refresh = GLib.timeout_add_seconds(8, self.update_battery)
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+            self.subscription = self.bus.signal_subscribe(
+                "org.freedesktop.UPower", "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                "/org/freedesktop/UPower/devices/DisplayDevice", None, Gio.DBusSignalFlags.NONE,
+                self.update_battery)
+        except GLib.Error:
+            pass
+
+    def closed(self, *_):
+        if self.subscription:
+            self.bus.signal_unsubscribe(self.subscription)
+            self.subscription = 0
+        if self.refresh:
+            GLib.source_remove(self.refresh)
+            self.refresh = 0
+        if self.pending:
+            self.save_light()
+
+    def keypress(self, _, key, *_args):
+        if key == Gdk.KEY_Escape:
+            self.window.close()
+            return True
+        return False
+
+    def card(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9, css_classes=["quick-card"])
+        self.panel.append(box)
+        return box
+
+    def resize(self):
+        height = self.panel.measure(Gtk.Orientation.VERTICAL, WIDTH).natural
+        self.window.set_default_size(WIDTH, height)
+
+    def update_battery(self, *_):
+        reading = battery_details(ctl("battery"))
+        if self.last_reading == reading:
+            return GLib.SOURCE_CONTINUE
+        self.last_reading = reading
+        level, status, rows = reading
+        while child := self.battery.get_first_child():
+            self.battery.remove(child)
+        summary = Gtk.Box(spacing=10)
+        summary.append(ui.vector("Battery" if level else "Plug", 28))
+        summary.append(Gtk.Label(label=level or "Power", xalign=0, hexpand=True,
+                                 css_classes=["percent" if level else "heading"]))
+        summary.append(Gtk.Label(label=status, valign=Gtk.Align.CENTER, css_classes=["badge"]))
+        self.battery.append(summary)
+        for title, text in rows.items():
+            row = Gtk.Box(spacing=8)
+            row.append(Gtk.Label(label=title, xalign=0, hexpand=True, css_classes=["muted"]))
+            row.append(Gtk.Label(label=text, css_classes=["value"]))
+            self.battery.append(row)
+        self.resize()
+        return GLib.SOURCE_CONTINUE
+
+    def save(self, name, *args):
+        ok = ctl(name, "set", *args, "--persist").get("ok") is True
+        self.error.set_text("Could not save changes. Check sooprctl and soopr.toml.")
+        self.error.set_visible(not ok)
+        self.resize()
+        return ok
+
+    def performance(self, card, data):
+        tier = PROFILES.get(data.get("detected_tier"), "Unknown")
+        self.tier = Gtk.Label(label=f"Hardware · {tier}", css_classes=["badge"])
+        card.append(heading("soopr-monitor", "Performance", self.tier))
+        segments = Gtk.Box(spacing=2, css_classes=["segments"])
+        card.append(segments)
+        self.buttons = {}
+        active = data.get("effective_profile", data.get("profile"))
+        for key, label in PROFILES.items():
+            button = ui.button(label=label, hexpand=True)
+            button.connect("clicked", self.select, key)
+            segments.append(button)
+            self.buttons[key] = button
+        self.highlight(active)
+        if active not in PROFILES:
+            self.tier.set_text("Unavailable")
+            card.set_sensitive(False)
+
+    def highlight(self, active):
+        for name, button in self.buttons.items():
+            selected = name == active
+            (button.add_css_class if selected else button.remove_css_class)("selected")
+            button.update_state([Gtk.AccessibleState.PRESSED], [int(selected)])
+
+    def select(self, _, profile):
+        if self.save("perf", profile):
+            self.highlight(profile)
+
+    def night_light(self, card, data):
+        enabled, kelvin = data.get("enabled"), data.get("temperature_k")
+        valid = type(enabled) is bool and number(kelvin) and 2500 <= kelvin <= 6500
+        self.saved = (enabled, kelvin) if valid else (False, 4500)
+        self.switch = Gtk.Switch(active=self.saved[0], valign=Gtk.Align.CENTER)
+        # This switch uses a plain track. GTK 4.24 otherwise measures two
+        # empty icon slots with invalid baselines.
+        for child in self.switch:
+            if isinstance(child, Gtk.Image) and child.get_opacity() == 0:
+                child.set_visible(False)
+        self.switch.set_cursor_from_name("pointer")
+        self.switch.update_property([Gtk.AccessibleProperty.LABEL], ["Night Light"])
+        card.append(heading("Hibernate", "Night Light", self.switch))
+        self.slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 2500, 6500, 1)
+        self.slider.set_draw_value(False)
+        self.slider.update_property([Gtk.AccessibleProperty.LABEL], ["Color temperature in Kelvin"])
+        self.slider.set_value(self.saved[1])
+        self.slider.set_hexpand(True)
+        self.kelvin = Gtk.Label(label=f"{self.saved[1]} K" if valid else "Unavailable",
+                                css_classes=["value"], width_chars=7)
+        row = Gtk.Box(spacing=8)
+        row.append(self.slider)
+        row.append(self.kelvin)
+        card.append(row)
+        card.set_sensitive(valid)
+        self.slider.connect("value-changed", self.changed)
+        self.switch.connect("notify::active", self.save_light)
+
+    def changed(self, *_):
+        self.kelvin.set_text(f"{round(self.slider.get_value())} K")
+        if self.pending:
+            GLib.source_remove(self.pending)
+        self.pending = 0
+        if round(self.slider.get_value()) != self.saved[1]:
+            self.pending = GLib.timeout_add(180, self.flush)
+
+    def flush(self):
+        self.pending = 0
+        self.save_light()
+        return GLib.SOURCE_REMOVE
+
+    def save_light(self, *_):
+        if self.pending:
+            GLib.source_remove(self.pending)
+            self.pending = 0
+        current = self.switch.get_active(), round(self.slider.get_value())
+        if current == self.saved:
+            return
+        enabled, kelvin = current
+        if self.save("night-light", "on" if enabled else "off", "--temp", str(kelvin)):
+            self.saved = current
+        else:
+            self.slider.set_value(self.saved[1])
+            self.switch.set_active(self.saved[0])
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("soopr-quick-settings", QuickSettings, fullscreen=False))

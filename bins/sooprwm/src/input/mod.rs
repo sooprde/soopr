@@ -1,5 +1,6 @@
 pub mod constraints;
 pub mod grabs;
+pub mod resize;
 
 use std::{
     borrow::Cow,
@@ -65,7 +66,7 @@ use soopr_config::{
     BindAction, FollowMouseMode, KeyLookupQuery, ModifiersMask, load_and_validate_config,
 };
 use soopr_core::{
-    geometry::LogicalRect,
+    geometry::{LogicalRect, ResizeEdge},
     id::{OutputId, WindowId},
     layout::{LayoutOp, TargetMode, WindowPlacement, WorkspaceTarget},
 };
@@ -514,6 +515,9 @@ impl SeatHandler for State {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        if self.core.resize_edge.is_some() && !self.is_session_locked() {
+            return;
+        }
         self.core.cursor_status = image;
         self.notify_cursor_capture_activity();
         self.schedule_all_outputs_redraw();
@@ -802,6 +806,15 @@ impl State {
                         KeyState::Pressed => {
                             let is_repeat = state.core.suppressed_keys.contains(&keycode);
 
+                            if raw_sym == Keysym::Escape
+                                && !state.is_session_locked()
+                                && state.dismiss_menu()
+                            {
+                                if !is_repeat {
+                                    state.core.suppressed_keys.push(keycode);
+                                }
+                                return FilterResult::Intercept(None);
+                            }
                             // M3b escape hatch: always reaches the compositor while a client
                             // holds a pointer constraint or a shortcuts inhibitor.
                             if state.input_grab_active()
@@ -905,7 +918,11 @@ impl State {
     pub fn execute_bind_action(&mut self, action: BindAction) {
         match action {
             BindAction::SpawnDefaultTerminal => self.spawn_default_terminal(),
-            BindAction::Spawn(argv) => self.spawn_command(&argv),
+            BindAction::Spawn(argv) => {
+                if !self.media_bind(&argv) {
+                    self.spawn_command(&argv);
+                }
+            }
             BindAction::CloseActive => {
                 if let Some(win_id) = self.core.focused_window
                     && let Some(win) = self.core.windows.get(win_id)
@@ -930,6 +947,9 @@ impl State {
                     });
                     self.sync_layout_and_focus();
                 }
+            }
+            BindAction::ToggleSticky | BindAction::ToggleAlwaysOnTop => {
+                let _ = self.toggle_window_flag(matches!(action, BindAction::ToggleSticky));
             }
             BindAction::ToggleFloating => {
                 if let Some(id) = self.core.focused_window {
@@ -1021,7 +1041,7 @@ impl State {
     /// Exports the compositor session to a child: Wayland socket, IPC socket and, when the lazy
     /// `xwayland-satellite` sockets are bound, `DISPLAY=:<N>` (no process runs until first use).
     /// Also unblocks `SIGINT`/`SIGTERM`/`SIGCHLD` masked by `calloop::Signals` on the parent thread.
-    fn apply_session_env(&self, cmd: &mut Command) {
+    pub(crate) fn apply_session_env(&self, cmd: &mut Command) {
         cmd.env("WAYLAND_DISPLAY", &self.core.wayland_socket_name)
             .env(SOOPR_SOCKET_ENV, &self.core.ipc.socket_path)
             .stdin(Stdio::null());
@@ -1048,9 +1068,13 @@ impl State {
     }
 
     pub fn spawn_command(&mut self, argv: &[String]) {
+        self.try_spawn_command(argv, false);
+    }
+
+    pub(crate) fn try_spawn_command(&mut self, argv: &[String], optional: bool) -> bool {
         self.core.reap_children();
         let Some((program, args)) = argv.split_first() else {
-            return;
+            return false;
         };
 
         let resolved_program = if !program.contains('/')
@@ -1076,13 +1100,16 @@ impl State {
                     "Spawned client process"
                 );
                 self.core.spawned_children.push(child);
+                true
             }
+            Err(_) if optional => false,
             Err(err) => {
                 tracing::warn!(
                     command = %program,
                     error = %err,
                     "Failed to spawn configured command"
                 );
+                false
             }
         }
     }
@@ -1127,6 +1154,7 @@ impl State {
     }
 
     fn update_edge(&mut self, id: OutputId, pos: Point<f64, Logical>) {
+        self.dock_motion(id, pos.x, pos.y);
         let Some(mon) = self.core.layout.monitors.get(&id) else {
             return;
         };
@@ -1558,7 +1586,11 @@ impl State {
             return;
         }
         match owner {
-            Some(SceneHitOwner::Window(win_id) | SceneHitOwner::Header(win_id, _)) => {
+            Some(
+                SceneHitOwner::Window(win_id)
+                | SceneHitOwner::Header(win_id, _)
+                | SceneHitOwner::Resize(win_id, _),
+            ) => {
                 self.core.focused_on_demand_layer = None;
                 self.core
                     .layout
@@ -1571,7 +1603,7 @@ impl State {
             {
                 self.core.focused_on_demand_layer = Some(layer);
             }
-            Some(SceneHitOwner::Lock) => return,
+            Some(SceneHitOwner::Lock | SceneHitOwner::Dock(_)) => return,
             other => {
                 let layer = match other {
                     Some(SceneHitOwner::Layer(layer)) => {
@@ -1859,6 +1891,13 @@ impl State {
     }
 
     fn update_header_hover(&mut self, hit: Option<&SceneHit>) {
+        if !self.core.pointer.is_grabbed() {
+            let edge = match hit {
+                Some((SceneHitOwner::Resize(_, edge), _)) => Some(*edge),
+                _ => None,
+            };
+            self.set_resize_cursor(edge);
+        }
         let hover = match hit {
             Some((SceneHitOwner::Header(id, action), _)) if !self.core.pointer.is_grabbed() => {
                 Some((*id, *action))
@@ -1904,7 +1943,7 @@ impl State {
                     .windows
                     .get(id)
                     .is_some_and(|win| win.is_maximized);
-                self.set_floating_maximized(id, !maximized, None);
+                self.set_floating_maximized(id, !maximized);
                 self.refresh_pointer_target();
             }
             HeaderAction::Close => {
@@ -1933,7 +1972,7 @@ impl State {
             return;
         }
         self.core.header_button = None;
-        if self.set_floating_maximized(id, false, Some((start.location.x, start.location.y))) {
+        if self.restore_snap(id, Some((start.location.x, start.location.y))) {
             self.start_pointer_move_grab(id, start, serial);
         }
     }
@@ -1948,6 +1987,7 @@ impl State {
         let btn_state = evt.state();
         let pointer = self.core.pointer.clone();
 
+        let resizing = self.core.resize_edge.is_some();
         if btn_state == ButtonState::Released {
             match self.core.header_button {
                 Some(HeaderPress::PendingDrag(..)) if button == 0x110 => {
@@ -1984,6 +2024,57 @@ impl State {
             let scene_hit = self.hit_test_decorated_scene(output_id, pos);
             self.update_header_hover(scene_hit.as_ref());
 
+            if let Some((SceneHitOwner::Dock(hit), _)) = scene_hit {
+                self.core.header_button = Some(HeaderPress::Control(button));
+                self.dock_click(output_id, button, hit);
+                return;
+            }
+            if !self.is_session_locked() && self.dismiss_menu() {
+                self.core.header_button = Some(HeaderPress::Control(button));
+                return;
+            }
+            if let Some((SceneHitOwner::Resize(id, edge), _)) = scene_hit {
+                let binding = self.core.keymap.match_mouse(
+                    &self.core.active_submap,
+                    modifiers_to_mask(self.core.keyboard.modifier_state()),
+                    button,
+                    false,
+                );
+                if button == 0x110 || matches!(binding, Some(BindAction::ResizeWindow)) {
+                    self.focus_pressed_owner(output_id, Some(SceneHitOwner::Window(id)));
+                    pointer.motion(
+                        self,
+                        None,
+                        &MotionEvent {
+                            location: pos,
+                            serial,
+                            time: evt.time(),
+                        },
+                    );
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            button,
+                            state: btn_state,
+                            serial,
+                            time: evt.time(),
+                        },
+                    );
+                    pointer.frame(self);
+                    let start = GrabStartData {
+                        focus: None,
+                        button,
+                        location: pos,
+                    };
+                    if matches!(binding, Some(BindAction::MoveWindow)) {
+                        self.set_resize_cursor(None);
+                        self.start_pointer_move_grab(id, start, serial);
+                    } else {
+                        self.start_pointer_resize_grab(id, start, Some(edge), serial);
+                    }
+                    return;
+                }
+            }
             if let Some((SceneHitOwner::Header(id, action), _)) = scene_hit {
                 const BTN_LEFT: u32 = 0x110;
                 self.core.header_button = Some(HeaderPress::Control(button));
@@ -2012,7 +2103,7 @@ impl State {
                         },
                     );
                     pointer.frame(self);
-                    if self.core.windows.get(id).is_some_and(|w| w.is_maximized) {
+                    if self.core.windows.get(id).is_some_and(|w| w.snap.is_some()) {
                         self.core.header_button = Some(HeaderPress::PendingDrag(id, serial));
                         return;
                     }
@@ -2058,12 +2149,6 @@ impl State {
                     pointer.frame(self);
 
                     self.core.focused_on_demand_layer = None;
-                    if matches!(
-                        mouse_action,
-                        BindAction::MoveWindow | BindAction::ResizeWindow
-                    ) {
-                        self.set_floating_maximized(win_id, false, Some((pos.x, pos.y)));
-                    }
                     match mouse_action {
                         BindAction::MoveWindow => {
                             self.start_pointer_move_grab(win_id, start_data, serial);
@@ -2093,6 +2178,9 @@ impl State {
             },
         );
         pointer.frame(self);
+        if btn_state == ButtonState::Released && resizing {
+            self.refresh_pointer_target();
+        }
     }
 
     fn on_pointer_axis<B: InputBackend>(&mut self, evt: B::PointerAxisEvent) {
@@ -2201,7 +2289,14 @@ impl State {
                 .or_else(|| self.hit_test_window_group(tiers.overlays, false, pos));
         }
 
-        // 1. `Layer::Overlay` (always frontmost).
+        if !self.core.pointer.is_grabbed()
+            && !self.core.keyboard.is_grabbed()
+            && let Some(hit) = self.core.dock.hit(output_id, pos.x, pos.y)
+        {
+            return Some((SceneHitOwner::Dock(hit), None));
+        }
+
+        // 1. `Layer::Overlay` (always frontmost client layer).
         if let Some(ref output) = output_opt
             && let Some(hit) = hit_test_wlr_layer_level(output, WlrLayer::Overlay, false, pos)
         {
@@ -2294,7 +2389,20 @@ impl State {
             }
             let wl_surface = win.toplevel.wl_surface();
             let header = win.header_height(item.placement);
-            if let Some(action) = header_hit(item.render_rect, header, pos) {
+            let header_action = header_hit(item.render_rect, header, pos);
+            // Give SSD buttons and popups priority over the invisible border.
+            if item.placement == WindowPlacement::Floating
+                && win.tier == soopr_config::schema::WindowTier::Workspace
+                && matches!(header_action, None | Some(HeaderAction::Drag))
+                && let Some(edge) = resize::edge_at(
+                    item.render_rect,
+                    (pos.x, pos.y),
+                    self.core.config.floating.edge_resize_zone_px,
+                )
+            {
+                return Some((SceneHitOwner::Resize(item.window, edge), None));
+            }
+            if let Some(action) = header_action {
                 return Some((SceneHitOwner::Header(item.window, action), None));
             }
             let win_geo_loc = window_geometry_offset(wl_surface);
@@ -2348,6 +2456,8 @@ type SceneHit = (
 );
 
 enum SceneHitOwner {
+    Dock(crate::shell::dock::Hit),
+    Resize(WindowId, ResizeEdge),
     Header(WindowId, HeaderAction),
     Window(WindowId),
     Layer(DesktopLayerSurface),

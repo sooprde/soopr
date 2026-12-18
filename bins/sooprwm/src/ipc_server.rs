@@ -78,7 +78,7 @@ fn signal_caught(status: &str, sig: i32) -> bool {
         .is_some_and(|mask| mask & bit != 0)
 }
 
-fn notify_waybar(display: &str, modes: bool, minimized: bool) {
+fn notify_waybar(display: &str, modes: bool, minimized: bool, caffeine: bool) {
     use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
     let Ok(processes) = fs::read_dir("/proc") else {
@@ -111,7 +111,7 @@ fn notify_waybar(display: &str, modes: bool, minimized: bool) {
         {
             continue;
         }
-        for (dirty, offset) in [(modes, 8), (minimized, 9)] {
+        for (dirty, offset) in [(modes, 8), (minimized, 9), (caffeine, 10)] {
             if !dirty {
                 continue;
             }
@@ -816,6 +816,21 @@ impl State {
         }
     }
 
+    pub(crate) fn persist_settings(
+        &mut self,
+        edits: &[(&str, &str)],
+    ) -> Result<soopr_config::ValidatedConfig, String> {
+        let validated =
+            soopr_config::edit::persist_dotted_keys_atomic(&self.core.config_path, edits)
+                .map_err(|err| err.to_string())?;
+        if self.core.config_watcher.is_some() {
+            self.core.pending_config_write = Some(Arc::clone(&validated.config));
+        }
+        self.core.ipc.mark_config_reloaded();
+        self.core.ephemeral_config_toml = None;
+        Ok(validated)
+    }
+
     fn execute_ipc_request(&mut self, req: Request) -> Reply {
         match req {
             Request::Version => Ok(Response::Version {
@@ -828,6 +843,89 @@ impl State {
             Request::Outputs => Ok(Response::Outputs(self.build_ipc_outputs())),
             Request::Workspaces => Ok(Response::Workspaces(self.build_ipc_workspaces())),
             Request::WorkspaceModes => Ok(Response::WorkspaceModes(self.build_workspace_modes())),
+            Request::DockStatus => Ok(Response::DockStatus {
+                active: self.core.config.dock.active(),
+            }),
+            Request::DockSetMode { mode, persist } => {
+                if !matches!(mode.as_str(), "off" | "intellihide" | "always_visible") {
+                    return Err("invalid dock mode".into());
+                }
+                self.update_dock("dock.mode", &format!("'{mode}'"), persist)?;
+                Ok(Response::Handled)
+            }
+            Request::DockPin { app_id, persist } => {
+                self.pin_dock(&app_id, true, persist)?;
+                Ok(Response::Handled)
+            }
+            Request::DockUnpin { app_id, persist } => {
+                self.pin_dock(&app_id, false, persist)?;
+                Ok(Response::Handled)
+            }
+            Request::OsdShow { kind, value, label } => {
+                kind.validate(&value, label.as_deref())?;
+                self.show_osd(kind, value, label);
+                Ok(Response::Handled)
+            }
+            Request::CaffeineStatus => Ok(Response::CaffeineStatus {
+                enabled: self.core.idle.caffeine,
+            }),
+            Request::CaffeineToggle => {
+                let enabled = !self.core.idle.caffeine;
+                self.core.idle.caffeine = enabled;
+                self.core.idle.sleep_block = (enabled && matches!(self.backend, Backend::Tty(_)))
+                    .then(crate::backend::tty::sleep::block_idle_sleep);
+                self.refresh_idle_inhibition();
+                self.notify_user_input_activity();
+                self.refresh_waybar(false, false, true);
+                self.show_osd(
+                    soopr_ipc::OsdKind::Caffeine,
+                    if enabled { "On" } else { "Off" }.into(),
+                    None,
+                );
+                Ok(Response::CaffeineStatus { enabled })
+            }
+            Request::PerfStatus => Ok(Response::PerfStatus(
+                self.core.performance.status(&self.core.config),
+            )),
+            Request::PerfSet { profile, persist } => {
+                self.set_profile(profile, persist)?;
+                Ok(Response::Handled)
+            }
+            Request::NightLightStatus => {
+                let cfg = self.core.config.night_light;
+                Ok(Response::NightLightStatus(soopr_ipc::NightLightStatus {
+                    enabled: cfg.enabled,
+                    temperature_k: cfg.temperature_k,
+                }))
+            }
+            Request::NightLightSet {
+                state,
+                temperature_k,
+                persist,
+            } => {
+                use soopr_ipc::NightLightAction;
+                if temperature_k.is_some_and(|k| !(2500..=6500).contains(&k)) {
+                    return Err("temperature must be 2500..=6500 K".into());
+                }
+                let mut cfg = self.core.config.night_light;
+                cfg.enabled = match state {
+                    NightLightAction::On => true,
+                    NightLightAction::Off => false,
+                    NightLightAction::Toggle => !cfg.enabled,
+                };
+                if let Some(k) = temperature_k {
+                    cfg.temperature_k = k;
+                }
+                if persist {
+                    self.persist_settings(&[
+                        ("night_light.enabled", &cfg.enabled.to_string()),
+                        ("night_light.temperature_k", &cfg.temperature_k.to_string()),
+                    ])?;
+                }
+                Arc::make_mut(&mut self.core.config).night_light = cfg;
+                self.schedule_all_outputs_redraw();
+                Ok(Response::Handled)
+            }
             Request::Windows => Ok(Response::Windows(self.build_ipc_windows())),
             Request::Minimized => Ok(Response::Minimized(
                 self.core
@@ -939,6 +1037,11 @@ impl State {
                         );
                     }
                 }
+                if self.core.active_theme != theme {
+                    for rt in self.core.outputs.values_mut() {
+                        rt.blur_state.invalidate_profile();
+                    }
+                }
                 self.core.active_theme = theme;
                 self.mark_full_redraw();
                 self.core.ipc.mark_theme_changed();
@@ -949,7 +1052,7 @@ impl State {
         }
     }
 
-    fn execute_ipc_dispatch(&mut self, action: Action) -> Result<(), String> {
+    pub(crate) fn execute_ipc_dispatch(&mut self, action: Action) -> Result<(), String> {
         match action {
             Action::Focus(dir) => {
                 self.core.focused_on_demand_layer = None;
@@ -972,11 +1075,21 @@ impl State {
                 {
                     match &ws.kind {
                         WorkspaceKind::Regular(num) => {
-                            let n = *num;
-                            self.core.layout.apply(LayoutOp::SwitchWorkspace {
-                                output: None,
-                                index: n,
-                            });
+                            // FocusWindow raises on its existing output. Switching an
+                            // already visible workspace could trigger back-and-forth.
+                            if !self
+                                .core
+                                .layout
+                                .monitors
+                                .values()
+                                .any(|m| m.active_workspace == ws_id)
+                            {
+                                let n = *num;
+                                self.core.layout.apply(LayoutOp::SwitchWorkspace {
+                                    output: None,
+                                    index: n,
+                                });
+                            }
                         }
                         WorkspaceKind::Special(name) => {
                             if self.core.layout.active_special_workspace != Some(ws_id) {
@@ -1044,6 +1157,13 @@ impl State {
                     win.toplevel.send_close();
                 }
                 Ok(())
+            }
+            Action::ToggleSticky | Action::ToggleAlwaysOnTop => {
+                self.toggle_window_flag(matches!(action, Action::ToggleSticky))
+            }
+            Action::Snap(target) => {
+                let id = self.core.focused_window.ok_or("no focused window")?;
+                self.snap_window(id, target)
             }
             Action::ToggleFloating => {
                 if let Some(id) = self.core.focused_window {
@@ -1172,14 +1292,14 @@ impl State {
             .ok_or_else(|| "no matching minimized window".into())
     }
 
-    fn refresh_waybar(&self, modes: bool, minimized: bool) {
+    fn refresh_waybar(&self, modes: bool, minimized: bool, caffeine: bool) {
         if cfg!(test) || self.core.ipc.socket_path.as_os_str().is_empty() {
             return;
         }
         let display = self.core.wayland_socket_name.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("waybar-refresh".into())
-            .spawn(move || notify_waybar(&display, modes, minimized))
+            .spawn(move || notify_waybar(&display, modes, minimized, caffeine))
         {
             tracing::warn!(%error, "Could not refresh Waybar");
         }
@@ -1210,7 +1330,7 @@ impl State {
         }
         let minimized_dirty = std::mem::take(&mut self.core.ipc.pending.minimized_dirty);
         if mode_dirty || minimized_dirty {
-            self.refresh_waybar(mode_dirty, minimized_dirty);
+            self.refresh_waybar(mode_dirty, minimized_dirty, false);
         }
 
         // Detect active workspace changes across monitors cleanly at end of tick.
@@ -1588,6 +1708,12 @@ impl State {
             tag,
             description,
             icon_name,
+            workspace: ws_name.clone(),
+            sticky: win.sticky,
+            always_on_top: win.always_on_top,
+            minimized: self.core.minimized.contains_key(&win_id),
+            floating: mode == WindowModeInfo::Floating,
+            focused: self.core.focused_window == Some(win_id),
             workspace_id: ws_id.map(|wid| wid.data().as_ffi()),
             workspace_name: ws_name,
             output: output_name,
@@ -1695,7 +1821,8 @@ mod tests {
     fn waybar_requires_a_handler_for_each_realtime_signal() {
         let mode = libc::SIGRTMIN() + 8;
         let minimized = libc::SIGRTMIN() + 9;
-        for (sig, other) in [(mode, minimized), (minimized, mode)] {
+        let caffeine = libc::SIGRTMIN() + 10;
+        for (sig, other) in [(mode, minimized), (minimized, mode), (caffeine, minimized)] {
             let bit = 1u64 << (sig - 1);
             for invalid in [
                 "",
@@ -1725,47 +1852,344 @@ mod tests {
         ))
     }
 
-    /// Check layout configures and Smithay's set_minimized callback over a Wayland socket.
     #[test]
-    fn xdg_and_ipc_share_minimized_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
-        use slotmap::{Key, SlotMap};
-        use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
-        use soopr_core::{
-            geometry::{LogicalRect, OutputScale},
-            id::OutputId,
-            layout::{ElementInfo, LayoutOp},
-        };
-        use soopr_ipc::Action;
-        use std::{
-            io::{Read, Write},
-            os::unix::net::UnixStream,
-            sync::Arc,
-        };
+    fn dock_commands_preserve_comments_flags_and_runtime_profile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use soopr_config::schema::LiquidLevel;
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        let path = temp_sock_path("dock");
+        std::fs::write(
+            &path,
+            "[dock]\nenabled = false # keep\npinned_apps = ['kitty']\n",
+        )?;
+        state.core.config_path = path.clone();
+        state.execute_ipc_request(Request::ReloadConfig)?;
+        assert_eq!(
+            state.execute_ipc_request(Request::DockStatus)?,
+            Response::DockStatus { active: false }
+        );
+        state.execute_ipc_request(Request::DockSetMode {
+            mode: "always_visible".into(),
+            persist: true,
+        })?;
+        assert!(state.core.ipc.pending.minimized_dirty);
+        assert_eq!(
+            state.execute_ipc_request(Request::DockStatus)?,
+            Response::DockStatus { active: true }
+        );
+        for (profile, expected) in [
+            ("ultra", LiquidLevel::Full),
+            ("performance", LiquidLevel::Full),
+            ("balanced", LiquidLevel::Subtle),
+            ("power_saver", LiquidLevel::Off),
+        ] {
+            state.set_profile(profile.into(), false)?;
+            assert_eq!(
+                state.core.performance.liquid_level(&state.core.config),
+                expected
+            );
+        }
+        for name in ["example", "Example.desktop"] {
+            state.execute_ipc_request(Request::DockPin {
+                app_id: name.into(),
+                persist: false,
+            })?;
+        }
+        assert_eq!(state.core.config.dock.pinned_apps, ["kitty", "example"]);
+        assert_eq!(state.core.config.performance.profile, "power_saver");
+        assert!(!std::fs::read_to_string(&path)?.contains("example"));
+        state.execute_ipc_request(Request::DockUnpin {
+            app_id: "kitty".into(),
+            persist: true,
+        })?;
+        let saved = std::fs::read_to_string(&path)?;
+        assert!(saved.contains("# keep") && saved.contains("example") && !saved.contains("kitty"));
+        assert!(
+            state
+                .execute_ipc_request(Request::DockPin {
+                    app_id: "../bad".into(),
+                    persist: true
+                })
+                .is_err()
+        );
+        state.core.ipc.pending.minimized_dirty = false;
+        state.execute_ipc_request(Request::DockSetMode {
+            mode: "off".into(),
+            persist: false,
+        })?;
+        assert!(state.core.ipc.pending.minimized_dirty);
+        assert_eq!(
+            state.execute_ipc_request(Request::DockStatus)?,
+            Response::DockStatus { active: false }
+        );
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
-        fn send(
-            socket: &mut UnixStream,
-            object: u32,
-            opcode: u32,
-            args: &[u32],
-        ) -> std::io::Result<()> {
-            let header = ((8 + args.len() as u32 * 4) << 16) | opcode;
-            for word in [object, header].iter().chain(args) {
-                socket.write_all(&word.to_ne_bytes())?;
+    #[test]
+    fn native_actions_use_xdg_minimize_restore_and_automatic_osd()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::shell::dock::{Action as DockAction, App, Target};
+        let Desktop { mut state, id, .. } = desktop()?;
+        let mut app = App {
+            name: "kitty".into(),
+            pinned: true,
+            window: Some(Target {
+                id,
+                focused: true,
+                minimized: false,
+                sticky: false,
+                top: false,
+            }),
+        };
+        state.dock_action(&app, app.click())?;
+        assert!(state.core.minimized.contains_key(&id));
+        let win = app.window.as_mut().ok_or("window")?;
+        win.focused = false;
+        win.minimized = true;
+        state.dock_action(&app, DockAction::Sticky)?;
+        state.dock_action(&app, DockAction::Top)?;
+        state.dock_action(&app, app.click())?;
+        assert_eq!(state.core.focused_window, Some(id));
+        assert!(
+            state
+                .core
+                .windows
+                .get(id)
+                .is_some_and(|w| w.sticky && w.always_on_top)
+        );
+        assert!(!state.core.minimized.contains_key(&id));
+        state.execute_ipc_request(Request::Dispatch(Action::ToggleWorkspaceMode))?;
+        assert_eq!(
+            state
+                .core
+                .osd
+                .pill
+                .as_ref()
+                .map(|p| p.message.value.as_str()),
+            Some("Floating")
+        );
+        for enabled in [true, false] {
+            assert_eq!(
+                state.execute_ipc_request(Request::CaffeineToggle)?,
+                Response::CaffeineStatus { enabled }
+            );
+            assert_eq!(state.core.idle.effective_inhibited, enabled);
+            assert_eq!(
+                state.core.osd.pill.as_ref().map(|p| p.message.kind),
+                Some(soopr_ipc::OsdKind::Caffeine)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_controls_survive_reload_without_saving_other_live_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use soopr_ipc::NightLightAction::{On, Toggle};
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        let path = temp_sock_path("controls");
+        let initial = "[performance]\nprofile = 'auto' # keep tier\n[night_light]\nenabled = false # keep flag\n[clock]\nuse_24h = true # keep clock\n";
+        std::fs::write(&path, initial)?;
+        state.core.config_path = path.clone();
+        state.execute_ipc_request(Request::ReloadConfig)?;
+        // Legacy NDJSON defaults to a live-only change.
+        state.execute_ipc_request(serde_json::from_str(
+            r#"{"cmd":"perf_set","args":{"profile":"ultra"}}"#,
+        )?)?;
+        state.execute_ipc_request(Request::NightLightSet {
+            state: On,
+            temperature_k: Some(3111),
+            persist: false,
+        })?;
+        assert_eq!(std::fs::read_to_string(&path)?, initial);
+        // The current profile can be persisted even if no runtime change is needed.
+        state.execute_ipc_request(Request::PerfSet {
+            profile: "ultra".into(),
+            persist: true,
+        })?;
+        assert_eq!(state.core.config.night_light.temperature_k, 3111);
+        assert!(!std::fs::read_to_string(&path)?.contains("3111"));
+        state.execute_ipc_request(Request::NightLightSet {
+            state: Toggle,
+            temperature_k: Some(3700),
+            persist: true,
+        })?;
+        state.execute_ipc_request(Request::NightLightSet {
+            state: Toggle,
+            temperature_k: None,
+            persist: true,
+        })?;
+        let saved = std::fs::read_to_string(&path)?;
+        for comment in ["# keep tier", "# keep flag", "use_24h = true # keep clock"] {
+            assert!(saved.contains(comment));
+        }
+        state.execute_ipc_request(Request::ReloadConfig)?;
+        assert_eq!(state.core.config.performance.profile, "ultra");
+        assert!(state.core.config.night_light.enabled);
+        assert_eq!(state.core.config.night_light.temperature_k, 3700);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bad_config_does_not_partially_apply_persistent_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        let path = temp_sock_path("broken");
+        state.core.config_path = path.clone();
+        let before = state.core.config.clone();
+        std::fs::write(&path, "broken = [")?;
+        for request in [
+            Request::PerfSet {
+                profile: "balanced".into(),
+                persist: true,
+            },
+            Request::NightLightSet {
+                state: soopr_ipc::NightLightAction::Toggle,
+                temperature_k: Some(3000),
+                persist: true,
+            },
+        ] {
+            assert!(state.execute_ipc_request(request).is_err());
+            assert_eq!(before, state.core.config);
+            assert_eq!(std::fs::read_to_string(&path)?, "broken = [");
+        }
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn caffeine_status_tracks_toggles_without_host_logind() -> Result<(), String> {
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        for enabled in [false, true, false] {
+            let expected = Response::CaffeineStatus { enabled };
+            if state.core.idle.caffeine != enabled {
+                assert_eq!(
+                    state.execute_ipc_request(Request::CaffeineToggle)?,
+                    expected
+                );
             }
-            Ok(())
+            assert_eq!(
+                state.execute_ipc_request(Request::CaffeineStatus)?,
+                expected
+            );
+            assert_eq!(
+                state.core.protocols.idle_notifier_state.is_inhibited(),
+                enabled
+            );
+            assert!(state.core.idle.sleep_block.is_none());
         }
-        fn word(stream: &mut impl Read) -> std::io::Result<u32> {
-            let mut bytes = [0; 4];
-            stream.read_exact(&mut bytes)?;
-            Ok(u32::from_ne_bytes(bytes))
+        Ok(())
+    }
+
+    #[test]
+    fn live_controls_round_trip_and_invalid_inputs_leave_state_alone() -> Result<(), String> {
+        use soopr_ipc::NightLightAction::{On, Toggle};
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        for (profile, passes, factor) in [
+            ("power_saver", 1, 4),
+            ("ultra", 5, 1),
+            ("performance", 4, 2),
+            ("balanced", 3, 4),
+            ("auto", 3, 4),
+        ] {
+            let req = Request::PerfSet {
+                persist: false,
+                profile: profile.into(),
+            };
+            let wire = encode_ndjson_line(&req).map_err(|err| err.to_string())?;
+            state.execute_ipc_request(
+                serde_json::from_slice(&wire).map_err(|err| err.to_string())?,
+            )?;
+            let Response::PerfStatus(s) = state.execute_ipc_request(Request::PerfStatus)? else {
+                return Err("expected profile".into());
+            };
+            assert_eq!(s.profile, profile);
+            assert_eq!((s.blur_passes, s.blur_scale), (passes, factor));
         }
-        fn event(socket: &mut UnixStream) -> std::io::Result<(u32, u32, Vec<u8>)> {
-            let object = word(socket)?;
-            let header = word(socket)?;
-            let mut payload = vec![0; ((header >> 16).saturating_sub(8)) as usize];
-            socket.read_exact(&mut payload)?;
-            Ok((object, header & 0xffff, payload))
+        assert!(
+            state
+                .execute_ipc_request(Request::PerfSet {
+                    persist: false,
+                    profile: "invalid".into()
+                })
+                .is_err()
+        );
+        assert_eq!(state.core.config.performance.profile, "auto");
+        state.execute_ipc_request(Request::NightLightSet {
+            persist: false,
+            state: On,
+            temperature_k: Some(3250),
+        })?;
+        assert!(
+            state
+                .execute_ipc_request(Request::NightLightSet {
+                    persist: false,
+                    state: Toggle,
+                    temperature_k: Some(2499)
+                })
+                .is_err()
+        );
+        for enabled in [true, false] {
+            let Response::NightLightStatus(s) =
+                state.execute_ipc_request(Request::NightLightStatus)?
+            else {
+                return Err("expected temperature".into());
+            };
+            assert_eq!((s.enabled, s.temperature_k), (enabled, 3250));
+            state.execute_ipc_request(Request::NightLightSet {
+                persist: false,
+                state: Toggle,
+                temperature_k: None,
+            })?;
         }
+        Ok(())
+    }
+
+    use soopr_core::id::{OutputId, WindowId};
+    use soopr_ipc::Action;
+    use std::io::Read;
+
+    struct Desktop {
+        _events: EventLoop<'static, State>,
+        display: smithay::reexports::wayland_server::Display<State>,
+        state: State,
+        socket: UnixStream,
+        id: WindowId,
+        output: OutputId,
+    }
+
+    fn send(
+        socket: &mut UnixStream,
+        object: u32,
+        opcode: u32,
+        args: &[u32],
+    ) -> std::io::Result<()> {
+        let header = ((8 + args.len() as u32 * 4) << 16) | opcode;
+        for word in [object, header].iter().chain(args) {
+            socket.write_all(&word.to_ne_bytes())?;
+        }
+        Ok(())
+    }
+    fn word(stream: &mut impl Read) -> std::io::Result<u32> {
+        let mut bytes = [0; 4];
+        stream.read_exact(&mut bytes)?;
+        Ok(u32::from_ne_bytes(bytes))
+    }
+    fn event(socket: &mut UnixStream) -> std::io::Result<(u32, u32, Vec<u8>)> {
+        let object = word(socket)?;
+        let header = word(socket)?;
+        let mut payload = vec![0; ((header >> 16).saturating_sub(8)) as usize];
+        socket.read_exact(&mut payload)?;
+        Ok((object, header & 0xffff, payload))
+    }
+
+    fn desktop() -> Result<Desktop, Box<dyn std::error::Error>> {
+        use slotmap::SlotMap;
+        use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
+        use soopr_core::{geometry::{LogicalRect, OutputScale}, layout::{ElementInfo, LayoutOp}};
+        use std::sync::Arc;
         let (_events, mut display, mut state) = State::new_headless_for_test()?;
         let output = SlotMap::<OutputId, ()>::with_key().insert(());
         state.core.layout.apply(LayoutOp::AddOutput {
@@ -1831,6 +2255,223 @@ mod tests {
             target_ws: None,
         });
         state.sync_layout_and_focus();
+
+        Ok(Desktop {
+            _events,
+            display,
+            state,
+            socket,
+            id,
+            output,
+        })
+    }
+
+    #[test]
+    fn sticky_stays_on_output_and_top_flag_beats_raise_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use soopr_core::layout::{ElementInfo, LayoutOp};
+        let Desktop {
+            _events,
+            mut display,
+            mut state,
+            mut socket,
+            id,
+            output,
+        } = desktop()?;
+        state.execute_ipc_dispatch(Action::ToggleSticky)?;
+        state.execute_ipc_dispatch(Action::ToggleAlwaysOnTop)?;
+        state.execute_ipc_dispatch(Action::Workspace { index: 2 })?;
+        let info = state
+            .build_single_ipc_window(id)
+            .ok_or("no sticky window")?;
+        assert_eq!(info.workspace.as_deref(), Some("2"));
+        assert!(info.sticky && info.always_on_top && info.focused);
+        // Add and raise a normal floating client above the original tiled one.
+        send(&mut socket, 3, 0, &[8])?;
+        send(&mut socket, 4, 2, &[9, 8])?;
+        send(&mut socket, 9, 1, &[10])?;
+        send(&mut socket, 8, 6, &[])?;
+        display.dispatch_clients(&mut state)?;
+        let (second, win) = state
+            .core
+            .windows
+            .iter_mut()
+            .find(|(w, _)| *w != id)
+            .ok_or("second window")?;
+        win.is_mapped = true;
+        state.core.layout.apply(LayoutOp::InsertTiled {
+            window: second,
+            info: ElementInfo::default(),
+            target_ws: None,
+        });
+        state.sync_layout_and_focus();
+        state.toggle_window_floating(second);
+        let mut visible = state.core.layout.visible_windows_for_output(output);
+        assert_eq!(visible.first().map(|w| w.window), Some(second));
+        let scene =
+            crate::workspace::prepare_scene(&state.core.layout, &state.core.windows, &mut visible);
+        assert_eq!(scene.workspace.first().map(|w| w.window), Some(id));
+        state.minimize_window(id)?;
+        let info = state
+            .build_single_ipc_window(id)
+            .ok_or("missing minimized window")?;
+        assert!(info.minimized && info.sticky && !info.focused);
+        state.execute_ipc_dispatch(Action::Workspace { index: 3 })?;
+        assert!(
+            state
+                .core
+                .layout
+                .visible_windows_for_output(output)
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snap_drag_release_restore_and_resize_burst() -> Result<(), Box<dyn std::error::Error>> {
+        use smithay::{
+            backend::input::{ButtonState, InputTime},
+            input::pointer::{ButtonEvent, GrabStartData, MotionEvent},
+            utils::SERIAL_COUNTER,
+        };
+        use soopr_core::{
+            geometry::{LogicalRect, ResizeEdge},
+            layout::LayoutOp,
+        };
+        use soopr_ipc::SnapTarget;
+        let Desktop {
+            _events,
+            mut state,
+            id,
+            output,
+            mut display,
+            socket: _socket,
+        } = desktop()?;
+        let tiled = state.core.windows.get(id).ok_or("no tile")?.render_rect;
+        assert!(
+            state
+                .execute_ipc_dispatch(Action::Snap(SnapTarget::Left))
+                .is_err()
+        );
+        assert!(state.core.preview_at(id, (0., 50.)).is_none());
+        assert_eq!(
+            state
+                .core
+                .windows
+                .get(id)
+                .ok_or("tile disappeared")?
+                .render_rect,
+            tiled
+        );
+        state
+            .core
+            .layout
+            .apply(LayoutOp::UpdateOutputExclusiveZone {
+                id: output,
+                non_exclusive_rect: Some(LogicalRect::new(0., 32., 1000., 688.)),
+            });
+        state.toggle_window_floating(id);
+        let rect = |s: &State| {
+            s.core
+                .windows
+                .get(id)
+                .map(|w| w.render_rect)
+                .ok_or("missing window")
+        };
+        let before = rect(&state)?;
+        let pointer = state.core.pointer.clone();
+        let press = |s: &mut State, location| {
+            let serial = SERIAL_COUNTER.next_serial();
+            pointer.motion(
+                s,
+                None,
+                &MotionEvent {
+                    location,
+                    serial,
+                    time: InputTime::now(),
+                },
+            );
+            pointer.button(
+                s,
+                &ButtonEvent {
+                    button: 0x110,
+                    state: ButtonState::Pressed,
+                    serial,
+                    time: InputTime::now(),
+                },
+            );
+            (
+                serial,
+                GrabStartData {
+                    focus: None,
+                    button: 0x110,
+                    location,
+                },
+            )
+        };
+        let release = |s: &mut State| {
+            pointer.button(
+                s,
+                &ButtonEvent {
+                    button: 0x110,
+                    state: ButtonState::Released,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: InputTime::now(),
+                },
+            )
+        };
+        let motion = |s: &mut State, location| {
+            pointer.motion(
+                s,
+                None,
+                &MotionEvent {
+                    location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: InputTime::now(),
+                },
+            )
+        };
+        let (serial, start) = press(&mut state, before.center().into());
+        state.start_pointer_move_grab(id, start, serial);
+        motion(&mut state, (1., 1.).into());
+        let preview = state.core.snap_preview.ok_or("no preview")?;
+        assert_eq!(preview.target, SnapTarget::TopLeft);
+        assert!(preview.rect.y >= 32.);
+        release(&mut state);
+        assert_eq!(rect(&state)?, preview.rect);
+        assert!(state.core.snap_preview.is_none());
+        state.execute_ipc_dispatch(Action::Snap(SnapTarget::Right))?;
+        state.execute_ipc_dispatch(Action::Snap(SnapTarget::Restore))?;
+        assert_eq!(rect(&state)?, before);
+        let (serial, start) = press(&mut state, before.center().into());
+        state.start_pointer_resize_grab(id, start, Some(ResizeEdge::BottomRight), serial);
+        for d in 1..=12 {
+            motion(
+                &mut state,
+                (before.center().0 + f64::from(d), before.center().1).into(),
+            );
+        }
+        assert!(state.core.pending_resize.is_some());
+        assert_eq!(rect(&state)?, before);
+        release(&mut state);
+        assert_eq!(rect(&state)?.width, before.width + 12.);
+        assert!(state.core.pending_resize.is_none());
+        display.flush_clients()?;
+        Ok(())
+    }
+
+    /// Check layout configures and Smithay's set_minimized callback over a Wayland socket.
+    #[test]
+    fn xdg_and_ipc_share_minimized_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
+        use slotmap::Key;
+        let Desktop {
+            _events,
+            mut display,
+            mut state,
+            mut socket,
+            id,
+            output,
+        } = desktop()?;
         let raw = id.data().as_ffi();
         // Exercise the actual layout sync with a mapped xdg_toplevel.
         let active = state.core.resolve_workspace_id(None)?;

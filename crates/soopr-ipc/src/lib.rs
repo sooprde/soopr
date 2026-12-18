@@ -9,11 +9,13 @@ use serde::{Deserialize, Serialize};
 
 pub use event::Event;
 pub use request::{
-    Action, DpmsAction, IpcDirection, MAX_REQUEST_LINE_BYTES, Request, WorkspaceMode,
+    Action, DpmsAction, IpcDirection, MAX_REQUEST_LINE_BYTES, NightLightAction, OsdKind, Request,
+    SnapTarget, WorkspaceMode,
 };
 pub use response::{
-    LayerInfo, LayerInteractivityInfo, LayerLevelInfo, MinimizedWindow, OutputInfo, RectInfo,
-    Reply, Response, WindowInfo, WindowModeInfo, WorkspaceInfo, WorkspaceModeInfo, WorkspaceModes,
+    LayerInfo, LayerInteractivityInfo, LayerLevelInfo, MinimizedWindow, NightLightStatus,
+    OutputInfo, PerformanceStatus, RectInfo, Reply, Response, WindowInfo, WindowModeInfo,
+    WorkspaceInfo, WorkspaceModeInfo, WorkspaceModes,
 };
 
 /// Environment variable pointing to `sooprwm`'s active Unix domain control socket.
@@ -24,6 +26,9 @@ pub const SOOPR_SOCKET_ENV: &str = "SOOPR_SOCKET";
 pub struct ThemeGpuUniforms {
     pub theme_name: String,
     pub is_dark: bool,
+    /// Same resolved bar colors as the Waybar template, including polarity overrides.
+    #[serde(default)]
+    pub bar_colors: Option<[[u8; 3]; 2]>,
     pub active_border_start_srgb: [f32; 4],
     pub active_border_end_srgb: [f32; 4],
     pub inactive_border_srgb: [f32; 4],
@@ -37,6 +42,7 @@ impl Default for ThemeGpuUniforms {
         Self {
             theme_name: String::from("soopr-default-dark"),
             is_dark: true,
+            bar_colors: None,
             active_border_start_srgb: [0.48, 0.64, 0.97, 1.0],
             active_border_end_srgb: [0.73, 0.60, 0.97, 1.0],
             inactive_border_srgb: [0.23, 0.25, 0.32, 1.0],
@@ -136,6 +142,26 @@ mod tests {
             Request::Dispatch(Action::Dpms {
                 state: DpmsAction::Off,
             }),
+            Request::DockStatus,
+            Request::DockSetMode {
+                mode: "intellihide".into(),
+                persist: false,
+            },
+            Request::DockPin {
+                app_id: "kitty".into(),
+                persist: true,
+            },
+            Request::DockUnpin {
+                app_id: "org.test.App".into(),
+                persist: false,
+            },
+            Request::OsdShow {
+                kind: super::OsdKind::Custom,
+                value: "Hello".into(),
+                label: Some("Example".into()),
+            },
+            Request::CaffeineStatus,
+            Request::CaffeineToggle,
             Request::ReloadConfig,
             Request::SetConfig {
                 dotted_key: String::from("general.gaps_in"),

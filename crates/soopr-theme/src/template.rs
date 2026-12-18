@@ -539,6 +539,26 @@ mod tests {
         ] {
             let mut palette = SemanticPalette::load_preset(preset, &[], PolarityPolicy::Auto)?;
             assert_eq!(palette.glass.cc_bg_alpha.to_string(), glass);
+            let [bg, fg] = palette
+                .to_gpu_uniforms()
+                .bar_colors
+                .ok_or_else(|| ThemeError::PresetParse("missing bar colors".into()))?;
+            assert_eq!(
+                bg,
+                [
+                    palette.effective_bar_bg_rgb().r,
+                    palette.effective_bar_bg_rgb().g,
+                    palette.effective_bar_bg_rgb().b
+                ]
+            );
+            assert_eq!(
+                fg,
+                [
+                    palette.effective_bar_fg_rgb().r,
+                    palette.effective_bar_fg_rgb().g,
+                    palette.effective_bar_fg_rgb().b
+                ]
+            );
             let border_rgb = if SemanticPalette::adaptive_policy(preset).is_some() {
                 palette.colors.border_inactive
             } else {

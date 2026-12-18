@@ -9,7 +9,7 @@
 use std::{
     os::fd::OwnedFd,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -83,30 +83,57 @@ impl LogindDbusOps {
     }
 }
 
+fn inhibit(conn: &Connection, what: &str, why: &str, mode: &str) -> Result<OwnedFd, String> {
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "Inhibit",
+            &(what, "sooprwm", why, mode),
+        )
+        .map_err(|err| format!("logind Inhibit({what}, {mode}) failed: {err}"))?;
+    let fd: zbus::zvariant::OwnedFd = reply.body().deserialize().map_err(|err| err.to_string())?;
+    Ok(fd.into())
+}
+
+/// Never wait for the system bus on the compositor thread. Dropping the last
+/// handle releases logind, even if the user toggles off before the reply.
+pub fn block_idle_sleep() -> Arc<OnceLock<OwnedFd>> {
+    let token = Arc::new(OnceLock::new());
+    let pending = Arc::downgrade(&token);
+    let acquire = move || {
+        let result = Connection::system()
+            .map_err(|err| err.to_string())
+            .and_then(|conn| inhibit(&conn, "idle:sleep", "Caffeine", "block"));
+        match result {
+            Ok(fd) => {
+                if let Some(slot) = pending.upgrade() {
+                    let _ = slot.set(fd);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "Caffeine limited to compositor idle inhibition"),
+        }
+    };
+    if let Err(error) = thread::Builder::new()
+        .name("caffeine".into())
+        .spawn(acquire)
+    {
+        tracing::warn!(%error, "Could not request logind inhibitor");
+    }
+    token
+}
+
 impl SleepBackendOps for LogindDbusOps {
     type InhibitorToken = OwnedFd;
 
     fn acquire_delay_inhibitor(&mut self) -> Result<Self::InhibitorToken, String> {
-        let reply = self
-            .conn
-            .call_method(
-                Some("org.freedesktop.login1"),
-                "/org/freedesktop/login1",
-                Some("org.freedesktop.login1.Manager"),
-                "Inhibit",
-                &(
-                    "sleep",
-                    "sooprwm",
-                    "Release DRM/KMS resources before sleep",
-                    "delay",
-                ),
-            )
-            .map_err(|err| format!("logind Inhibit(sleep, delay) failed: {err}"))?;
-        let zfd: zbus::zvariant::OwnedFd = reply
-            .body()
-            .deserialize()
-            .map_err(|err| format!("failed to deserialize logind inhibitor fd: {err}"))?;
-        Ok(OwnedFd::from(zfd))
+        inhibit(
+            &self.conn,
+            "sleep",
+            "Release DRM/KMS resources before sleep",
+            "delay",
+        )
     }
 
     fn next_prepare_for_sleep(&mut self) -> Option<bool> {

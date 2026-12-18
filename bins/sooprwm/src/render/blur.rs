@@ -259,6 +259,7 @@ impl BlurFboLevel {
 pub struct PyramidGpuHandles {
     pub context_id: ErasedContextId,
     pub fb_size: Size<i32, Physical>,
+    factor: u8,
     pub capture: BlurFboLevel,
     pub levels: [BlurFboLevel; 4],
     pub bounce: BlurFboLevel,
@@ -268,27 +269,35 @@ pub struct PyramidGpuHandles {
     pub unit_quad_vbo: ffi::types::GLuint,
 }
 
+fn blur_size(w: i32, h: i32, factor: u8) -> (i32, i32) {
+    let divisor = i32::from(factor.max(1));
+    ((w / divisor).max(1), (h / divisor).max(1))
+}
+
 impl PyramidGpuHandles {
     pub fn allocate(
         renderer: &mut GlesRenderer,
         fb_size: Size<i32, Physical>,
+        factor: u8,
     ) -> Result<Self, GlesError> {
         let ctx_id = smithay::backend::renderer::Renderer::context_id(renderer).erased();
         let w = fb_size.w.max(1);
         let h = fb_size.h.max(1);
 
+        let (tw, th) = blur_size(w, h, factor);
+        let (base_w, base_h) = blur_size(w, h, factor.max(2));
         renderer.with_context(|gl| {
             // SAFETY: `gl` is made current by `GlesRenderer::with_context`.
             unsafe {
                 let capture = BlurFboLevel::alloc(gl, w, h)?;
-                let l0 = match BlurFboLevel::alloc(gl, (w / 2).max(1), (h / 2).max(1)) {
+                let l0 = match BlurFboLevel::alloc(gl, base_w, base_h) {
                     Ok(lvl) => lvl,
                     Err(e) => {
                         capture.destroy(gl);
                         return Err(e);
                     }
                 };
-                let l1 = match BlurFboLevel::alloc(gl, (w / 4).max(1), (h / 4).max(1)) {
+                let l1 = match BlurFboLevel::alloc(gl, (base_w / 2).max(1), (base_h / 2).max(1)) {
                     Ok(lvl) => lvl,
                     Err(e) => {
                         capture.destroy(gl);
@@ -296,7 +305,7 @@ impl PyramidGpuHandles {
                         return Err(e);
                     }
                 };
-                let l2 = match BlurFboLevel::alloc(gl, (w / 8).max(1), (h / 8).max(1)) {
+                let l2 = match BlurFboLevel::alloc(gl, (base_w / 4).max(1), (base_h / 4).max(1)) {
                     Ok(lvl) => lvl,
                     Err(e) => {
                         capture.destroy(gl);
@@ -305,7 +314,7 @@ impl PyramidGpuHandles {
                         return Err(e);
                     }
                 };
-                let l3 = match BlurFboLevel::alloc(gl, (w / 16).max(1), (h / 16).max(1)) {
+                let l3 = match BlurFboLevel::alloc(gl, (base_w / 8).max(1), (base_h / 8).max(1)) {
                     Ok(lvl) => lvl,
                     Err(e) => {
                         capture.destroy(gl);
@@ -326,7 +335,7 @@ impl PyramidGpuHandles {
                         return Err(e);
                     }
                 };
-                let live_result = match BlurFboLevel::alloc(gl, l0.width, l0.height) {
+                let live_result = match BlurFboLevel::alloc(gl, tw, th) {
                     Ok(lvl) => lvl,
                     Err(e) => {
                         capture.destroy(gl);
@@ -338,7 +347,7 @@ impl PyramidGpuHandles {
                         return Err(e);
                     }
                 };
-                let xray = match BlurFboLevel::alloc(gl, l0.width, l0.height) {
+                let xray = match BlurFboLevel::alloc(gl, tw, th) {
                     Ok(lvl) => lvl,
                     Err(e) => {
                         capture.destroy(gl);
@@ -378,6 +387,7 @@ impl PyramidGpuHandles {
                     context_id: ctx_id,
                     fb_size: Size::from((w, h)),
                     capture,
+                    factor,
                     levels: [l0, l1, l2, l3],
                     bounce,
                     live_result,
@@ -411,6 +421,8 @@ pub struct OutputBlurState {
     pub launcher_ids: CachedBlurElementIds,
     pub pyramid: Option<Arc<PyramidGpuHandles>>,
     pub full_damage_pending: bool,
+    factor: u8,
+    pub live_generation: CommitCounter,
     pub xray_dirty: bool,
     pub xray_has_valid_cache: bool,
     pub xray_commit: CommitCounter,
@@ -418,8 +430,27 @@ pub struct OutputBlurState {
 }
 
 impl OutputBlurState {
-    pub fn mark_xray_dirty(&mut self) {
+    pub fn invalidate_profile(&mut self) {
+        // A profile change must take effect even during wallpaper throttling.
+        self.detector = AnimatedWallpaperDetector::default();
+        self.live_generation.increment();
         self.xray_dirty = true;
+        self.full_damage_pending = true;
+    }
+
+    pub fn prepare(&mut self, factor: u8, cache: bool) {
+        if self.factor != factor {
+            self.factor = factor;
+            self.invalidate_profile();
+            self.xray_has_valid_cache = false;
+        } else if !cache {
+            self.live_generation.increment();
+            self.xray_dirty = true;
+        }
+    }
+
+    fn needs_wallpaper(&self) -> bool {
+        self.xray_dirty || !self.xray_has_valid_cache
     }
 
     pub fn on_background_commit(&mut self, now: Duration) {
@@ -447,6 +478,7 @@ impl OutputBlurState {
         if let Some(ref existing) = self.pyramid
             && existing.context_id == ctx_id
             && existing.fb_size == target_size
+            && existing.factor == self.factor
         {
             return Ok(Arc::clone(existing));
         }
@@ -455,7 +487,11 @@ impl OutputBlurState {
             let _ = renderer.with_context(|gl| old.destroy(gl));
         }
 
-        let allocated = Arc::new(PyramidGpuHandles::allocate(renderer, target_size)?);
+        let allocated = Arc::new(PyramidGpuHandles::allocate(
+            renderer,
+            target_size,
+            self.factor,
+        )?);
         self.pyramid = Some(Arc::clone(&allocated));
         self.xray_dirty = true;
         self.xray_has_valid_cache = false;
@@ -501,7 +537,7 @@ impl OutputBlurState {
             XrayRebuildPolicy::SkipThrottled => return XrayRebuildPolicy::SkipThrottled,
             XrayRebuildPolicy::RebuildNow => {}
         }
-        if !self.xray_dirty && self.xray_has_valid_cache {
+        if !self.needs_wallpaper() {
             return XrayRebuildPolicy::RebuildNow;
         }
 
@@ -539,8 +575,10 @@ impl OutputBlurState {
                     gl.GetFloatv(ffi::COLOR_CLEAR_VALUE, clear.as_mut_ptr());
                     let clipped = gl.IsEnabled(ffi::SCISSOR_TEST);
                     let blending = gl.IsEnabled(ffi::BLEND);
-                    gl.BindFramebuffer(ffi::FRAMEBUFFER, pyramid.capture.fbo);
-                    gl.Viewport(0, 0, pyramid.capture.width, pyramid.capture.height);
+                    // The live result is scratch between captures. Render the wallpaper
+                    // straight into this scaled target, skipping a full-size copy.
+                    gl.BindFramebuffer(ffi::FRAMEBUFFER, pyramid.live_result.fbo);
+                    gl.Viewport(0, 0, pyramid.live_result.width, pyramid.live_result.height);
                     gl.Disable(ffi::SCISSOR_TEST);
                     let [cr, cg, cb, ca] = clear_color;
                     gl.ClearColor(cr * ca, cg * ca, cb * ca, 1.0);
@@ -556,6 +594,7 @@ impl OutputBlurState {
                         gl,
                         programs,
                         &pyramid,
+                        &pyramid.live_result,
                         &pyramid.xray,
                         full_fb,
                         passes,
@@ -583,6 +622,7 @@ impl OutputBlurState {
             .is_ok();
 
         if rebuilt {
+            tracing::trace!(passes, factor = self.factor, "Rebuilt wallpaper blur");
             self.xray_dirty = false;
             self.xray_has_valid_cache = true;
             self.xray_commit.increment();
@@ -753,11 +793,15 @@ unsafe fn draw_bg_blit_item(
     proj: Mat3,
     item: &BgBlitItem,
 ) {
-    // SAFETY: `gl` is current with `pyramid.capture.fbo` bound.
+    // SAFETY: the scaled wallpaper scratch target is bound.
     unsafe {
         match item {
             BgBlitItem::Solid { color, dst } => {
-                let fb_dst = project_phys_rect_to_fb(&proj, *dst, pyramid.fb_size);
+                let fb_dst = project_phys_rect_to_fb(
+                    &proj,
+                    *dst,
+                    (pyramid.live_result.width, pyramid.live_result.height).into(),
+                );
                 if fb_dst.size.w > 0 && fb_dst.size.h > 0 {
                     let [r, g, b, a] = *color;
                     gl.Enable(ffi::SCISSOR_TEST);
@@ -818,7 +862,7 @@ unsafe fn draw_bg_blit_item(
 }
 
 /// Runs clamped Dual Kawase downsample & upsample passes (`1 <= passes <= 8`, max 4 shrink levels)
-/// from `pyramid.capture` into `dest_level`, restricting writes to `scissor_fb` in capture pixel space.
+/// from a live capture or scaled wallpaper into `dest_level`, restricting writes to `scissor_fb` in capture pixel space.
 #[expect(
     clippy::too_many_arguments,
     reason = "Explicit GLES2 FBO pass parameters avoiding struct churn in render hot-path"
@@ -827,6 +871,7 @@ unsafe fn run_kawase_passes(
     gl: &ffi::Gles2,
     programs: &KawaseRawPrograms,
     pyramid: &PyramidGpuHandles,
+    source: &BlurFboLevel,
     dest_level: &BlurFboLevel,
     scissor_fb: Rectangle<i32, Physical>,
     passes: u8,
@@ -934,8 +979,8 @@ unsafe fn run_kawase_passes(
     let [l0, l1, l2, l3] = &pyramid.levels;
     let depth = fbo_depth.clamp(1, 4);
 
-    // 1. Downsample chain up to 4 levels (`W/2 .. W/16`).
-    draw_down(&pyramid.capture, l0);
+    // Downsample chain starts at half or quarter resolution.
+    draw_down(source, l0);
     if depth >= 2 {
         draw_down(l0, l1);
     }
@@ -946,7 +991,7 @@ unsafe fn run_kawase_passes(
         draw_down(l2, l3);
     }
 
-    // Extra bounce passes (`passes` 5..=8) ping-pong between `l3` and `bounce` at 1/16 res.
+    // Extra bounce passes (`passes` 5..=8) ping-pong between `l3` and `bounce`.
     let extra_bounces = passes.saturating_sub(depth);
     let mut deepest_is_bounce = false;
     for _ in 0..extra_bounces {
@@ -958,7 +1003,7 @@ unsafe fn run_kawase_passes(
         deepest_is_bounce = !deepest_is_bounce;
     }
 
-    // 2. Upsample chain back to `dest_level` (`W/2 x H/2`), applying saturation + dither at finish.
+    // 2. Upsample chain back to `dest_level` at the profile scale, applying saturation + dither at finish.
     if depth == 1 {
         draw_up(l0, dest_level, true);
     } else if depth == 2 {
@@ -1336,6 +1381,7 @@ where
                 return Ok(());
             }
 
+            tracing::trace!(?fb_rect, "Captured live blur region");
             // 1. Copy pixels inside expanded `fb_rect` from the currently bound output FBO into `capture`.
             gf.with_context(|gl| {
                 // SAFETY: Active `GlesTarget` is currently bound as READ_FRAMEBUFFER/FRAMEBUFFER.
@@ -1362,7 +1408,7 @@ where
             let gles_renderer: &mut GlesRenderer = guard.as_mut();
             // The pyramid is scratch space. Smithay may redraw this ID without
             // recapturing it (damage above it, or buffer age). Keep only its own
-            // half-resolution crop plus one texel for linear interpolation.
+            // profile-scaled crop plus one texel for linear interpolation.
             let level = self.pyramid.live_result;
             let size = Size::from((level.width, level.height));
             let crop = outset_rect_clamped(
@@ -1388,6 +1434,7 @@ where
                         gl,
                         &self.programs,
                         &self.pyramid,
+                        &self.pyramid.capture,
                         &self.pyramid.live_result,
                         fb_rect,
                         self.passes,
@@ -1480,7 +1527,7 @@ struct LiveParameters {
     clip: Rectangle<i32, Physical>,
     geometry: Rectangle<i32, Physical>,
     radius_bits: u32,
-    mask_commit: Option<CommitCounter>,
+    source: (CommitCounter, Option<CommitCounter>),
     passes: u8,
     offset: f64,
     saturation: f32,
@@ -1549,7 +1596,7 @@ impl CachedBlurElementIds {
         &mut self,
         index: usize,
         radius_bits: u32,
-        mask_commit: Option<CommitCounter>,
+        source: (CommitCounter, Option<CommitCounter>),
         geometry: Rectangle<i32, Physical>,
         clip: Rectangle<i32, Physical>,
         cfg: &BlurConfig,
@@ -1559,7 +1606,7 @@ impl CachedBlurElementIds {
             clip,
             geometry,
             radius_bits,
-            mask_commit,
+            source,
             passes: cfg.passes,
             offset: cfg.offset,
             saturation: cfg.saturation,
@@ -1618,6 +1665,193 @@ mod tests {
         assert_eq!(super::layer_radius_phys(24., 1., (1200, 26).into()), 13.);
     }
 
+    fn test_renderer()
+    -> Result<smithay::backend::renderer::gles::GlesRenderer, Box<dyn std::error::Error>> {
+        use smithay::backend::{
+            egl::{EGLContext, EGLDevice, EGLDisplay},
+            renderer::gles::GlesRenderer,
+        };
+        // Prefer Mesa software EGL so the test needs neither a Wayland session nor DRM access.
+        let mut devices = EGLDevice::enumerate()?.collect::<Vec<_>>();
+        devices.sort_by_key(|device| !device.is_software());
+        let renderer = devices
+            .into_iter()
+            .find_map(|device| {
+                // SAFETY: the display owns its enumerated device and the fresh context
+                // is used exclusively by this renderer on the test thread.
+                unsafe {
+                    let display = EGLDisplay::new(device).ok()?;
+                    GlesRenderer::new(EGLContext::new(&display).ok()?).ok()
+                }
+            })
+            .ok_or("no usable EGL device")?;
+        Ok(renderer)
+    }
+
+    #[test]
+    fn profile_scale_and_wallpaper_cache_invalidation() -> Result<(), Box<dyn std::error::Error>> {
+        use super::OutputBlurState;
+        use crate::render::CompiledShaders;
+        use smithay::utils::Transform;
+        let mut renderer = test_renderer()?;
+        let programs = CompiledShaders::compile(&mut renderer)?.kawase_raw;
+        let mut state = OutputBlurState::default();
+        let mut rebuild = |state: &mut OutputBlurState| {
+            state.maybe_rebuild_xray(
+                &mut renderer,
+                &programs,
+                &[],
+                [0.3; 4],
+                &soopr_config::BlurConfig::default(),
+                (160, 128).into(),
+                Transform::Normal,
+                1.0.into(),
+                Duration::from_secs(1),
+            );
+            state.xray_commit
+        };
+        for factor in [4, 2, 1] {
+            let old = state.xray_commit;
+            state.prepare(factor, true);
+            let first = rebuild(&mut state);
+            assert_ne!(old, first);
+            let pyramid = state.pyramid.as_ref().ok_or("no pyramid")?;
+            for level in [pyramid.xray, pyramid.live_result] {
+                assert_eq!(
+                    (level.width, level.height),
+                    (160 / i32::from(factor), 128 / i32::from(factor))
+                );
+            }
+            state.prepare(factor, true);
+            assert_eq!(first, rebuild(&mut state));
+            state.invalidate_profile();
+            assert_ne!(first, rebuild(&mut state));
+        }
+        let last = state.xray_commit;
+        state.on_background_commit(Duration::from_secs(1));
+        let wallpaper = rebuild(&mut state);
+        assert_ne!(last, wallpaper);
+        state.prepare(1, false);
+        assert_ne!(wallpaper, rebuild(&mut state));
+        state.destroy_with_renderer(&mut renderer);
+        renderer.with_context(|gl| programs.destroy(gl))?;
+        Ok(())
+    }
+
+    #[test]
+    fn damage_above_glass_reuses_capture_and_only_repaints_clock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{LiveBlurElement, OutputBlurState};
+        use crate::render::{CompiledShaders, SooprRenderElement, night_light::NightLight};
+        use smithay::backend::{
+            allocator::Fourcc,
+            renderer::{
+                Bind, ExportMem, Offscreen,
+                damage::OutputDamageTracker,
+                element::{Id, Kind, solid::SolidColorRenderElement},
+                gles::{GlesRenderer, GlesTexture},
+                utils::CommitCounter,
+            },
+        };
+        use smithay::utils::Transform;
+        let mut renderer = test_renderer()?;
+        let programs = CompiledShaders::compile(&mut renderer)?.kawase_raw;
+        let mut state = OutputBlurState::default();
+        let size = (320, 240).into();
+        state.prepare(4, true);
+        let bounds = Rectangle::from_size(size);
+        let bar = Rectangle::from_size((320, 24).into());
+        let clock = Rectangle::new((144, 6).into(), (32, 12).into());
+        let glass = LiveBlurElement {
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            phys_geometry: bar,
+            capture_bounds: outset_rect_clamped(bar, 16, bounds),
+            clip_origin_phys: bar.loc,
+            clip_size_phys: bar.size,
+            corner_radius_phys: 0.,
+            alpha: 1.,
+            passes: 1,
+            fbo_depth: 1,
+            offset: 1.,
+            saturation: 1.,
+            noise: 0.,
+            mask: None,
+            pyramid: state.ensure_pyramid(&mut renderer, size)?,
+            programs: programs.clone(),
+        };
+        let mut tracker = OutputDamageTracker::new(size, 1., Transform::Normal);
+        let mut output: GlesTexture =
+            renderer.create_buffer(Fourcc::Abgr8888, (320, 240).into())?;
+        let mut fb = renderer.bind(&mut output)?;
+        let mut night = NightLight::default();
+        let ids = [Id::new(), Id::new(), Id::new()];
+        let [mut tick, mut behind, mut outside] = [CommitCounter::default(); 3];
+        for step in 0..5 {
+            match step {
+                1 => tick.increment(),
+                2 => outside.increment(),
+                3 => behind.increment(),
+                _ => {}
+            }
+            let solid = |id: &Id, rect, commit| {
+                SolidColorRenderElement::new(
+                    id.clone(),
+                    rect,
+                    commit,
+                    [0.2, 0.2, 0.2, 0.3],
+                    Kind::Unspecified,
+                )
+            };
+            let [a, b, c] = &ids;
+            let scene: [SooprRenderElement<GlesRenderer>; 5] = [
+                night.element(bounds, 3000).into(),
+                solid(a, clock, tick).into(),
+                glass.clone().into(),
+                solid(b, clock, behind).into(),
+                solid(
+                    c,
+                    Rectangle::new((16, 170).into(), (40, 40).into()),
+                    outside,
+                )
+                .into(),
+            ];
+            let result = tracker.render_output(&mut renderer, &mut fb, 1, &scene, [1.; 4])?;
+            result.sync.wait()?;
+            if step == 4 {
+                assert!(result.damage.is_none());
+                break;
+            }
+            let capture = result
+                .states
+                .element_render_state(glass.id.clone())
+                .ok_or("missing glass")?
+                .needs_capture;
+            assert_eq!(capture, matches!(step, 0 | 3));
+            if step == 1 {
+                assert_eq!(
+                    result.damage.map(|d| d.as_slice()),
+                    Some([clock].as_slice())
+                );
+            }
+            // Read the output, including the actual GLES gain pass. Stable white
+            // background pixels must not get progressively warmer on clock ticks.
+            let read = renderer.copy_framebuffer(
+                &fb,
+                Rectangle::new((200, 100).into(), (1, 1).into()),
+                Fourcc::Abgr8888,
+            )?;
+            let pixels = renderer.map_texture(&read)?;
+            let [r, g, b, a] = pixels else {
+                return Err("expected a single pixel".into());
+            };
+            assert!(*r == 255 && r > g && g > b && *a == 255, "{pixels:?}");
+        }
+        state.destroy_with_renderer(&mut renderer);
+        renderer.with_context(|gl| programs.destroy(gl))?;
+        Ok(())
+    }
+
     #[test]
     fn repeated_partial_redraws_reuse_only_their_own_layer()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1625,7 +1859,6 @@ mod tests {
         use crate::render::{CompiledShaders, SooprRenderElement};
         use smithay::backend::{
             allocator::Fourcc,
-            egl::{EGLContext, EGLDevice, EGLDisplay},
             renderer::{
                 Bind, ExportMem, Offscreen,
                 damage::OutputDamageTracker,
@@ -1637,20 +1870,7 @@ mod tests {
         use smithay::utils::Transform;
         use soopr_config::BlurConfig;
 
-        // Prefer Mesa software EGL so the test needs neither a Wayland session nor DRM access.
-        let mut devices = EGLDevice::enumerate()?.collect::<Vec<_>>();
-        devices.sort_by_key(|device| !device.is_software());
-        let mut renderer = devices
-            .into_iter()
-            .find_map(|device| {
-                // SAFETY: the display owns its enumerated device and the fresh context
-                // is used exclusively by this renderer on the test thread.
-                unsafe {
-                    let display = EGLDisplay::new(device).ok()?;
-                    GlesRenderer::new(EGLContext::new(&display).ok()?).ok()
-                }
-            })
-            .ok_or("no usable EGL device")?;
+        let mut renderer = test_renderer()?;
         let programs = CompiledShaders::compile(&mut renderer)?.kawase_raw;
         let mut state = OutputBlurState::default();
         let size = (160, 128).into();

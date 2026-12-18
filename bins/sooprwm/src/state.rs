@@ -188,7 +188,7 @@ impl State {
             winit.full_redraw = 4;
         }
         for output in self.core.outputs.values_mut() {
-            output.blur_state.mark_xray_dirty();
+            output.blur_state.full_damage_pending = true;
             if !is_winit {
                 output.damage_tracker = OutputDamageTracker::from_output(&output.output);
             }
@@ -214,7 +214,25 @@ impl State {
         if self.core.config.workspace.default_mode != validated.config.workspace.default_mode {
             self.core.workspace_modes.refresh_pending = true;
         }
-        self.core.config = validated.config;
+        self.sync_mode_osd();
+        self.dock_changed(validated.config.dock.active());
+        if !validated.config.osd.enabled {
+            self.clear_osd();
+        }
+        let mut config = validated.config;
+        self.core.performance.configure(&mut config);
+        let previous = &self.core.config;
+        let outputs_changed = previous.output != config.output;
+        if previous.performance != config.performance
+            || previous.decoration.blur != config.decoration.blur
+            || previous.background_color != config.background_color
+            || previous.theme != config.theme
+        {
+            for output in self.core.outputs.values_mut() {
+                output.blur_state.invalidate_profile();
+            }
+        }
+        self.core.config = config;
         self.core.rules = validated.rules;
         self.core.placement_rules = validated.placement_rules;
         self.core.keymap = validated.keymap;
@@ -234,16 +252,17 @@ impl State {
             #[cfg(test)]
             Backend::Headless => false,
         };
-        if is_tty {
-            crate::backend::tty::kms::apply_tty_output_configs(self);
-        } else {
-            self.apply_configured_output_scales();
+        if outputs_changed {
+            if is_tty {
+                crate::backend::tty::kms::apply_tty_output_configs(self);
+            } else {
+                self.apply_configured_output_scales();
+            }
+            let output_ids: Vec<OutputId> = self.core.outputs.keys().collect();
+            for out_id in output_ids {
+                self.rearrange_layers_for_output(out_id);
+            }
         }
-        let output_ids: Vec<OutputId> = self.core.outputs.keys().collect();
-        for out_id in output_ids {
-            self.rearrange_layers_for_output(out_id);
-        }
-
         // 3. Update XKB layout/options and repeat rate if modified.
         if kb_changed {
             let cfg_ref = Arc::clone(&self.core.config);
@@ -964,6 +983,9 @@ pub struct WindowCore {
     pub parent: Option<WindowId>,
     /// Unsnapped output-local geometry survives detachment and output changes.
     pub saved_floating_rect: Option<LogicalRect>,
+    pub sticky: bool,
+    pub always_on_top: bool,
+    pub snap: Option<soopr_ipc::SnapTarget>,
     pub is_maximized: bool,
     /// Anchor and desktop pointer sampled once at map, never on hover.
     pub top_anchor: Option<(soopr_config::schema::WindowAnchor, f64)>,
@@ -1022,15 +1044,16 @@ pub struct CoreState {
     // --- Active Configuration, Rules, Keymap, & Watcher ---
     pub config_path: PathBuf,
     pub ephemeral_config_toml: Option<String>,
+    /// Match our atomic settings write once, so its watcher echo does not undo
+    /// session-only choices such as a live performance tier.
+    pub pending_config_write: Option<Arc<SooprConfig>>,
+    pub night_light: crate::render::night_light::NightLight,
+    pub performance: crate::performance::Performance,
     pub config: Arc<SooprConfig>,
     pub rules: RuleEngine,
     pub placement_rules: Vec<soopr_config::schema::PlacementRule>,
     pub keymap: CompiledKeymap,
     pub active_submap: String,
-    #[expect(
-        dead_code,
-        reason = "Retained alive for the entire compositor lifetime so parent-dir hot-reload stays active"
-    )]
     pub config_watcher: Option<ConfigWatcher>,
     pub active_theme: ThemeGpuUniforms,
     pub theme_anim: ThemeColorAnim,
@@ -1063,6 +1086,15 @@ pub struct CoreState {
     pub touch: TouchHandle<State>,
     pub cursor_status: CursorImageStatus,
     pub edge: EdgeHandle,
+    pub dock: crate::shell::dock::Dock,
+    pub icons: crate::shell::icons::Icons,
+    pub osd: crate::shell::osd::Osd,
+    pub native: crate::render::native::Native,
+
+    pub resize_edge: Option<soopr_core::geometry::ResizeEdge>,
+    pub pending_resize: Option<crate::input::resize::PendingResize>,
+    pub snap_preview: Option<crate::workspace::snap::Preview>,
+    pub preview_visual: crate::render::PreviewVisual,
     pub header_hover: Option<(WindowId, HeaderAction)>,
     pub header_button: Option<HeaderPress>,
     pub dnd_icon: Option<WlSurface>,
@@ -1135,7 +1167,7 @@ impl State {
         let sat_cfg =
             crate::xwayland::SatelliteConfig::system_default(String::from("wayland-test"));
 
-        let state = Self {
+        let mut state = Self {
             backend: Backend::Headless,
             core: CoreState {
                 display_handle,
@@ -1145,6 +1177,9 @@ impl State {
                 wayland_socket_name: String::from("wayland-test"),
                 config_path: PathBuf::new(),
                 ephemeral_config_toml: None,
+                pending_config_write: None,
+                night_light: Default::default(),
+                performance: Default::default(),
                 config: validated.config,
                 rules: validated.rules,
                 placement_rules: validated.placement_rules,
@@ -1177,6 +1212,14 @@ impl State {
                 touch: initialized_seat.touch,
                 cursor_status: CursorImageStatus::default_named(),
                 edge: Default::default(),
+                dock: Default::default(),
+                osd: Default::default(),
+                icons: Default::default(),
+                native: Default::default(),
+                resize_edge: None,
+                pending_resize: None,
+                snap_preview: None,
+                preview_visual: Default::default(),
                 header_hover: None,
                 header_button: None,
                 dnd_icon: None,
@@ -1197,6 +1240,7 @@ impl State {
             },
         };
 
+        state.core.performance.configure(&mut state.core.config);
         Ok((event_loop, display, state))
     }
 }

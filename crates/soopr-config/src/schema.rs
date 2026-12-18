@@ -938,6 +938,184 @@ impl Default for IdleConfig {
 
 pub const MAX_IDLE_SECS: u64 = 12 * 3600;
 
+fn default_profile() -> String {
+    "auto".into()
+}
+
+fn default_tier() -> String {
+    "balanced".into()
+}
+
+const fn default_enabled() -> bool {
+    true
+}
+
+const fn default_resize_zone() -> u16 {
+    8
+}
+
+const fn default_resize_hz() -> u16 {
+    60
+}
+
+const fn default_snap_threshold() -> u16 {
+    12
+}
+
+const fn default_temperature() -> u16 {
+    4500
+}
+
+/// An omitted factor follows the tier. An explicit factor overrides its scale.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceConfig {
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    #[serde(default = "default_tier")]
+    pub detected_tier: String,
+    #[serde(default)]
+    pub blur_downsample_factor: Option<u8>,
+    #[serde(default = "default_enabled")]
+    pub blur_cache_enabled: bool,
+    #[serde(default = "default_enabled")]
+    pub strict_damage_tracking: bool,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            profile: default_profile(),
+            detected_tier: default_tier(),
+            blur_downsample_factor: None,
+            blur_cache_enabled: default_enabled(),
+            strict_damage_tracking: default_enabled(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloatingConfig {
+    #[serde(default = "default_resize_zone")]
+    pub edge_resize_zone_px: u16,
+    #[serde(default = "default_resize_hz")]
+    pub resize_configure_throttle_hz: u16,
+    #[serde(default = "default_enabled")]
+    pub snapping_enabled: bool,
+    #[serde(default = "default_snap_threshold")]
+    pub snap_edge_threshold_px: u16,
+    #[serde(default = "default_enabled")]
+    pub snap_corner_quadrants: bool,
+    #[serde(default = "default_enabled")]
+    pub smart_unsnap: bool,
+}
+
+impl Default for FloatingConfig {
+    fn default() -> Self {
+        Self {
+            edge_resize_zone_px: default_resize_zone(),
+            resize_configure_throttle_hz: default_resize_hz(),
+            snapping_enabled: default_enabled(),
+            snap_edge_threshold_px: default_snap_threshold(),
+            snap_corner_quadrants: default_enabled(),
+            smart_unsnap: default_enabled(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NightLightConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_temperature")]
+    pub temperature_k: u16,
+}
+
+impl NightLightConfig {
+    #[must_use]
+    pub fn active(self) -> bool {
+        self.enabled && self.temperature_k < 6500
+    }
+}
+
+impl Default for NightLightConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            temperature_k: default_temperature(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockMode {
+    Off,
+    #[default]
+    Intellihide,
+    AlwaysVisible,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiquidLevel {
+    Off,
+    Subtle,
+    #[default]
+    Full,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockConfig {
+    pub enabled: bool,
+    pub mode: DockMode,
+    pub auto_hide_in_tiling: bool,
+    pub search_pill: bool,
+    pub liquid_fluid_level: LiquidLevel,
+    pub pinned_apps: Vec<String>,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: DockMode::Intellihide,
+            auto_hide_in_tiling: true,
+            search_pill: true,
+            liquid_fluid_level: LiquidLevel::Full,
+            pinned_apps: ["kitty", "firefox", "soopr-files", "soopr-settings", "soopy"]
+                .map(String::from)
+                .into(),
+        }
+    }
+}
+
+impl DockConfig {
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.enabled && self.mode != DockMode::Off
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OsdConfig {
+    pub enabled: bool,
+    pub duration_ms: u32,
+}
+
+impl Default for OsdConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            duration_ms: 1500,
+        }
+    }
+}
+
 /// Root compositor configuration (`~/.config/soopr/soopr.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -945,6 +1123,16 @@ pub struct SooprConfig {
     pub include: Vec<String>,
     /// Solid background fallback color in `[r, g, b, a]` linear/sRGB `[0.0, 1.0]`.
     pub background_color: [f32; 4],
+    #[serde(default)]
+    pub performance: PerformanceConfig,
+    #[serde(default)]
+    pub floating: FloatingConfig,
+    #[serde(default)]
+    pub night_light: NightLightConfig,
+    #[serde(default)]
+    pub dock: DockConfig,
+    #[serde(default)]
+    pub osd: OsdConfig,
     pub general: GeneralConfig,
     #[serde(default)]
     pub workspace: WorkspaceConfig,
@@ -982,6 +1170,11 @@ impl Default for SooprConfig {
         Self {
             include: Vec::new(),
             background_color: [0.09, 0.09, 0.12, 1.0],
+            performance: PerformanceConfig::default(),
+            floating: FloatingConfig::default(),
+            night_light: NightLightConfig::default(),
+            dock: DockConfig::default(),
+            osd: OsdConfig::default(),
             general: GeneralConfig::default(),
             workspace: WorkspaceConfig::default(),
             dwindle: DwindleConfig::default(),
@@ -1026,6 +1219,15 @@ impl SooprConfig {
     /// here, because the geometry path casts these `f64` values with `as i64`/`as u32`, which saturates
     /// to `i64::MAX`/`u32::MAX` and yields garbage window placement.
     pub fn sanitize(&mut self) {
+        self.performance.blur_downsample_factor = self
+            .performance
+            .blur_downsample_factor
+            .filter(|n| matches!(n, 1 | 2 | 4));
+        self.floating.edge_resize_zone_px = self.floating.edge_resize_zone_px.min(64);
+        self.floating.resize_configure_throttle_hz =
+            self.floating.resize_configure_throttle_hz.clamp(1, 500);
+        self.floating.snap_edge_threshold_px = self.floating.snap_edge_threshold_px.min(256);
+        self.night_light.temperature_k = self.night_light.temperature_k.clamp(2500, 6500);
         self.workspace.default_mode = match self.workspace.default_mode.trim() {
             "floating" => "floating",
             _ => "tiling",
@@ -1704,6 +1906,24 @@ mod sanitize_tests {
             assert_eq!(cfg.theme.glass_opacity, alpha);
         }
         Ok(())
+    }
+
+    #[test]
+    fn batch_one_tables_are_optional_and_partial() {
+        let cfg = sanitized(
+            "[night_light]\nenabled = true\n[floating]\nresize_configure_throttle_hz = 0",
+        );
+        assert_eq!(cfg.performance, super::PerformanceConfig::default());
+        assert_eq!(cfg.night_light.temperature_k, 4500);
+        assert_eq!(cfg.floating.edge_resize_zone_px, 8);
+        assert_eq!(cfg.floating.resize_configure_throttle_hz, 1);
+        assert!(cfg.floating.smart_unsnap && cfg.floating.snapping_enabled);
+        let cfg = sanitized(
+            "[performance]\nblur_downsample_factor = 3\n[night_light]\ntemperature_k = 10",
+        );
+        assert!(cfg.performance.strict_damage_tracking && cfg.performance.blur_cache_enabled);
+        assert_eq!(cfg.performance.blur_downsample_factor, None);
+        assert_eq!(cfg.night_light.temperature_k, 2500);
     }
 
     fn sanitized(toml_src: &str) -> SooprConfig {

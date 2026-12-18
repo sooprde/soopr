@@ -21,6 +21,37 @@ workspace_auto_back_and_forth = false
 # Applies to new workspaces and all open workspaces using Default.
 default_mode = "tiling"
 
+[performance]
+profile = "auto"
+detected_tier = "balanced" # startup fallback, resolved from the active GPU and CPU
+# blur_downsample_factor = 4 # omit for per-profile scaling, or override with 1, 2 or 4
+blur_cache_enabled = true
+strict_damage_tracking = true
+
+[floating]
+edge_resize_zone_px = 8
+resize_configure_throttle_hz = 60
+snapping_enabled = true
+snap_edge_threshold_px = 12
+snap_corner_quadrants = true
+smart_unsnap = true
+
+[night_light]
+enabled = false
+temperature_k = 4500
+
+[dock]
+enabled = true
+mode = "intellihide" # off | intellihide | always_visible
+auto_hide_in_tiling = true
+search_pill = true
+liquid_fluid_level = "full" # off | subtle | full, capped by performance profile
+pinned_apps = ["kitty", "firefox", "soopr-files", "soopr-settings", "soopy"]
+
+[osd]
+enabled = true
+duration_ms = 1500
+
 [dwindle]
 smart_split = true
 preserve_split = true
@@ -156,6 +187,15 @@ exec sooprtheme wallpaper
 # The power grid reports its natural size, including any status message.
 [[window_rule]]
 match_app_id = "^soopr-power$"
+tier = "popup"
+anchor = "top-right"
+float = true
+blur = true
+rounding = 20.0
+border_color = [0.0, 0.0, 0.0, 0.0]
+
+[[window_rule]]
+match_app_id = "^soopr-quick-settings$"
 tier = "popup"
 anchor = "top-right"
 float = true
@@ -349,6 +389,16 @@ action = { spawn = ["sooprctl", "dispatch", "minimize-focused"] }
 mods = ["ALT"]
 key = "F4"
 action = "close_active"
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "i"
+action = "toggle_sticky"
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "a"
+action = "toggle_always_on_top"
 
 [[bind]]
 mods = ["SUPER"]

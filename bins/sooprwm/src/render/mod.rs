@@ -1,5 +1,7 @@
 pub mod blur;
 pub mod border;
+pub mod native;
+pub mod night_light;
 pub mod rounded;
 pub mod shaders;
 pub mod shadow;
@@ -109,6 +111,7 @@ smithay::backend::renderer::element::render_elements! {
     Border = BorderElement,
     Shadow = ShadowElement,
     XrayBlur = XrayBlurElement,
+    NightLight = night_light::NightLight,
     LiveBlur = LiveBlurElement,
     Texture = TextureRenderElement<R::TextureId>,
     Memory = MemoryRenderBufferRenderElement<R>,
@@ -125,6 +128,7 @@ impl<R: Renderer> std::fmt::Debug for SooprRenderElement<R> {
             Self::Border(el) => f.debug_tuple("Border").field(el).finish(),
             Self::Shadow(el) => f.debug_tuple("Shadow").field(el).finish(),
             Self::XrayBlur(el) => f.debug_tuple("XrayBlur").field(el).finish(),
+            Self::NightLight(el) => f.debug_tuple("NightLight").field(el).finish(),
             Self::LiveBlur(el) => f.debug_tuple("LiveBlur").field(el).finish(),
             Self::Texture(el) => f.debug_tuple("Texture").field(el).finish(),
             Self::Memory(el) => f.debug_tuple("Memory").field(el).finish(),
@@ -478,50 +482,54 @@ mod header_paint {
         ffi::{c_char, c_void},
     };
 
-    type Handle = *mut c_void;
+    pub(super) type Handle = *mut c_void;
 
     #[link(name = "cairo")]
     unsafe extern "C" {
-        fn cairo_image_surface_create_for_data(
+        pub(super) fn cairo_image_surface_create_for_data(
             data: *mut u8,
             format: i32,
             width: i32,
             height: i32,
             stride: i32,
         ) -> Handle;
-        fn cairo_surface_destroy(surface: Handle);
-        fn cairo_create(surface: Handle) -> Handle;
-        fn cairo_destroy(cr: Handle);
-        fn cairo_status(cr: Handle) -> i32;
-        fn cairo_scale(cr: Handle, x: f64, y: f64);
-        fn cairo_set_source_rgba(cr: Handle, r: f64, g: f64, b: f64, a: f64);
-        fn cairo_move_to(cr: Handle, x: f64, y: f64);
-        fn cairo_line_to(cr: Handle, x: f64, y: f64);
-        fn cairo_arc(cr: Handle, x: f64, y: f64, radius: f64, start: f64, end: f64);
-        fn cairo_fill(cr: Handle);
-        fn cairo_stroke(cr: Handle);
-        fn cairo_set_line_width(cr: Handle, width: f64);
-        fn cairo_rectangle(cr: Handle, x: f64, y: f64, width: f64, height: f64);
-        fn cairo_set_line_cap(cr: Handle, cap: i32);
-        fn cairo_set_line_join(cr: Handle, join: i32);
-        fn cairo_close_path(cr: Handle);
+        pub(super) fn cairo_surface_destroy(surface: Handle);
+        pub(super) fn cairo_create(surface: Handle) -> Handle;
+        pub(super) fn cairo_destroy(cr: Handle);
+        pub(super) fn cairo_status(cr: Handle) -> i32;
+        pub(super) fn cairo_scale(cr: Handle, x: f64, y: f64);
+        pub(super) fn cairo_set_source_rgba(cr: Handle, r: f64, g: f64, b: f64, a: f64);
+        pub(super) fn cairo_move_to(cr: Handle, x: f64, y: f64);
+        pub(super) fn cairo_line_to(cr: Handle, x: f64, y: f64);
+        pub(super) fn cairo_arc(cr: Handle, x: f64, y: f64, radius: f64, start: f64, end: f64);
+        pub(super) fn cairo_fill(cr: Handle);
+        pub(super) fn cairo_stroke(cr: Handle);
+        pub(super) fn cairo_set_line_width(cr: Handle, width: f64);
+        pub(super) fn cairo_rectangle(cr: Handle, x: f64, y: f64, width: f64, height: f64);
+        pub(super) fn cairo_set_line_cap(cr: Handle, cap: i32);
+        pub(super) fn cairo_set_line_join(cr: Handle, join: i32);
+        pub(super) fn cairo_close_path(cr: Handle);
     }
 
     #[link(name = "pangocairo-1.0")]
     #[link(name = "pango-1.0")]
     #[link(name = "gobject-2.0")]
     unsafe extern "C" {
-        fn pango_cairo_create_layout(cr: Handle) -> Handle;
-        fn pango_cairo_show_layout(cr: Handle, layout: Handle);
-        fn pango_font_description_from_string(name: *const c_char) -> Handle;
-        fn pango_font_description_free(font: Handle);
-        fn pango_layout_set_font_description(layout: Handle, font: Handle);
-        fn pango_layout_set_text(layout: Handle, text: *const c_char, len: i32);
-        fn pango_layout_set_width(layout: Handle, width: i32);
-        fn pango_layout_set_ellipsize(layout: Handle, mode: i32);
-        fn pango_layout_set_single_paragraph_mode(layout: Handle, single: i32);
-        fn pango_layout_get_pixel_size(layout: Handle, width: *mut i32, height: *mut i32);
-        fn g_object_unref(object: Handle);
+        pub(super) fn pango_cairo_create_layout(cr: Handle) -> Handle;
+        pub(super) fn pango_cairo_show_layout(cr: Handle, layout: Handle);
+        pub(super) fn pango_font_description_from_string(name: *const c_char) -> Handle;
+        pub(super) fn pango_font_description_free(font: Handle);
+        pub(super) fn pango_layout_set_font_description(layout: Handle, font: Handle);
+        pub(super) fn pango_layout_set_text(layout: Handle, text: *const c_char, len: i32);
+        pub(super) fn pango_layout_set_width(layout: Handle, width: i32);
+        pub(super) fn pango_layout_set_ellipsize(layout: Handle, mode: i32);
+        pub(super) fn pango_layout_set_single_paragraph_mode(layout: Handle, single: i32);
+        pub(super) fn pango_layout_get_pixel_size(
+            layout: Handle,
+            width: *mut i32,
+            height: *mut i32,
+        );
+        pub(super) fn g_object_unref(object: Handle);
     }
 
     pub(super) fn draw(style: &HeaderStyle, title: &str) -> Option<(Vec<u8>, (i32, i32))> {
@@ -651,6 +659,72 @@ mod header_paint {
     }
 }
 
+#[derive(Default)]
+pub struct PreviewVisual {
+    outline: border::CachedBorderVisual,
+    blur: CachedBlurElementIds,
+    tint: smithay::backend::renderer::element::solid::SolidColorBuffer,
+}
+
+impl PreviewVisual {
+    fn draw<R: GlesRenderBackend>(
+        &mut self,
+        mut rect: LogicalRect,
+        ctx: &SceneRenderCtx,
+        sink: &mut impl ElementSink<SooprRenderElement<R>>,
+    ) {
+        rect.x -= ctx.output_loc.x;
+        rect.y -= ctx.output_loc.y;
+        let origin =
+            Point::<f64, Logical>::from((rect.x, rect.y)).to_physical_precise_round(ctx.scale);
+        let size = Size::<f64, Logical>::from((rect.width, rect.height));
+        let radius = ctx.default_corner_radius;
+        let accent = ctx.sampled_theme.active_border_start;
+        if let Some(sh) = &ctx.shaders {
+            let params = BorderParams::compute(
+                rect,
+                2.,
+                radius,
+                ctx.border_angle_deg,
+                accent,
+                ctx.sampled_theme.active_border_end,
+                0.85,
+                ctx.frac_scale,
+            );
+            sink.push(SooprRenderElement::from(self.outline.build_element(
+                &ctx.ctx_id,
+                &sh.border,
+                params,
+            )));
+        }
+        let [r, g, b, _] = accent;
+        self.tint
+            .update(size.to_i32_round(), [r * 0.16, g * 0.16, b * 0.16, 0.16]);
+        sink.push(SooprRenderElement::from(
+            SolidColorRenderElement::from_buffer(
+                &self.tint,
+                origin,
+                ctx.scale,
+                1.,
+                Kind::Unspecified,
+            ),
+        ));
+        // Reuse the cached wallpaper, even when the drag itself damages every frame.
+        if ctx.blur_cfg.enabled {
+            push_full_box_blur(
+                BlurMode::Xray,
+                &mut self.blur,
+                Rectangle::new(origin, size.to_physical_precise_round(ctx.scale)),
+                (radius * ctx.frac_scale) as f32,
+                0.42,
+                None,
+                ctx,
+                sink,
+            );
+        }
+    }
+}
+
 struct SceneRenderCtx {
     output_id: OutputId,
     bar_open: Duration,
@@ -672,6 +746,8 @@ struct SceneRenderCtx {
     blur_cfg: BlurConfig,
     blur_passes: u8,
     blur_fbo_depth: u8,
+    strict_damage: bool,
+    live_generation: CommitCounter,
     xray_policy: XrayRebuildPolicy,
     xray_available: bool,
     xray_commit: CommitCounter,
@@ -803,6 +879,15 @@ where
             && pointer_loc.y < mon.logical_rect.y + mon.logical_rect.height
     });
 
+    let shell_active = core
+        .layout
+        .focused_output
+        .or_else(|| core.layout.monitors.keys().next().copied())
+        == Some(output_id);
+    let shell_mode = core.active_workspace_id().map_or_else(
+        || core.default_workspace_mode(),
+        |ws| core.workspace_mode(ws),
+    );
     let Some(out_rt) = core.outputs.get_mut(output_id) else {
         return DirectScanoutSceneState::default();
     };
@@ -812,6 +897,15 @@ where
             out_rt.has_active_animations = false;
         }
         return DirectScanoutSceneState::default();
+    }
+
+    // Output-only filter. Keep screen capture colors independent of the display.
+    let night = core.config.night_light;
+    if night.active() && !for_capture {
+        sink.push(SooprRenderElement::from(
+            core.night_light
+                .element(output_phys_geo, night.temperature_k),
+        ));
     }
 
     // 1. Frontmost: Hardware cursor element (`Kind::Cursor` -> KMS hardware cursor plane).
@@ -955,6 +1049,10 @@ where
         !w.is_in_special_workspace && matches!(w.placement, WindowPlacement::Fullscreen { .. })
     });
 
+    let perf = &core.config.performance;
+    out_rt
+        .blur_state
+        .prepare(core.performance.factor, perf.blur_cache_enabled);
     // Rebuild cached Xray wallpaper blur only when background changed or invalid (0 FBOs/frame otherwise).
     let (xray_policy, pyramid) = if blur_cfg.enabled {
         let mut policy = XrayRebuildPolicy::Disable;
@@ -963,7 +1061,11 @@ where
                 renderer,
                 &sh.kawase_raw,
                 &background_layers,
-                sampled_theme.backdrop,
+                crate::state::theme_to_anim_palette(
+                    &core.active_theme,
+                    core.config.background_color,
+                )
+                .backdrop,
                 &blur_cfg,
                 mode_size,
                 output_transform,
@@ -1005,6 +1107,8 @@ where
         blur_cfg,
         blur_passes,
         blur_fbo_depth,
+        strict_damage: perf.strict_damage_tracking,
+        live_generation: out_rt.blur_state.live_generation,
         xray_policy,
         xray_available,
         xray_commit,
@@ -1015,7 +1119,7 @@ where
     };
 
     // 2. Drag-and-drop icon surface (when active — occludes fullscreen direct scanout).
-    let mut non_cursor_occluder_above = false;
+    let mut non_cursor_occluder_above = night.active();
     if let Some(ref dnd_surf) = core.dnd_icon {
         let dnd_phys: Point<i32, Physical> =
             (pointer_loc - output_loc).to_physical_precise_round(scale);
@@ -1072,6 +1176,88 @@ where
         };
     }
 
+    if shell_active && let Some(monitor) = core.layout.monitors.get(&output_id) {
+        use crate::shell::dock::{self, Target};
+        let area = monitor.logical_rect;
+        let level = core.performance.liquid_level(&core.config);
+        let cfg = &core.config.dock;
+        if core.dock.output != Some(output_id) || !tiers.overlays.is_empty() || !cfg.active() {
+            core.dock = Default::default();
+        }
+        if cfg.active() && tiers.overlays.is_empty() {
+            core.dock.output = Some(output_id);
+        }
+        if core.dock.output.is_some() && !core.dock.dormant(cfg, shell_mode, area, pointer_loc.y) {
+            let apps = dock::apps(
+                cfg,
+                core.windows.iter().filter_map(|(id, w)| {
+                    let minimized = core.minimized.contains_key(&id);
+                    (w.is_mapped
+                        && !w.is_overlay()
+                        && w.app_id != "soopr-minimized-dock"
+                        && (minimized || w.parent.is_none()))
+                    .then_some((
+                        w.app_id.as_str(),
+                        Target {
+                            id,
+                            focused: core.focused_window == Some(id),
+                            minimized,
+                            sticky: w.sticky,
+                            top: w.always_on_top,
+                        },
+                    ))
+                }),
+            );
+            let pointer = if core.pointer.is_grabbed() || core.keyboard.is_grabbed() {
+                (f64::NEG_INFINITY, f64::NEG_INFINITY)
+            } else {
+                (pointer_loc.x, pointer_loc.y)
+            };
+            let scene = dock::Scene {
+                area,
+                cfg,
+                mode: shell_mode,
+                level,
+                animate: core.config.animations.enabled,
+                pointer,
+                now,
+            };
+            any_anim_active |= core.dock.update(
+                scene,
+                apps,
+                tiers
+                    .workspace
+                    .iter()
+                    .chain(tiers.popups)
+                    .map(|w| w.render_rect),
+            );
+            if let Some(frame) = &core.dock.frame {
+                core.icons.sync(&frame.icons, &core.loop_handle);
+            }
+        }
+        let pill = core.osd.pill.as_ref().and_then(|p| {
+            p.sample(now).map(|(progress, moving)| {
+                any_anim_active |= moving;
+                (&p.message, progress)
+            })
+        });
+        let surface = native::Surface::new(&core.active_theme, &core.config.theme, level);
+        let before = sink.len();
+        core.native.draw(
+            renderer,
+            native::Content {
+                surface,
+                area,
+                frame: core.dock.frame.as_ref(),
+                icons: &core.icons,
+                pill,
+            },
+            &ctx,
+            sink,
+        );
+        non_cursor_occluder_above |= sink.len() > before;
+    }
+
     if core.edge.output == Some(output_id) {
         let edge = &mut core.edge;
         edge.shown &= tiers.overlays.is_empty();
@@ -1088,16 +1274,7 @@ where
             edge.paint = None;
         } else if progress > 0. {
             let theme = &core.config.theme;
-            let opacity =
-                theme
-                    .glass_opacity
-                    .unwrap_or(match (theme.surface_style.as_str(), ctx.dark) {
-                        ("solid", _) => 1.,
-                        ("frosted", true) => 0.74,
-                        ("frosted", false) => 0.80,
-                        (_, true) => 0.48,
-                        (_, false) => 0.62,
-                    });
+            let opacity = native::opacity(theme, ctx.dark);
             if !edge
                 .paint
                 .as_ref()
@@ -1249,6 +1426,10 @@ where
         let in_alpha = 1.;
 
         render_popups!(tiers.popups);
+        if let Some(preview) = core.snap_preview.filter(|p| p.output == output_id) {
+            core.preview_visual.draw(preview.rect, &ctx, sink);
+            non_cursor_occluder_above = true;
+        }
         let windows = tiers.workspace;
         // An unmapped bar window still belongs above ordinary workspace windows.
         for (ws, offset, alpha) in [
@@ -2017,6 +2198,7 @@ fn push_group_popups<R>(
         if !win.is_mapped || !win.toplevel.alive() {
             continue;
         }
+        let ws_offset = if win.sticky { (0., 0.) } else { ws_offset };
         let wl_surface = win.toplevel.wl_surface();
         let popups: Vec<_> = PopupManager::popups_for_surface(wl_surface).collect();
         for (popup, popup_rel_loc) in popups.into_iter().rev() {
@@ -2121,7 +2303,7 @@ where
             blur_regions,
             special_pass,
             upper_layer_occludes_scanout,
-            ws_offset,
+            if win.sticky { (0., 0.) } else { ws_offset },
             ws_alpha,
             is_outgoing,
             any_anim_active,
@@ -2628,6 +2810,10 @@ fn push_full_box_blur<R>(
         MaskInput::CommitOnly(c) => *c,
         MaskInput::WithSurface(_, c) => *c,
     });
+    // A layer mask is sampled during composition. Its surface already
+    // contributes precise damage above the effect. Including that commit in
+    // the effect key would invalidate the entire capture on every clock tick.
+    let mask_commit = mask_commit.filter(|_| !ctx.strict_damage);
     let mask_surface = mask_input.and_then(|m| match m {
         MaskInput::CommitOnly(_) => None,
         MaskInput::WithSurface(info, _) => Some(info),
@@ -2655,7 +2841,7 @@ fn push_full_box_blur<R>(
             let (id, commit) = blur_ids.live_id_and_commit(
                 0,
                 state_key,
-                mask_commit,
+                (ctx.live_generation, mask_commit),
                 clipped_phys,
                 phys_rect,
                 &ctx.blur_cfg,
@@ -2729,7 +2915,7 @@ fn push_blur_regions_for_rects<R>(
     };
 
     let alpha_bits = ((alpha.clamp(0.0, 1.0) * 1000.0).round() as u32) << 16;
-    let mask_commit = mask.map(|(_, c)| *c);
+    let mask_commit = mask.map(|(_, c)| *c).filter(|_| !ctx.strict_damage);
     let mask_surface = mask.map(|(m, _)| m.clone());
 
     for (idx, r) in rects.iter().enumerate() {
@@ -2756,7 +2942,7 @@ fn push_blur_regions_for_rects<R>(
         let (id, commit) = blur_ids.live_id_and_commit(
             idx,
             state_key,
-            mask_commit,
+            (ctx.live_generation, mask_commit),
             bounded,
             surface_phys_bounds,
             &ctx.blur_cfg,

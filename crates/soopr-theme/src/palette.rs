@@ -1349,6 +1349,10 @@ impl SemanticPalette {
         };
         ThemeGpuUniforms {
             theme_name: self.name.clone(),
+            bar_colors: Some(
+                [self.effective_bar_bg_rgb(), self.effective_bar_fg_rgb()]
+                    .map(|rgb| [rgb.r, rgb.g, rgb.b]),
+            ),
             is_dark,
             active_border_start_srgb: self.borders.active_start.to_srgb_f32_rgba(1.0),
             active_border_end_srgb: self.borders.active_end.to_srgb_f32_rgba(1.0),

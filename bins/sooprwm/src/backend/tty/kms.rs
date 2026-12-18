@@ -1393,7 +1393,7 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
 
     let core = &mut state.core;
     let vrr_policy = core.config.general.vrr;
-    let disable_scanout = tty.disable_direct_scanout;
+    let disable_scanout = tty.disable_direct_scanout || core.config.night_light.active();
     let render_gpu = tty.render_gpu;
 
     let Some(dev) = tty.devices.get_mut(&node) else {

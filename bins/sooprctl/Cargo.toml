@@ -15,3 +15,4 @@ serde.workspace = true
 serde_json.workspace = true
 soopr-config.workspace = true
 soopr-ipc.workspace = true
+zbus.workspace = true

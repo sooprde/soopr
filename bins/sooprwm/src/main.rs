@@ -14,8 +14,10 @@ mod backend;
 mod clock;
 mod input;
 mod ipc_server;
+mod performance;
 mod protocols;
 mod render;
+mod shell;
 mod state;
 mod workspace;
 mod xwayland;
@@ -266,6 +268,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         if let ChannelEvent::Msg(watch_evt) = evt {
             match watch_evt {
                 ConfigWatchEvent::Reloaded(validated) => {
+                    if state.core.pending_config_write.take().as_ref() == Some(&validated.config) {
+                        return;
+                    }
                     let gaps_in = validated.config.general.gaps_in;
                     let gaps_out = validated.config.general.gaps_out;
                     let border_width = validated.config.general.border_width;
@@ -418,6 +423,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             wayland_socket_name,
             config_path,
             ephemeral_config_toml: None,
+            pending_config_write: None,
+            night_light: Default::default(),
+            performance: Default::default(),
             config: initial_validated.config,
             rules: initial_validated.rules,
             placement_rules: initial_validated.placement_rules,
@@ -450,6 +458,14 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             touch: initialized_seat.touch,
             cursor_status: CursorImageStatus::default_named(),
             edge: Default::default(),
+            dock: Default::default(),
+            osd: Default::default(),
+            icons: Default::default(),
+            native: Default::default(),
+            resize_edge: None,
+            pending_resize: None,
+            snap_preview: None,
+            preview_visual: Default::default(),
             header_hover: None,
             header_button: None,
             dnd_icon: None,
@@ -473,6 +489,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     if resolved_backend == ResolvedBackend::Tty {
         initialize_tty_gpus_and_globals(&mut state, initial_tty_devices)?;
     }
+
+    state.core.performance = performance::Performance::detect(&mut state.backend);
+    state.core.performance.configure(&mut state.core.config);
 
     // Launch non-blocking parallel `[autostart]` commands when present in `soopr.toml`.
     for argv in &autostart_cmds {

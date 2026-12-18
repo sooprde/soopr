@@ -425,6 +425,7 @@ mod tests {
             "soopr-monitor",
             "soopr-launcher",
             "soopr-power",
+            "soopr-quick-settings",
         ] {
             assert!(validated.placement_rules.iter().any(|r| {
                 r.tier == Some(crate::schema::WindowTier::Popup) && r.matches(app, "")

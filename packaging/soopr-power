@@ -170,35 +170,7 @@ def build(window, locked=False):
     keys.connect("key-pressed", keypress)
     window.add_controller(keys)
 
-    # Match Clock's map grace period and let a second Waybar click toggle us off.
-    timer = 0
-
-    def cancel(*_):
-        nonlocal timer
-        if timer:
-            ui.GLib.source_remove(timer)
-            timer = 0
-
-    def dismiss():
-        nonlocal timer
-        timer = 0
-        if window.get_mapped() and not window.is_active():
-            window.close()
-        return ui.GLib.SOURCE_REMOVE
-
-    def focus_changed(*_):
-        nonlocal timer
-        cancel()
-        if window.get_mapped() and not window.is_active():
-            timer = ui.GLib.timeout_add(100, dismiss)
-
-    def mapped(*_):
-        nonlocal timer
-        timer = ui.GLib.timeout_add(250, dismiss)
-
-    window.connect("map", mapped)
-    window.connect("notify::is-active", focus_changed)
-    window.connect("unmap", cancel)
+    ui.dismiss_on_focus_loss(window)
     return cards, keypress
 
 

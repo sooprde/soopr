@@ -1,5 +1,7 @@
 //! Workspace policy lives beside the compositor arena. The layout engine owns
 //! placement and snapping, while generational keys prevent recycled overrides.
+pub mod snap;
+
 use slotmap::{Key, SecondaryMap, SlotMap};
 use smallvec::SmallVec;
 use soopr_config::schema::WindowTier;
@@ -28,6 +30,7 @@ pub struct WorkspaceModesState {
     displayed: SecondaryMap<OutputId, (WorkspaceId, u8)>,
     pub refresh_pending: bool,
     pub last_active: Option<WorkspaceId>,
+    pub last_mode: Option<WorkspaceMode>,
 }
 
 // Positions are measured in output widths. At most two pages intersect the
@@ -133,10 +136,7 @@ impl CoreState {
     pub fn sync_workspace_slides(&mut self) {
         let now = self.clock.now();
         let mut sticky = SmallVec::<[(WindowId, WorkspaceId); 4]>::new();
-        for (id, rt) in &mut self.outputs {
-            let Some(mon) = self.layout.monitors.get(&id) else {
-                continue;
-            };
+        for (&id, mon) in &self.layout.monitors {
             let ws = mon.active_workspace;
             let Some(WorkspaceKind::Regular(number)) =
                 self.layout.workspaces.get(ws).map(|w| &w.kind)
@@ -150,19 +150,21 @@ impl CoreState {
             if prev == next {
                 continue;
             }
-            WorkspaceSlide::switch(
-                &mut rt.workspace_anim,
-                prev,
-                next,
-                now,
-                &self.config.animations,
-            );
+            if let Some(rt) = self.outputs.get_mut(id) {
+                WorkspaceSlide::switch(
+                    &mut rt.workspace_anim,
+                    prev,
+                    next,
+                    now,
+                    &self.config.animations,
+                );
+            }
             // Standalone popups stay on their output. Parent-owned dialogs must
             // never be detached from the application that owns them.
             for (wid, win) in &self.windows {
                 if win.is_mapped
-                    && win.tier == WindowTier::Popup
-                    && win.parent.is_none()
+                    && (win.sticky || (win.tier == WindowTier::Popup && win.parent.is_none()))
+                    && !self.minimized.contains_key(&wid)
                     && self.layout.window_workspace(&wid) == Some(prev.0)
                 {
                     sticky.push((wid, ws));
@@ -175,6 +177,20 @@ impl CoreState {
                 target: WorkspaceTarget::Id(destination),
                 follow: false,
             });
+            self.keep_floating_on_destination(window, destination);
+        }
+    }
+
+    // A manual floating placement follows the user across workspace modes.
+    fn keep_floating_on_destination(&mut self, window: WindowId, destination: WorkspaceId) {
+        let mode = self.workspace_mode(destination);
+        if self.layout.window_placement(&window) == Some(WindowPlacement::Floating)
+            && let Some(win) = self.windows.get_mut(window)
+            && win.tier == WindowTier::Workspace
+        {
+            win.workspace = Some(destination);
+            win.applied_workspace_mode = Some(mode);
+            self.ipc.mark_window_changed(window);
         }
     }
 
@@ -441,16 +457,16 @@ impl CoreState {
             }
             // Refit on changes to output, scale or layer reservations without
             // resizing again on every focus change.
-            if win.is_maximized
+            if let Some(target) = win.snap
                 && self.layout.window_placement(&id) == Some(WindowPlacement::Floating)
                 && let Some(output) = self
                     .layout
                     .window_workspace(&id)
                     .and_then(|ws| workspace_output(&self.layout, ws))
-                && let Some(area) = self.layout.output_working_area(output)
-                && (win.render_rect != area || win.workspace.is_none())
+                && let Some(rect) = self.snap_rect(id, output, target)
+                && (win.render_rect != rect || win.workspace.is_none())
             {
-                resize_floating(&mut self.layout, id, area);
+                resize_floating(&mut self.layout, id, rect);
             }
             if win.tier == WindowTier::Popup {
                 if !matches!(
@@ -494,7 +510,7 @@ impl CoreState {
                 None
             };
             if let Some(win) = self.windows.get_mut(id) {
-                let before_maximize = win.saved_floating_rect.filter(|_| win.is_maximized);
+                let before_maximize = win.saved_floating_rect.filter(|_| win.snap.is_some());
                 apply_window_mode(
                     &mut self.layout,
                     id,
@@ -503,9 +519,10 @@ impl CoreState {
                     &mut win.saved_floating_rect,
                     fallback,
                 );
-                if mode == WorkspaceMode::Tiling && win.is_maximized {
+                if mode == WorkspaceMode::Tiling && win.snap.is_some() {
                     win.saved_floating_rect = before_maximize;
                     win.is_maximized = false;
+                    win.snap = None;
                 }
                 win.applied_workspace_mode = Some(mode);
             }
@@ -538,57 +555,35 @@ fn resize_floating(layout: &mut Layout<WindowId>, window: WindowId, rect: Logica
 }
 
 impl State {
-    pub(crate) fn set_floating_maximized(
-        &mut self,
-        id: WindowId,
-        maximize: bool,
-        drag: Option<(f64, f64)>,
-    ) -> bool {
-        let layout = &mut self.core.layout;
-        let Some(win) = self.core.windows.get_mut(id) else {
-            return false;
-        };
-        if win.is_maximized == maximize
-            || layout.window_placement(&id) != Some(WindowPlacement::Floating)
-        {
-            return false;
-        }
-        let Some(ws) = layout.window_workspace(&id) else {
-            return false;
-        };
-        let Some(out) = workspace_output(layout, ws) else {
-            return false;
-        };
+    pub(crate) fn set_floating_maximized(&mut self, id: WindowId, maximize: bool) -> bool {
         if maximize {
-            let Some(entry) = layout
-                .workspaces
-                .get(ws)
-                .and_then(|ws| ws.floating.entries().iter().find(|e| e.window == id))
-            else {
+            if self.core.windows.get(id).is_some_and(|w| w.is_maximized) {
                 return false;
-            };
-            win.saved_floating_rect = Some(entry.raw_local_rect);
-        } else {
-            let Some(mut rect) = win.saved_floating_rect else {
-                return false;
-            };
-            let Some(mon) = layout.monitors.get(&out) else {
-                return false;
-            };
-            rect.x += mon.logical_rect.x;
-            rect.y += mon.logical_rect.y;
-            if let Some((x, y)) = drag {
-                let fraction =
-                    ((x - win.render_rect.x) / win.render_rect.width.max(1.)).clamp(0., 1.);
-                rect.x = x - rect.width * fraction;
-                rect.y =
-                    y - (y - win.render_rect.y).clamp(0., f64::from(crate::state::HEADER_HEIGHT));
             }
-            resize_floating(layout, id, rect);
+            self.place_floating(id, soopr_ipc::SnapTarget::Top).is_ok()
+        } else if self.core.windows.get(id).is_some_and(|w| w.is_maximized) {
+            self.restore_snap(id, None)
+        } else {
+            false
         }
-        win.is_maximized = maximize;
-        self.sync_layout_and_focus();
-        true
+    }
+
+    pub fn toggle_window_flag(&mut self, sticky: bool) -> Result<(), String> {
+        let id = self.core.focused_window.ok_or("no focused window")?;
+        self.toggle_window_flag_for(id, sticky)
+    }
+
+    pub fn toggle_window_flag_for(&mut self, id: WindowId, sticky: bool) -> Result<(), String> {
+        let win = self.core.windows.get_mut(id).ok_or("missing window")?;
+        if sticky {
+            win.sticky = !win.sticky;
+        } else {
+            win.always_on_top = !win.always_on_top;
+        }
+        self.core.ipc.mark_window_changed(id);
+        self.schedule_all_outputs_redraw();
+        self.refresh_pointer_target();
+        Ok(())
     }
 
     pub fn toggle_window_floating(&mut self, id: WindowId) {
@@ -603,10 +598,11 @@ impl State {
                 .and_then(|ws| self.core.layout.workspaces.get(ws))
             && let Some(entry) = ws.floating.entries().iter().find(|e| e.window == id)
         {
-            if !win.is_maximized {
+            if win.snap.is_none() {
                 win.saved_floating_rect = Some(entry.raw_local_rect);
             }
             win.is_maximized = false;
+            win.snap = None;
         }
         self.core.layout.apply(LayoutOp::SetMode {
             window: id,
@@ -622,7 +618,7 @@ impl State {
         }
         let saved = self.core.detach_for_minimize(id)?;
         if let Some(win) = self.core.windows.get_mut(id) {
-            if !win.is_maximized {
+            if win.snap.is_none() {
                 win.saved_floating_rect = saved.or(win.saved_floating_rect);
             }
             win.is_dragging = false;
@@ -650,6 +646,7 @@ impl State {
             && let Some(win) = self.core.windows.get_mut(id)
         {
             win.is_maximized = false;
+            win.snap = None;
         }
         self.core.focused_on_demand_layer = None;
         self.core.ipc.mark_workspaces_dirty();
@@ -659,6 +656,7 @@ impl State {
     }
 
     pub fn set_workspace_mode(&mut self, id: WorkspaceId, mode_override: Option<WorkspaceMode>) {
+        self.sync_mode_osd();
         let previous = self.core.workspace_mode(id);
         self.core
             .workspace_modes
@@ -811,6 +809,11 @@ pub fn prepare_scene<'a>(
         }
     }
     let (popups, workspace) = visible.split_at_mut_checked(count).unwrap_or_default();
+    // Stable sorting keeps the existing raise order within each band. Both
+    // input and rendering consume these same front-to-back slices.
+    for group in [&mut *workspace, &mut *popups] {
+        group.sort_by_key(|item| !windows.get(item.window).is_some_and(|w| w.always_on_top));
+    }
     let is_overlay = |item: &PositionedWindow<WindowId>| {
         let mut id = item.window;
         for _ in 0..windows.len() {

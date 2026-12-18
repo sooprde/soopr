@@ -155,8 +155,10 @@ pub struct IdleRuntimeState {
     pub last_activity_at: Duration,
     /// Active `zwp_idle_inhibitor_v1` objects keyed by `WlSurface` `ObjectId` -> `(WlSurface, count)`.
     pub inhibitors: IndexMap<ObjectId, (WlSurface, usize)>,
-    /// `true` iff at least one inhibiting surface is alive, mapped, and currently visible.
+    /// Caffeine or at least one visible inhibiting surface.
     pub effective_inhibited: bool,
+    pub caffeine: bool,
+    pub sleep_block: Option<std::sync::Arc<std::sync::OnceLock<std::os::fd::OwnedFd>>>,
 }
 
 impl IdleRuntimeState {
@@ -267,6 +269,8 @@ impl SessionLockHandler for State {
         }
 
         // Immediately sever all unlocked input focus, pointer constraints, shortcut inhibitors, and grabs.
+        self.clear_osd();
+        self.core.dock = Default::default();
         self.isolate_input_for_session_lock();
 
         let can_render_on_backend = match &mut self.backend {
@@ -330,7 +334,7 @@ impl SessionLockHandler for State {
 
         for (_, out_rt) in &mut self.core.outputs {
             out_rt.lock_surface = None;
-            out_rt.blur_state.mark_xray_dirty();
+            out_rt.blur_state.full_damage_pending = true;
         }
         if let Backend::Winit(ref mut wb) = self.backend {
             wb.full_redraw = 4;
@@ -653,9 +657,10 @@ impl State {
             .map(|(s, _)| s.clone())
             .collect();
 
-        let effective = candidates
-            .iter()
-            .any(|surf| self.is_inhibitor_surface_visible(surf));
+        let effective = self.core.idle.caffeine
+            || candidates
+                .iter()
+                .any(|surf| self.is_inhibitor_surface_visible(surf));
 
         self.core.idle.effective_inhibited = effective;
         self.core

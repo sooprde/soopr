@@ -23,7 +23,8 @@
         "custom/ws-mode",
         "custom/control-center",
         "clock",
-        "battery",
+        "custom/caffeine",
+        "custom/battery",
         "custom/power"
     ],
     "custom/power": {
@@ -101,15 +102,19 @@
         "tooltip-format": "{:%A, %d %B %Y\n%I:%M:%S %p}",
         "on-click": "soopr-clock"
     },
-    "battery": {
-        "interval": 15,
-        "states": {
-            "warning": 20,
-            "critical": 10
-        },
-        "format": "{capacity}%",
-        "format-charging": "{capacity}%",
-        "format-plugged": "{capacity}%",
-        "tooltip-format": "{timeTo} ({capacity}%)"
+    "custom/caffeine": {
+        "exec": "sooprctl caffeine status --waybar",
+        "return-type": "json",
+        "interval": "once",
+        "signal": 10,
+        "exec-on-event": false,
+        "on-click": "sooprctl caffeine toggle"
+    },
+    "custom/battery": {
+        "exec": "exec sooprctl battery --waybar",
+        "return-type": "json",
+        "restart-interval": 45,
+        "exec-on-event": false,
+        "on-click": "soopr-quick-settings"
     }
 }

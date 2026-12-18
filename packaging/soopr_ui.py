@@ -133,6 +133,17 @@ def draw_symbol(cr, key, rgb):
     if key in ("soopr-power", "Shutdown"):
         circle(12, 12, 9, -0.85, math.pi + 0.85)
         line(12, 2, (12, 11))
+    elif key == "Battery":
+        line(4, 6, (18, 6), (20, 8), (20, 16), (18, 18), (4, 18), (2, 16), (2, 8), (4, 6))
+        line(23, 10, (23, 14))
+        for x in (6, 9, 12):
+            line(x, 10, (x, 14))
+    elif key == "Plug":
+        for x in (9, 15):
+            line(x, 3, (x, 9))
+        line(5, 9, (19, 9))
+        line(6, 9, (6, 14), (10, 18), (14, 18), (18, 14), (18, 9))
+        line(12, 18, (12, 22))
     elif key == "Lock":
         circle(12, 10, 5, math.pi, math.tau)
         cr.rectangle(5, 10, 14, 11)
@@ -234,6 +245,39 @@ def outside(window, x, y, protected):
     return True
 
 
+def dismiss_on_focus_loss(window):
+    # Match Clock's map grace period and let a second Waybar click toggle us off.
+    timer = 0
+
+    def cancel(*_):
+        nonlocal timer
+        if timer:
+            GLib.source_remove(timer)
+            timer = 0
+
+    def dismiss():
+        nonlocal timer
+        timer = 0
+        if window.get_mapped() and not window.is_active():
+            window.close()
+        return GLib.SOURCE_REMOVE
+
+    def focus_changed(*_):
+        nonlocal timer
+        cancel()
+        if window.get_mapped() and not window.is_active():
+            timer = GLib.timeout_add(100, dismiss)
+
+    def mapped(*_):
+        nonlocal timer
+        cancel()
+        timer = GLib.timeout_add(250, dismiss)
+
+    window.connect("map", mapped)
+    window.connect("notify::is-active", focus_changed)
+    window.connect("unmap", cancel)
+
+
 def run(app_id, build, *, fullscreen=True):
     """Hold the lock until all windows have closed. A second invocation toggles off."""
     GLib.set_prgname(app_id)
@@ -252,6 +296,9 @@ def run(app_id, build, *, fullscreen=True):
             return 0
 
         def quit_app():
+            # Give popups a chance to flush debounced edits on a second click.
+            for window in app.get_windows():
+                window.close()
             app.quit()
             return GLib.SOURCE_REMOVE
 

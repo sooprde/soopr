@@ -42,6 +42,27 @@ impl WorkspaceMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SnapTarget {
+    Left,
+    Right,
+    Top,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Restore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NightLightAction {
+    On,
+    Off,
+    Toggle,
+}
+
 /// Compositor action dispatched over `$SOOPR_SOCKET` via [`Request::Dispatch`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "params", rename_all = "snake_case")]
@@ -74,6 +95,9 @@ pub enum Action {
         id: u64,
     },
     /// Toggle the active window between `Tiled` and `Floating`.
+    ToggleSticky,
+    ToggleAlwaysOnTop,
+    Snap(SnapTarget),
     ToggleFloating,
     /// Toggle the active window into or out of `Fullscreen`.
     ToggleFullscreen,
@@ -117,6 +141,35 @@ pub enum Action {
     Exit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdKind {
+    Volume,
+    Brightness,
+    Mode,
+    Caffeine,
+    Custom,
+}
+
+impl OsdKind {
+    pub fn validate(self, value: &str, label: Option<&str>) -> Result<(), String> {
+        if value.trim().is_empty()
+            || [Some(value), label]
+                .into_iter()
+                .flatten()
+                .any(|s| s.len() > 512 || s.chars().any(char::is_control))
+        {
+            return Err("expected a value and single-line text up to 512 bytes".into());
+        }
+        if matches!(self, Self::Volume | Self::Brightness)
+            && !value.parse::<u8>().is_ok_and(|n| n <= 100)
+        {
+            return Err("volume and brightness require a percentage from 0 to 100".into());
+        }
+        Ok(())
+    }
+}
+
 /// Top-level client-to-compositor NDJSON request (`02_WM_SPEC.md` §5.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", content = "args", rename_all = "snake_case")]
@@ -125,6 +178,42 @@ pub enum Request {
     Outputs,
     Workspaces,
     WorkspaceModes,
+    DockStatus,
+    DockSetMode {
+        mode: String,
+        #[serde(default)]
+        persist: bool,
+    },
+    DockPin {
+        app_id: String,
+        #[serde(default)]
+        persist: bool,
+    },
+    DockUnpin {
+        app_id: String,
+        #[serde(default)]
+        persist: bool,
+    },
+    OsdShow {
+        kind: OsdKind,
+        value: String,
+        label: Option<String>,
+    },
+    CaffeineStatus,
+    CaffeineToggle,
+    PerfStatus,
+    PerfSet {
+        profile: String,
+        #[serde(default)]
+        persist: bool,
+    },
+    NightLightStatus,
+    NightLightSet {
+        state: NightLightAction,
+        temperature_k: Option<u16>,
+        #[serde(default)]
+        persist: bool,
+    },
     Windows,
     Minimized,
     ActiveWindow,

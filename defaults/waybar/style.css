@@ -133,6 +133,8 @@ window#waybar > box {
     padding: 4px;
 }
 
+#custom-caffeine,
+#custom-battery,
 #custom-power,
 #custom-minimized,
 #custom-ws-mode,
@@ -168,6 +170,8 @@ window#waybar > box {
     background-image: url("../../.cache/soopr/theme/icons/ws-floating.svg");
 }
 
+#custom-caffeine:hover,
+#custom-battery:hover,
 #custom-power:hover,
 #custom-minimized:hover,
 #custom-ws-mode:hover,
@@ -175,18 +179,34 @@ window#waybar > box {
     background-color: @bar_hover;
 }
 
-#clock,
-#battery {
+#clock {
     background-color: transparent;
     color: @bar_fg;
     padding: 0;
     margin: 0 0 0 8px;
 }
 
-#battery.warning {
+#custom-battery,
+#custom-caffeine {
+    font-family: "JetBrainsMono Nerd Font";
+    font-size: 15px;
+    margin: 2px 0 2px 4px;
+}
+
+#custom-caffeine {
+    margin-left: 8px;
+    color: @bar_fg_dim;
+}
+
+#custom-caffeine.active {
+    color: @on_accent;
+    background-color: @accent_primary;
+}
+
+#custom-battery.warning {
     color: @status_warn;
 }
 
-#battery.critical:not(.charging) {
+#custom-battery.critical {
     color: @status_error;
 }

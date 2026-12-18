@@ -1,6 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+mod battery;
+
 use std::{
     fs,
     io::{self, BufRead, BufReader, Write},
@@ -36,7 +38,113 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum PerfCommand {
+    Status,
+    Set {
+        #[arg(value_parser = ["auto","power_saver","balanced","performance","ultra"])]
+        profile: String,
+        #[arg(long)]
+        persist: bool,
+    },
+}
+
+// Use the protocol spelling for both CLI values and NDJSON.
+fn parse_value<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(s.into())).map_err(|err| err.to_string())
+}
+
+#[derive(Debug, Subcommand)]
+enum NightLightCommand {
+    Status,
+    Set {
+        #[arg(value_parser = parse_value::<soopr_ipc::NightLightAction>, value_name = "on|off|toggle")]
+        state: soopr_ipc::NightLightAction,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(2500..=6500))]
+        temp: Option<u16>,
+        #[arg(long)]
+        persist: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DockCommand {
+    Status,
+    SetMode {
+        #[arg(value_parser = ["off", "intellihide", "always_visible"])]
+        mode: String,
+        #[arg(long)]
+        persist: bool,
+    },
+    Pin {
+        app_id: String,
+        #[arg(long)]
+        persist: bool,
+    },
+    Unpin {
+        app_id: String,
+        #[arg(long)]
+        persist: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum OsdCommand {
+    Show {
+        #[arg(value_parser = parse_value::<soopr_ipc::OsdKind>, value_name = "volume|brightness|mode|caffeine|custom")]
+        kind: soopr_ipc::OsdKind,
+        #[arg(long)]
+        value: String,
+        #[arg(long)]
+        label: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CaffeineCommand {
+    Status {
+        #[arg(long, conflicts_with = "json")]
+        waybar: bool,
+    },
+    Toggle,
+}
+
+#[derive(Debug, Subcommand)]
+enum WindowCommand {
+    List,
+    ToggleSticky,
+    ToggleAlwaysOnTop,
+    Snap {
+        #[arg(value_parser = parse_value::<soopr_ipc::SnapTarget>, value_name = "left|right|top|top-left|top-right|bottom-left|bottom-right|restore")]
+        target: soopr_ipc::SnapTarget,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum Commands {
+    /// Read battery telemetry or stream icon changes from UPower to Waybar.
+    Battery {
+        #[arg(long, conflicts_with = "json")]
+        waybar: bool,
+    },
+    /// Change dock visibility or pinned applications.
+    #[command(subcommand)]
+    Dock(DockCommand),
+    /// Show a transient native notification.
+    #[command(subcommand)]
+    Osd(OsdCommand),
+    /// Inspect or toggle compositor idle inhibition.
+    #[command(subcommand)]
+    Caffeine(CaffeineCommand),
+    /// Inspect or switch the compositor performance profile.
+    #[command(subcommand)]
+    Perf(PerfCommand),
+    /// Inspect or adjust display color temperature.
+    #[command(subcommand)]
+    NightLight(NightLightCommand),
+    /// List windows or act on the focused window.
+    #[command(subcommand)]
+    Window(WindowCommand),
+
     /// Query compositor version, commit, and pinned Smithay revision.
     Version,
 
@@ -664,6 +772,14 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
             Response::Outputs(items) => serde_json::to_string(items),
             Response::Workspaces(items) => serde_json::to_string(items),
             Response::WorkspaceModes(snapshot) => serde_json::to_string(snapshot),
+            Response::DockStatus { active } => {
+                serde_json::to_string(&serde_json::json!({"active": active}))
+            }
+            Response::CaffeineStatus { enabled } => {
+                serde_json::to_string(&serde_json::json!({"enabled": enabled}))
+            }
+            Response::PerfStatus(status) => serde_json::to_string(status),
+            Response::NightLightStatus(status) => serde_json::to_string(status),
             Response::Windows(items) => serde_json::to_string(items),
             Response::Minimized(items) => serde_json::to_string(items),
             Response::ActiveWindow(item) => serde_json::to_string(item),
@@ -757,11 +873,34 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
             }
             Ok(())
         }
+        Response::DockStatus { active } => {
+            writeln!(out, "Dock {}", if *active { "active" } else { "off" })
+        }
+        Response::CaffeineStatus { enabled } => {
+            writeln!(out, "Caffeine {}", if *enabled { "on" } else { "off" })
+        }
+        Response::PerfStatus(s) => writeln!(
+            out,
+            "Profile {} (effective {}, detected {})\nCPU {}\nGPU {}\nBlur {} passes at 1/{} resolution",
+            s.profile,
+            s.effective_profile,
+            s.detected_tier,
+            s.cpu_model,
+            s.gpu_renderer,
+            s.blur_passes,
+            s.blur_scale
+        ),
+        Response::NightLightStatus(s) => writeln!(
+            out,
+            "Night light {} ({} K)",
+            if s.enabled { "on" } else { "off" },
+            s.temperature_k
+        ),
         Response::Windows(windows) => {
             for w in windows {
                 writeln!(
                     out,
-                    "Window {} [{}]: \"{}\" mode={:?} ws={} rect=({:.0},{:.0} {:.0}x{:.0}) focused={} urgent={}",
+                    "Window {} [{}]: \"{}\" mode={:?} ws={} rect=({:.0},{:.0} {:.0}x{:.0}) focused={} urgent={} floating={} minimized={} sticky={} always_on_top={}",
                     w.id,
                     w.app_id,
                     w.title,
@@ -772,7 +911,11 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
                     w.rect.width,
                     w.rect.height,
                     w.is_focused,
-                    w.is_urgent
+                    w.is_urgent,
+                    w.floating,
+                    w.minimized,
+                    w.sticky,
+                    w.always_on_top
                 )?;
             }
             Ok(())
@@ -1092,6 +1235,9 @@ fn sync_waybar_clock() -> Result<(), String> {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if let Commands::Battery { waybar } = cli.command {
+        return battery::run(waybar).map_err(|err| err.to_string());
+    }
     if let Commands::Init(ref init_args) = cli.command {
         return run_init(init_args, cli.json);
     }
@@ -1129,8 +1275,48 @@ fn run(cli: Cli) -> Result<(), String> {
         return stream_events(stream);
     }
 
-    let waybar = matches!(cli.command, Commands::WorkspaceModes { waybar: true });
+    let waybar = matches!(
+        cli.command,
+        Commands::WorkspaceModes { waybar: true }
+            | Commands::Caffeine(CaffeineCommand::Status { waybar: true })
+    );
     let request = match cli.command {
+        Commands::Dock(DockCommand::Status) => Request::DockStatus,
+        Commands::Dock(DockCommand::SetMode { mode, persist }) => {
+            Request::DockSetMode { mode, persist }
+        }
+        Commands::Dock(DockCommand::Pin { app_id, persist }) => {
+            Request::DockPin { app_id, persist }
+        }
+        Commands::Dock(DockCommand::Unpin { app_id, persist }) => {
+            Request::DockUnpin { app_id, persist }
+        }
+        Commands::Osd(OsdCommand::Show { kind, value, label }) => {
+            kind.validate(&value, label.as_deref())?;
+            Request::OsdShow { kind, value, label }
+        }
+        Commands::Caffeine(CaffeineCommand::Status { .. }) => Request::CaffeineStatus,
+        Commands::Caffeine(CaffeineCommand::Toggle) => Request::CaffeineToggle,
+        Commands::Perf(PerfCommand::Status) => Request::PerfStatus,
+        Commands::Perf(PerfCommand::Set { profile, persist }) => {
+            Request::PerfSet { profile, persist }
+        }
+        Commands::NightLight(NightLightCommand::Status) => Request::NightLightStatus,
+        Commands::NightLight(NightLightCommand::Set {
+            state,
+            temp,
+            persist,
+        }) => Request::NightLightSet {
+            state,
+            temperature_k: temp,
+            persist,
+        },
+        Commands::Window(WindowCommand::List) => Request::Windows,
+        Commands::Window(WindowCommand::ToggleSticky) => Request::Dispatch(Action::ToggleSticky),
+        Commands::Window(WindowCommand::ToggleAlwaysOnTop) => {
+            Request::Dispatch(Action::ToggleAlwaysOnTop)
+        }
+        Commands::Window(WindowCommand::Snap { target }) => Request::Dispatch(Action::Snap(target)),
         Commands::Version => Request::Version,
         Commands::Monitors => Request::Outputs,
         Commands::Workspaces => Request::Workspaces,
@@ -1151,15 +1337,23 @@ fn run(cli: Cli) -> Result<(), String> {
             toml_value: set_args.toml_value,
             persist: set_args.persist,
         },
-        Commands::Theme { .. } | Commands::Events | Commands::Init(_) => return Ok(()),
+        Commands::Battery { .. }
+        | Commands::Theme { .. }
+        | Commands::Events
+        | Commands::Init(_) => return Ok(()),
     };
 
     let response = send_one_shot(stream, &request)?;
     if waybar {
-        let Response::WorkspaceModes(snapshot) = &response else {
-            return Err("expected a workspace mode snapshot".into());
-        };
-        let json = waybar_workspace_mode(snapshot).to_string();
+        let json = match &response {
+            Response::WorkspaceModes(snapshot) => waybar_workspace_mode(snapshot),
+            Response::CaffeineStatus { enabled } => serde_json::json!({
+                "text": "󰅶",
+                "class": if *enabled { "active" } else { "inactive" },
+                "tooltip": if *enabled { "Caffeine on · Allow idle sleep" } else { "Caffeine off · Keep awake" }
+            }),
+            _ => return Err("expected a Waybar status response".into()),
+        }.to_string();
         if let Err(result) = write_line_handling_broken_pipe(&mut io::stdout().lock(), &json) {
             return result;
         }
@@ -1188,12 +1382,76 @@ fn main() -> ExitCode {
     }
 }
 
+#[test]
+fn batch_one_commands_validate_before_connecting() {
+    for args in [
+        "perf status --json",
+        "perf set power_saver",
+        "perf set auto --persist",
+        "night-light set toggle --temp 6500 --persist",
+        "caffeine status --json",
+        "caffeine status --waybar",
+        "window list --json",
+        "window snap top-left",
+        "window toggle-sticky",
+        "window toggle-always-on-top",
+        "night-light status --json",
+        "night-light set toggle --temp 2500",
+    ] {
+        assert!(
+            Cli::try_parse_from(["sooprctl"].into_iter().chain(args.split_whitespace())).is_ok(),
+            "{args}"
+        );
+    }
+    for args in [
+        "perf set fast",
+        "window snap bottom",
+        "night-light set on --temp 6501",
+        "night-light set dark",
+    ] {
+        assert!(
+            Cli::try_parse_from(["sooprctl"].into_iter().chain(args.split_whitespace())).is_err(),
+            "{args}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
     use soopr_ipc::{Action, DpmsAction, IpcDirection};
 
     use super::{Cli, Commands, parse_dispatch_action};
+
+    #[test]
+    fn dock_and_osd_commands() {
+        for args in [
+            "dock set-mode always_visible --persist",
+            "dock pin org.test.App",
+            "dock unpin kitty --persist",
+            "dock status --json",
+            "osd show brightness --value 100",
+            "osd show custom --value Done --label Test",
+            "caffeine toggle",
+        ] {
+            assert!(
+                Cli::try_parse_from(["sooprctl"].into_iter().chain(args.split_whitespace()))
+                    .is_ok(),
+                "{args}"
+            );
+        }
+        for args in [
+            "dock set-mode always",
+            "osd show volume",
+            "osd show arbitrary --value 42",
+        ] {
+            assert!(
+                Cli::try_parse_from(["sooprctl"].into_iter().chain(args.split_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
+        }
+    }
 
     #[test]
     fn stale_waybar_socket_falls_back_to_its_display() -> std::io::Result<()> {

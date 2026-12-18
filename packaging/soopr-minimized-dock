@@ -118,14 +118,27 @@ def show_dock(windows):
     return app.run([])
 
 
+def shelf_windows(windows):
+    """Keep minimized JSON stable for other clients. Waybar refreshes on RTMIN+9."""
+    if windows:
+        try:
+            status = subprocess.check_output(["sooprctl", "dock", "status", "--json"],
+                                             stderr=subprocess.DEVNULL, timeout=1)
+            if json.loads(status).get("active"):
+                return []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # Older compositors have no native dock.
+    return windows
+
+
 def main():
     if sys.argv[1:] == ["--waybar"]:
         try:
-            print(json.dumps(waybar(json.load(sys.stdin)), ensure_ascii=False))
+            print(json.dumps(waybar(shelf_windows(json.load(sys.stdin))), ensure_ascii=False))
         except ValueError:
             print(json.dumps({"text": ""}))
         return 0
-    windows = json.loads(subprocess.check_output(["sooprctl", "minimized", "--json"]))
+    windows = shelf_windows(json.loads(subprocess.check_output(["sooprctl", "minimized", "--json"])))
     if not windows:
         return 0
     return show_dock(windows)

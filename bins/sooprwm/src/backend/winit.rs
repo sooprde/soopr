@@ -270,13 +270,7 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
     let core = &mut state.core;
 
     winit_backend.full_redraw = winit_backend.full_redraw.saturating_sub(1);
-    let age = if winit_backend.full_redraw > 0 {
-        0
-    } else {
-        winit_backend.graphics.buffer_age().unwrap_or(0)
-    };
-
-    let render_outcome = { build_render_and_submit(winit_backend, core, output_id, age) };
+    let render_outcome = build_render_and_submit(winit_backend, core, output_id);
 
     // The shared renderer already draws named and client cursors at the guest scale.
     winit_backend.graphics.window().set_cursor_visible(false);
@@ -356,11 +350,25 @@ pub fn render_winit(state: &mut State, output_id: OutputId) {
     }
 }
 
+// Imports and offscreen passes can leave the renderer surfaceless. Querying
+// EGL_EXT_buffer_age in that state fails on Mesa and forces full repaint.
+fn current_buffer_age(graphics: &mut WinitGraphicsBackend<GlesRenderer>) -> usize {
+    if !graphics.egl_surface().is_current() {
+        let context = std::ptr::from_ref(graphics.renderer().egl_context());
+        // SAFETY: Winit exposes the renderer through &mut self and the surface
+        // through &self. Neither field moves or mutates between these borrows.
+        // The context and surface are used only on this compositor thread.
+        if unsafe { (*context).make_current_with_surface(graphics.egl_surface()) }.is_err() {
+            return 0;
+        }
+    }
+    graphics.buffer_age().unwrap_or(0)
+}
+
 fn build_render_and_submit(
     winit_backend: &mut WinitBackend,
     core: &mut crate::state::CoreState,
     output_id: OutputId,
-    age: usize,
 ) -> Option<(
     bool,
     smithay::backend::renderer::element::RenderElementStates,
@@ -376,6 +384,13 @@ fn build_render_and_submit(
     };
 
     let out_rt = core.outputs.get_mut(output_id)?;
+    let age = if std::mem::take(&mut out_rt.blur_state.full_damage_pending)
+        || winit_backend.full_redraw > 0
+    {
+        0
+    } else {
+        current_buffer_age(&mut winit_backend.graphics)
+    };
     let render_res = {
         let (renderer, mut framebuffer) = match winit_backend.graphics.bind() {
             Ok(pair) => pair,
@@ -384,12 +399,6 @@ fn build_render_and_submit(
                 out_rt.redraw_state = RedrawState::Idle;
                 return None;
             }
-        };
-        // Smithay falls back to full damage for age zero or insufficient history.
-        let age = if std::mem::take(&mut out_rt.blur_state.full_damage_pending) {
-            0
-        } else {
-            age
         };
         out_rt.damage_tracker.render_output(
             renderer,
@@ -405,6 +414,7 @@ fn build_render_and_submit(
     match render_res {
         Ok(render_output_result) => {
             let had_damage = if let Some(damage) = render_output_result.damage {
+                tracing::trace!(age, ?damage, "Submitting Winit damage");
                 winit_backend.graphics.window().pre_present_notify();
                 if let Err(err) = winit_backend.graphics.submit(Some(damage.as_slice())) {
                     tracing::error!(error = %err, "Failed to submit Winit EGL frame");

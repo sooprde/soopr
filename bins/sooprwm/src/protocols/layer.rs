@@ -52,6 +52,8 @@ pub struct TrackedLayerSurface {
     pub output: Output,
     pub initial_configure_sent: bool,
     pub is_mapped: bool,
+    previous_layer: WlrLayer,
+    keyboard: KeyboardInteractivity,
     pub blur_ids: CachedBlurElementIds,
 }
 
@@ -77,6 +79,10 @@ struct FastShmHookRegistered {
 }
 
 type FastShmUserData<T> = Mutex<Option<FastShmLayerTexture<T>>>;
+
+fn wallpaper_changed(layer: WlrLayer, transitioned: bool, damaged: bool) -> bool {
+    layer == WlrLayer::Background && (transitioned || damaged)
+}
 
 impl WlrLayerShellHandler for State {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
@@ -126,6 +132,8 @@ impl WlrLayerShellHandler for State {
                 output,
                 initial_configure_sent: false,
                 is_mapped: false,
+                previous_layer: layer,
+                keyboard: KeyboardInteractivity::None,
                 blur_ids: CachedBlurElementIds::default(),
             },
         );
@@ -175,10 +183,7 @@ impl WlrLayerShellHandler for State {
         };
 
         self.core.popups.cleanup();
-        if matches!(
-            tracked.desktop_layer.layer(),
-            WlrLayer::Background | WlrLayer::Bottom
-        ) {
+        if tracked.previous_layer == WlrLayer::Background {
             self.notify_background_layer_changed(&tracked.output);
         }
         self.sync_output_exclusive_zone(&tracked.output, non_excl_zone);
@@ -290,7 +295,7 @@ impl State {
     }
 
     /// Processes `wl_surface.commit` for a tracked `wlr-layer-shell-v1` surface.
-    pub fn handle_layer_surface_commit(&mut self, surface: &WlSurface) {
+    pub fn handle_layer_surface_commit(&mut self, surface: &WlSurface, content_changed: bool) {
         let Some((desktop_layer, output, initial_configure_sent, was_mapped)) =
             self.core.tracked_layers.get(&surface.id()).map(|t| {
                 (
@@ -329,15 +334,26 @@ impl State {
         let newly_mapped = !was_mapped && is_now_mapped;
         let newly_unmapped = was_mapped && !is_now_mapped;
 
+        let mut layer_changed = false;
+        let mut left_background = false;
+        let mut keyboard_changed = false;
         if let Some(tracked) = self.core.tracked_layers.get_mut(&surface.id()) {
+            left_background = tracked.previous_layer == WlrLayer::Background
+                && desktop_layer.layer() != WlrLayer::Background;
+            layer_changed = tracked.previous_layer != desktop_layer.layer();
+            keyboard_changed = tracked.keyboard != cached.keyboard_interactivity;
+            tracked.previous_layer = desktop_layer.layer();
+            tracked.keyboard = cached.keyboard_interactivity;
             tracked.is_mapped = is_now_mapped;
             if newly_unmapped {
                 tracked.initial_configure_sent = false;
             }
         }
 
-        let non_excl_zone = {
+        let (non_excl_zone, zone_changed, moved) = {
             let mut map = layer_map_for_output(&output);
+            let old_zone = map.non_exclusive_zone();
+            let old_geometry = map.layer_geometry(&desktop_layer);
             if newly_unmapped {
                 map.unmap_layer(&desktop_layer);
             } else {
@@ -346,8 +362,9 @@ impl State {
             }
             let zone = map.non_exclusive_zone();
             // Architectural Invariant #3: Explicitly drop `LayerMap` guard!
+            let moved = old_geometry != map.layer_geometry(&desktop_layer);
             drop(map);
-            zone
+            (zone, old_zone != zone, moved)
         };
 
         if newly_unmapped {
@@ -365,10 +382,15 @@ impl State {
             self.core.focused_on_demand_layer = Some(desktop_layer.clone());
         }
 
-        if matches!(
-            desktop_layer.layer(),
-            WlrLayer::Background | WlrLayer::Bottom
-        ) {
+        let layout_changed =
+            newly_mapped || newly_unmapped || layer_changed || keyboard_changed || zone_changed;
+        if left_background
+            || wallpaper_changed(
+                desktop_layer.layer(),
+                layer_changed,
+                content_changed || moved || newly_mapped || newly_unmapped,
+            )
+        {
             self.notify_background_layer_changed(&output);
         } else if let Some(id) = self
             .core
@@ -379,8 +401,12 @@ impl State {
             self.schedule_output_redraw(id);
         }
 
-        self.sync_output_exclusive_zone(&output, non_excl_zone);
-        self.sync_layout_and_focus();
+        // For a clock tick, the surface's damage history is sufficient. Do
+        // not reflow workspaces or restart animation tracks on other outputs.
+        if layout_changed || !self.core.config.performance.strict_damage_tracking {
+            self.sync_output_exclusive_zone(&output, non_excl_zone);
+            self.sync_layout_and_focus();
+        }
     }
 
     /// Returns `true` when `layer` is allowed to claim `OnDemand` keyboard focus under `02_WM_SPEC.md` §3.2.
@@ -948,6 +974,16 @@ fn finish_layer_resize<T>(
 #[cfg(test)]
 mod tests {
     use super::{Duration, OutputBlurState, finish_layer_resize};
+
+    #[test]
+    fn bar_damage_and_empty_commits_do_not_invalidate_wallpaper() {
+        use super::{WlrLayer, wallpaper_changed};
+        for layer in [WlrLayer::Top, WlrLayer::Bottom, WlrLayer::Overlay] {
+            assert!(!wallpaper_changed(layer, false, true));
+        }
+        assert!(!wallpaper_changed(WlrLayer::Background, false, false));
+        assert!(wallpaper_changed(WlrLayer::Background, false, true));
+    }
 
     #[test]
     fn background_commit_and_resize_force_damage_and_reconfigure_layers() {

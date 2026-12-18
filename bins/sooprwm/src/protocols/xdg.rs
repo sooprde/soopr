@@ -58,6 +58,10 @@ use crate::{
 /// Maximum age (`10 seconds`) accepted for `xdg-activation-v1` tokens (`01_ARCHITECTURE.md` §5.2).
 const MAX_ACTIVATION_TOKEN_AGE: Duration = Duration::from_secs(10);
 
+fn is_top_right_popup(app_id: &str) -> bool {
+    matches!(app_id, "soopr-power" | "soopr-quick-settings")
+}
+
 fn dialog_constraints(constraints: SizeConstraints) -> bool {
     matches!(constraints.min_size, Some((w,h)) if w > 0.0 && h > 0.0)
         && constraints.min_size == constraints.max_size
@@ -89,6 +93,7 @@ fn classify_tier(
             | "soopr-wallpaper-picker"
             | "soopr-minimized-dock"
             | "soopr-power"
+            | "soopr-quick-settings"
             | "soopr-launcher"
             | "soopr-clock"
             | "org.soopr.clock"
@@ -125,15 +130,8 @@ impl InitialPlacement {
             && matches!(self.mode, InitialRuleMode::Floating)
         {
             let inset = f64::from(crate::state::HEADER_HEIGHT);
-            let constraints = &mut self.info.constraints;
-            for (_, h) in [&mut constraints.min_size, &mut constraints.max_size]
-                .into_iter()
-                .flatten()
-            {
-                if *h > 0. {
-                    *h += inset;
-                }
-            }
+            self.info.constraints =
+                framed_constraints(self.info.constraints, crate::state::HEADER_HEIGHT);
             if let Some((_, h)) = &mut self.info.preferred_floating_size {
                 *h += inset;
                 if let Some(rect) = &mut self.rect {
@@ -211,6 +209,9 @@ impl XdgShellHandler for State {
             tier: WindowTier::Workspace,
             parent: None,
             saved_floating_rect: None,
+            sticky: false,
+            always_on_top: false,
+            snap: None,
             is_maximized: false,
             top_anchor: None,
             trigger_y: 0.,
@@ -455,11 +456,6 @@ impl XdgShellHandler for State {
         let Some(start_data) = pointer.grab_start_data() else {
             return;
         };
-        self.set_floating_maximized(
-            win_id,
-            false,
-            Some((start_data.location.x, start_data.location.y)),
-        );
         self.start_pointer_move_grab(win_id, start_data, serial);
     }
 
@@ -485,7 +481,7 @@ impl XdgShellHandler for State {
         let Some(start_data) = pointer.grab_start_data() else {
             return;
         };
-        self.set_floating_maximized(win_id, false, None);
+        self.set_floating_maximized(win_id, false);
         let core_edges = map_xdg_resize_edge(edges);
         self.start_pointer_resize_grab(win_id, start_data, Some(core_edges), serial);
     }
@@ -498,7 +494,7 @@ impl XdgShellHandler for State {
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         if let Some(&id) = self.core.surface_to_window.get(&surface.wl_surface().id())
-            && self.set_floating_maximized(id, true, None)
+            && self.set_floating_maximized(id, true)
         {
             return;
         }
@@ -509,7 +505,7 @@ impl XdgShellHandler for State {
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
         if let Some(&id) = self.core.surface_to_window.get(&surface.wl_surface().id())
-            && self.set_floating_maximized(id, false, None)
+            && self.set_floating_maximized(id, false)
         {
             return;
         }
@@ -865,6 +861,11 @@ impl State {
 
         let (app_id, title) = read_toplevel_metadata(&toplevel);
         let constraints = read_size_constraints(&toplevel);
+        if was_mapped
+            && self.core.layout.window_placement(&win_id) == Some(WindowPlacement::Floating)
+        {
+            self.core.refresh_floating_constraints(win_id);
+        }
         let parent_surface = toplevel.parent();
         let parent = parent_surface
             .as_ref()
@@ -1029,7 +1030,7 @@ impl State {
                     self.core.ipc.mark_workspaces_dirty();
                     self.notify_window_capture_damage(win_id);
                     self.sync_layout_and_focus();
-                } else if app_id == "soopr-power"
+                } else if is_top_right_popup(&app_id)
                     && let Some((width, height)) = constraints.min_size
                     && self.core.windows.get(win_id).is_some_and(|win| {
                         win.top_anchor.is_some()
@@ -1056,6 +1057,7 @@ impl State {
                         last_mode = win.mode;
                         last_ws = win.workspace;
                         win.is_mapped = false;
+                        win.snap = None;
                         win.is_maximized = false;
                         win.last_acked_size = None;
                         win.foreign_toplevel_handle.take()
@@ -1099,7 +1101,7 @@ impl State {
                         self.core
                             .layout
                             .predict_fullscreen_configure_size(target_ws)
-                    } else if matches!(app_id.as_str(), "soopr-minimized-dock" | "soopr-power") {
+                    } else if app_id == "soopr-minimized-dock" || is_top_right_popup(&app_id) {
                         (0, 0)
                     } else {
                         match initial_mode {
@@ -1199,7 +1201,7 @@ impl State {
             .rev()
             .find(|r| r.anchor.is_some() && r.matches(app_id, title))
             .and_then(|r| r.anchor)
-            .or_else(|| (app_id == "soopr-power").then_some(WindowAnchor::TopRight));
+            .or_else(|| is_top_right_popup(app_id).then_some(WindowAnchor::TopRight));
         // Fixed-size GTK popups supply their own natural size at map.
         let rect = rule
             .size
@@ -1268,6 +1270,7 @@ impl State {
         self.core.sync_workspace_slides();
         let tracked_ids: Vec<WindowId> = self.core.windows.keys().collect();
         self.core.sync_workspace_modes(&tracked_ids);
+        self.sync_mode_osd();
         let all_active = self.core.layout.all_active_windows_for_configure();
         let new_focus = self.core.layout.focused_window();
 
@@ -1340,7 +1343,7 @@ impl State {
                         .get(out_id)
                         .map_or(mon.logical_rect, |rt| popup_area(&rt.output));
                     let mut size = (item.render_rect.width, item.render_rect.height);
-                    if matches!(win.app_id.as_str(), "soopr-minimized-dock" | "soopr-power")
+                    if (win.app_id == "soopr-minimized-dock" || is_top_right_popup(&win.app_id))
                         && let Some(natural) = read_size_constraints(&win.toplevel).min_size
                         && natural.0 > 0.
                         && natural.1 > 0.
@@ -1753,6 +1756,40 @@ fn read_toplevel_metadata(surface: &ToplevelSurface) -> (String, String) {
     })
 }
 
+fn framed_constraints(mut hints: SizeConstraints, header: i32) -> SizeConstraints {
+    for (_, h) in [&mut hints.min_size, &mut hints.max_size]
+        .into_iter()
+        .flatten()
+    {
+        if *h > 0. {
+            *h += f64::from(header);
+        }
+    }
+    hints
+}
+
+impl crate::state::CoreState {
+    pub(crate) fn refresh_floating_constraints(&mut self, id: WindowId) {
+        let Some(win) = self.windows.get(id) else {
+            return;
+        };
+        let Some(ws) = self.layout.window_workspace(&id) else {
+            return;
+        };
+        if let Some(info) = self
+            .layout
+            .workspaces
+            .get_mut(ws)
+            .and_then(|ws| ws.elements.get_mut(&id))
+        {
+            info.constraints = framed_constraints(
+                read_size_constraints(&win.toplevel),
+                win.header_height(WindowPlacement::Floating),
+            );
+        }
+    }
+}
+
 fn read_size_constraints(surface: &ToplevelSurface) -> SizeConstraints {
     compositor::with_states(surface.wl_surface(), |states| {
         let mut guard = states.cached_state.get::<SurfaceCachedState>();
@@ -1774,6 +1811,24 @@ type DecorationGlobalMarker = XdgDecorationState;
 #[cfg(test)]
 mod placement_tests {
     use super::{LogicalRect, WindowAnchor, top_popup_rect};
+
+    #[test]
+    fn resize_enforces_updated_client_minimum_with_ssd_inset() {
+        use soopr_core::geometry::{ResizeEdge, SizeConstraints};
+        let hints = super::framed_constraints(
+            SizeConstraints {
+                min_size: Some((360., 220.)),
+                max_size: Some((900., 0.)),
+            },
+            28,
+        );
+        let rect = LogicalRect::new(100., 50., 640., 480.);
+        assert_eq!(
+            rect.apply_resize(ResizeEdge::TopLeft, 1000., 1000., hints, (64., 48.)),
+            LogicalRect::new(380., 282., 360., 248.)
+        );
+        assert_eq!(hints.max_size, Some((900., 0.)));
+    }
 
     #[test]
     fn popup_tier_requires_a_dialog_fixed_size_or_matching_rule() -> Result<(), String> {
@@ -1821,6 +1876,7 @@ mod placement_tests {
         for app in [
             "soopr-clock",
             "soopr-power",
+            "soopr-quick-settings",
             "soopr-settings",
             "soopr-wallpaper-picker",
             "polkit-gnome-authentication-agent-1",

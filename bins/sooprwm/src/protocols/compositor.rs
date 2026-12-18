@@ -161,6 +161,14 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        // The SHM fast path and Smithay consume these attributes. Snapshot
+        // before either so frame-callback-only commits keep cached wallpaper.
+        let layer_changed = self.core.tracked_layers.contains_key(&surface.id())
+            && with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                let attrs = attrs.current();
+                attrs.buffer.is_some() || !attrs.damage.is_empty() || attrs.buffer_delta.is_some()
+            });
         if !is_sync_subsurface(surface) {
             // Fast-upload and immediately `wl_buffer.release()` `wl_shm` background buffers (`awww` optimization).
             self.preprocess_background_layer_shm_commit(surface);
@@ -185,7 +193,7 @@ impl CompositorHandler for State {
         }
 
         if self.core.tracked_layers.contains_key(&surface.id()) {
-            self.handle_layer_surface_commit(surface);
+            self.handle_layer_surface_commit(surface, layer_changed);
             self.refresh_idle_inhibition();
             return;
         }

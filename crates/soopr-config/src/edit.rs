@@ -41,6 +41,28 @@ pub fn set_dotted_key_preserving_format(
     dotted_key: &str,
     raw_toml_value: &str,
 ) -> Result<String, ConfigError> {
+    edit_keys(source_toml, &[(dotted_key, raw_toml_value)])
+}
+
+fn edit_keys(source_toml: &str, edits: &[(&str, &str)]) -> Result<String, ConfigError> {
+    let mut doc: DocumentMut = source_toml.parse().map_err(|err| {
+        ConfigError::EditError(format!("existing configuration has invalid TOML: {err}"))
+    })?;
+
+    for &(key, value) in edits {
+        edit_key(&mut doc, key, value)?;
+    }
+    let updated = doc.to_string();
+    // Pre-validate schema & regexes in-memory before returning!
+    let _ = parse_and_validate_str(&updated, Path::new("soopr.toml"))?;
+    Ok(updated)
+}
+
+fn edit_key(
+    doc: &mut DocumentMut,
+    dotted_key: &str,
+    raw_toml_value: &str,
+) -> Result<(), ConfigError> {
     let segments: Vec<&str> = dotted_key
         .split('.')
         .map(str::trim)
@@ -69,10 +91,6 @@ pub fn set_dotted_key_preserving_format(
             "workspace.default_mode must be tiling or floating".into(),
         ));
     }
-
-    let mut doc: DocumentMut = source_toml.parse().map_err(|err| {
-        ConfigError::EditError(format!("existing configuration has invalid TOML: {err}"))
-    })?;
 
     if leaf_key == "lock_timeout_secs" && parent_segments == ["idle"] {
         let secs = parsed_value
@@ -111,6 +129,21 @@ pub fn set_dotted_key_preserving_format(
         }
     }
 
+    // Selecting a visible mode also re-enables an explicitly disabled dock.
+    if dotted_key == "dock.mode"
+        && matches!(
+            parsed_value.as_str(),
+            Some("intellihide" | "always_visible")
+        )
+        && let Some(enabled) = current_table
+            .get_mut("enabled")
+            .and_then(Item::as_value_mut)
+        && enabled.as_bool() == Some(false)
+    {
+        let decor = enabled.decor().clone();
+        *enabled = Value::from(true);
+        *enabled.decor_mut() = decor;
+    }
     // TOML has no null literal. Resetting the override restores style-dependent opacity.
     if dotted_key == "theme.glass_opacity" && parsed_value.as_str() == Some("auto") {
         current_table.remove(leaf_key);
@@ -130,10 +163,7 @@ pub fn set_dotted_key_preserving_format(
         current_table.insert(leaf_key, Item::Value(parsed_value));
     }
 
-    let updated = doc.to_string();
-    // Pre-validate schema & regexes in-memory before returning!
-    let _ = parse_and_validate_str(&updated, Path::new("soopr.toml"))?;
-    Ok(updated)
+    Ok(())
 }
 
 /// Atomically updates `dotted_key` inside `config_path` via `temp file + sync_data + rename` so
@@ -142,6 +172,14 @@ pub fn persist_dotted_key_atomic(
     config_path: &Path,
     dotted_key: &str,
     raw_toml_value: &str,
+) -> Result<ValidatedConfig, ConfigError> {
+    persist_dotted_keys_atomic(config_path, &[(dotted_key, raw_toml_value)])
+}
+
+/// Validate all edits together, then publish a single snapshot to the config watcher.
+pub fn persist_dotted_keys_atomic(
+    config_path: &Path,
+    edits: &[(&str, &str)],
 ) -> Result<ValidatedConfig, ConfigError> {
     let existing = if config_path.exists() {
         fs::read_to_string(config_path).map_err(|err| ConfigError::Io {
@@ -152,7 +190,7 @@ pub fn persist_dotted_key_atomic(
         String::new()
     };
 
-    let updated = set_dotted_key_preserving_format(&existing, dotted_key, raw_toml_value)?;
+    let updated = edit_keys(&existing, edits)?;
 
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent).map_err(|err| ConfigError::Io {

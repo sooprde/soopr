@@ -89,6 +89,18 @@ pub struct WindowInfo {
     pub tag: Option<String>,
     pub description: Option<String>,
     pub icon_name: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub floating: bool,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
+    pub sticky: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
     pub workspace_id: Option<u64>,
     pub workspace_name: Option<String>,
     pub output: Option<String>,
@@ -133,6 +145,24 @@ pub struct LayerInfo {
 /// Wire reply envelope returned for every one-shot [`crate::Request`] (`02_WM_SPEC.md` §5.2).
 pub type Reply = Result<Response, String>;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerformanceStatus {
+    pub profile: String,
+    pub effective_profile: String,
+    pub detected_tier: String,
+    pub gpu_renderer: String,
+    pub cpu_model: String,
+    pub blur_passes: u8,
+    /// Downsample divisor (4 = quarter resolution).
+    pub blur_scale: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NightLightStatus {
+    pub enabled: bool,
+    pub temperature_k: u16,
+}
+
 /// Successful compositor response payload (`02_WM_SPEC.md` §5.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -146,6 +176,14 @@ pub enum Response {
     Outputs(Vec<OutputInfo>),
     Workspaces(Vec<WorkspaceInfo>),
     WorkspaceModes(WorkspaceModes),
+    DockStatus {
+        active: bool,
+    },
+    CaffeineStatus {
+        enabled: bool,
+    },
+    PerfStatus(PerformanceStatus),
+    NightLightStatus(NightLightStatus),
     Windows(Vec<WindowInfo>),
     Minimized(Vec<MinimizedWindow>),
     ActiveWindow(Option<WindowInfo>),

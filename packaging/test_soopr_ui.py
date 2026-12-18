@@ -28,6 +28,18 @@ class ShellTests(unittest.TestCase):
         self.addCleanup(window.destroy)
         return window
 
+    def test_native_dock_suppresses_only_waybar(self):
+        windows = [{"id": 1, "app_id": "kitty"}]
+        with patch.object(subprocess, "check_output") as status:
+            self.assertEqual(dock["shelf_windows"]([]), [])
+            status.assert_not_called()
+            for active in (True, False):
+                status.return_value = json.dumps({"active": active})
+                visible = dock["shelf_windows"](windows)
+                self.assertEqual(bool(dock["waybar"](visible)["text"]), not active)
+            status.side_effect = OSError
+            self.assertEqual(dock["shelf_windows"](windows), windows)
+
     def test_dock_geometry(self):
         for count in (1, 2, 3, 9, 10):
             window = self.window("dock")
