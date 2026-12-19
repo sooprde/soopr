@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Transient dock search. Calculator nodes are interpreted as bounded real numbers."""
+import ast
+import colorsys
+from dataclasses import dataclass
+import math
+import operator
+import os
+from pathlib import Path
+import re
+import sys
+
+import soopr_popup as popup
+import soopr_ui as ui
+from soopr_ui import GLib, Gtk
+
+OPERATORS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+             ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
+             ast.Pow: math.pow, ast.USub: operator.neg, ast.UAdd: operator.pos}
+FUNCTIONS = {"sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan,
+             "log": math.log10, "ln": math.log, "abs": abs, "round": round}
+CONSTANTS = {"pi": math.pi, "e": math.e}
+
+
+def number(node):
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        result = float(node.value)
+    elif isinstance(node, ast.Name) and node.id in CONSTANTS:
+        result = CONSTANTS[node.id]
+    elif isinstance(node, ast.UnaryOp) and type(node.op) in OPERATORS:
+        result = OPERATORS[type(node.op)](number(node.operand))
+    elif isinstance(node, ast.BinOp) and type(node.op) in OPERATORS:
+        result = OPERATORS[type(node.op)](number(node.left), number(node.right))
+    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+          and node.func.id in FUNCTIONS and not node.keywords):
+        args = [number(arg) for arg in node.args]
+        if node.func.id == "round" and len(args) == 2 and args[1].is_integer() and abs(args[1]) <= 15:
+            result = round(args[0], int(args[1]))
+        elif len(args) == 1:
+            result = FUNCTIONS[node.func.id](args[0])
+        else:
+            raise ValueError("Invalid arguments")
+    else:
+        raise ValueError("Unsupported expression")
+    if not math.isfinite(result):
+        raise ValueError("Non-finite number")
+    return float(result)
+
+
+def calculate(query):
+    if len(query) > 256 or not re.fullmatch(r"[0-9A-Za-z.,()+*/% ^-]+", query):
+        return None
+    expr = re.sub(r"%\s*of\b", "/100*", query.strip().replace("^", "**"))
+    expr = re.sub(r"%(?=\s*(?:$|[),+*/-]))", "/100", expr)
+    try:
+        tree = ast.parse(expr, mode="eval")
+        if sum(1 for _ in ast.walk(tree)) <= 96:
+            return number(tree.body)
+    except (ArithmeticError, SyntaxError, ValueError, RecursionError):
+        pass
+    return None
+
+
+UNITS = (
+    {"km": 1000, "m": 1, "cm": .01, "mm": .001, "mi": 1609.344, "ft": .3048, "in": .0254},
+    {"kg": 1000, "g": 1, "mg": .001, "lb": 453.59237, "oz": 28.349523125},
+    {"B": 1, **{c + "B": 1000 ** n for n, c in enumerate("KMGT", 1)},
+     **{c + "iB": 1024 ** n for n, c in enumerate("KMGT", 1)}},
+)
+TEMP = {"C": (1, 0), "F": (1.8, 32), "K": (1, 273.15)}
+SYMBOLS = {k.lower(): k for group in (*UNITS, TEMP) for k in group}
+
+
+def convert(query):
+    match = re.fullmatch(r"([+-]?(?:\d+\.?\d*|\.\d+))\s*°?([a-z]+)\s+(?:(?:to|in|=)\s+)?°?([a-z]+)",
+                         query.strip().lower())
+    if not match:
+        return None
+    value = float(match[1])
+    source, target = (SYMBOLS.get(match[i]) for i in (2, 3))
+    if source in TEMP and target in TEMP:
+        scale, offset = TEMP[source]
+        result = (value - offset) / scale * TEMP[target][0] + TEMP[target][1]
+    else:
+        group = next((g for g in UNITS if source in g and target in g), None)
+        if not group:
+            return None
+        result = value * group[source] / group[target]
+    if math.isfinite(result):
+        return f"{result:.12g} {target}"
+    return None
+
+
+def color_values(query):
+    if not re.fullmatch(r"#(?:[a-fA-F0-9]{3}){1,2}", query):
+        return None
+    code = query[1:].upper()
+    if len(code) == 3:
+        code = "".join(c * 2 for c in code)
+    rgb = bytes.fromhex(code)
+    h, light, s = colorsys.rgb_to_hls(*(x / 255 for x in rgb))
+    return ("#" + code, f"rgb({rgb[0]}, {rgb[1]}, {rgb[2]})",
+            f"hsl({round(h * 360) % 360}, {s:.0%}, {light:.0%})")
+
+
+ACTIONS = {
+    **{name: ("soopr-quick-settings", "--expand", name) for name in ("wifi", "bluetooth", "hotspot")},
+    "lock": ("hyprlock",), "wallpaper": ("soopr-wallpaper-picker",),
+    "night light": ("sooprctl", "night-light", "set", "toggle", "--persist"),
+    "caffeine": ("sooprctl", "caffeine", "toggle"), "settings": ("soopr-settings",),
+    **{name: ("sooprctl", "perf", "set", name.replace(" ", "_"), "--persist")
+       for name in ("power saver", "balanced", "performance", "ultra")},
+    "suspend": ("systemctl", "suspend"), "hibernate": ("systemctl", "hibernate"),
+    "reboot": ("systemctl", "reboot"), "shutdown": ("systemctl", "poweroff"),
+}
+
+
+def actions(query):
+    key = query.lower().replace("-", " ").replace("wi fi", "wifi")
+    return [name for name in ACTIONS if key and name.startswith(key)]
+
+
+def rank(query, name):
+    name = name.casefold()
+    if name.startswith(query):
+        return 0
+    if query in name:
+        return 1
+    letters = iter(name)
+    return 2 if all(c in letters for c in query) else 3
+
+
+@dataclass
+class Result:
+    text: str
+    kind: str
+    value: object = None
+    symbol: str = "soopr-settings"
+
+
+class Spotlight(popup.Panel):
+    hint = "↑ ↓   Select     ↵   Open or copy     Esc   Close"
+
+    def __init__(self, window):
+        self.apps = []
+        super().__init__(window, "Search apps, actions, math, units or colors…")
+        GLib.idle_add(self.load_apps)
+
+    def load_apps(self):
+        self.apps = [(app.get_display_name(), ident, app) for ident, app in ui.desktop_apps()
+                     if app.should_show()]
+        self.refresh()
+
+    def resolve(self, query):
+        if not query:
+            return [Result("Wi-Fi", "Quick Settings", ACTIONS["wifi"], "Wifi"),
+                    Result("Wallpaper", "Appearance", ACTIONS["wallpaper"], "soopr-wallpaper-picker"),
+                    Result("Settings", "System", ACTIONS["settings"])]
+        if colors := color_values(query):
+            return [Result(text, kind, colors[0]) for kind, text in zip(("HEX", "RGB", "HSL"), colors)]
+        if (value := calculate(query)) is not None:
+            return [Result(f"{value:.12g}", "Calculator", symbol="add")]
+        if value := convert(query):
+            return [Result(value, "Conversion", symbol="soopr-monitor")]
+        rows = []
+        for name in actions(query):
+            symbol = {"settings": "soopr-settings", "wallpaper": "soopr-wallpaper-picker",
+                      "night light": "Hibernate"}.get(name, name.title())
+            rows.append(Result("Wi-Fi" if name == "wifi" else name.title(), "Action",
+                               ACTIONS[name], symbol))
+        key = query.casefold()
+        matches = []
+        for name, ident, app in self.apps:
+            score = min(rank(key, name), rank(key, ident))
+            if score < 3:
+                matches.append((score, name.casefold(), ident, Result(name, "Application", app, ident)))
+        return rows + [item for *_, item in sorted(matches)]
+
+    def describe(self, item):
+        if item.kind == "Application":
+            icon = ui.icon(item.symbol, item.value, 26)
+        elif item.kind in ("HEX", "RGB", "HSL"):
+            rgb = [v / 255 for v in bytes.fromhex(item.value[1:])]
+            area = Gtk.DrawingArea(content_width=36, content_height=28)
+
+            def paint(_, cr, *_args):
+                cr.set_source_rgb(*rgb)
+                cr.paint()
+
+            area.set_draw_func(paint)
+            icon = popup.preview(area)
+        else:
+            icon = ui.vector(item.symbol, 23)
+        return icon, item.text, item.kind
+
+    def choose(self, item):
+        if item.kind == "Application":
+            if item.value.get_boolean("Terminal"):
+                ui.launch_terminal(item.value, Path(GLib.get_user_config_dir()) / "soopr/soopr.toml")
+            else:
+                item.value.launch([], self.window.get_display().get_app_launch_context())
+        elif isinstance(item.value, tuple):
+            popup.spawn(item.value)
+        else:
+            popup.copy(item.text.encode())
+
+
+if __name__ == "__main__":
+    os.chdir(Path.home())
+    sys.exit(ui.run("soopr-spotlight", Spotlight, fullscreen=False))

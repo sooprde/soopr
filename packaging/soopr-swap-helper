@@ -1,0 +1,209 @@
+#!/usr/bin/python3 -I
+"""Apply a validated swap profile. Installed with its module in root-owned /usr/lib/soopr."""
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import soopr_swap as swap
+
+SYSTEM = Path("/etc/systemd/system")
+GENERATOR = Path("/etc/systemd/zram-generator.conf.d/99-soopr.conf")
+PARAMS = SYSTEM / "soopr-zswap.service"
+ORDER = SYSTEM / "dev-zram0.swap.d/90-soopr.conf"
+DISK_UNIT = SYSTEM / "var-lib-soopr-swapfile.swap"
+FILE = Path(swap.DISK)
+RAM_UNIT = "dev-zram0.swap"
+SETUP = "systemd-zram-setup@zram0.service"
+MARK = "# Managed by soopr-swap-helper\n"
+
+
+def run(*args):
+    proc = subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True,
+                          stdin=subprocess.DEVNULL)
+    return proc.stdout.strip()
+
+
+def artifacts(mode, size, pool):
+    ram = mode == "zram"
+    setting = "echo N > enabled" if ram else f"echo {pool} > max_pool_percent && echo Y > enabled"
+    service = f"""[Unit]
+Description=Configure Zswap before swap activation
+DefaultDependencies=no
+Before=swap.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sh -ec 'cd {swap.ZSWAP} && {setting}'
+"""
+    if ram:
+        service = service.replace("ExecStart=", f"ExecCondition=/usr/bin/test -e {swap.ZSWAP}/enabled\nExecStart=")
+    dependency = "[Unit]\nRequires=soopr-zswap.service\nAfter=soopr-zswap.service\n"
+    disk = dependency + f"\n[Swap]\nWhat={FILE}\n\n[Install]\nWantedBy=swap.target\n"
+    return {
+        GENERATOR: MARK + f"[zram0]\nzram-size = {size if ram else 0}\n",
+        PARAMS: MARK + service,
+        ORDER: MARK + (dependency if ram else f"[Unit]\nConditionPathExists=!{DISK_UNIT}\n"),
+        DISK_UNIT: None if ram else MARK + disk,
+    }
+
+
+def publish(path, text):
+    if text is None:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(text)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o644)
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def check():
+    swap.guard(swap.memory())
+    paths = swap.devices()
+    if any(path not in (swap.ZRAM, swap.DISK) for path in paths) or len(paths) > 1:
+        raise ValueError("Unmanaged or mixed swap is active. Review /proc/swaps before switching.")
+    return paths
+
+
+def prepare(path, size):
+    if shutil.disk_usage(path.parent).free < (size + 512) << 20:
+        raise ValueError("Insufficient disk space to stage this swapfile and keep 512 MiB free.")
+    fs = run("findmnt", "-n", "-o", "FSTYPE", "-T", str(path.parent))
+    if fs == "btrfs":
+        run("btrfs", "filesystem", "mkswapfile", "--size", f"{size}M", str(path))
+    elif fs in ("ext4", "xfs"):
+        with path.open("xb") as file:
+            os.posix_fallocate(file.fileno(), 0, size << 20)
+        run("mkswap", str(path))
+    else:
+        raise ValueError("Swapfile creation supports ext4, XFS and Btrfs only.")
+    path.chmod(0o600)
+
+
+def guidance():
+    device = "<backing-device>"
+    offset = "<physical-page-offset>"
+    try:
+        device = run("findmnt", "-n", "-o", "SOURCE", "-T", str(FILE)).split("[")[0]
+        if run("findmnt", "-n", "-o", "FSTYPE", "-T", str(FILE)) == "btrfs":
+            offset = run("btrfs", "inspect-internal", "map-swapfile", "-r", str(FILE))
+        else:
+            extents = run("filefrag", "-v", f"-b{os.sysconf('SC_PAGE_SIZE')}", str(FILE))
+            first = re.search(r"^\s*0:\s*0\.\.\s*\d+:\s*(\d+)\.\.", extents, re.M)
+            if first:
+                offset = first[1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return (f"Kernel parameters: resume={device} resume_offset={offset}. "
+            "Enable resume in your initramfs and reboot. Recheck the offset after resizing.")
+
+
+def apply(mode, ram_size, pool, disk_size):
+    previous = check()
+    changes = artifacts(mode, ram_size, pool)
+    old = {}
+    for path in changes:
+        if path.is_symlink() or (path.exists() and not path.read_text().startswith(MARK)):
+            raise ValueError(f"Refusing to replace unmanaged {path}")
+        old[path] = path.read_text() if path.exists() else None
+    if mode == "zswap" and not (swap.ZSWAP / "enabled").exists():
+        raise ValueError("This kernel does not expose Zswap.")
+    if not Path("/usr/lib/systemd/system-generators/zram-generator").is_file():
+        raise ValueError("Install zram-generator before changing modes.")
+    if swap.ZRAM in previous and not Path("/run/systemd/generator/dev-zram0.swap").exists():
+        raise ValueError("Only generator-managed ZRAM can be resized.")
+    if FILE.is_symlink() or (FILE.exists() and (not old[DISK_UNIT] or not FILE.is_file()
+                                                or FILE.stat().st_uid != 0 or FILE.stat().st_nlink != 1)):
+        raise ValueError(f"Refusing to replace unmanaged {FILE}")
+    ram = mode == "zram"
+    target = RAM_UNIT if ram else DISK_UNIT.name
+    before = swap.enabled()
+    old_pool = (swap.ZSWAP / "max_pool_percent").read_text() if (swap.ZSWAP / "enabled").exists() else None
+    with tempfile.TemporaryDirectory(dir=FILE.parent) as tmp:
+        staged, backup = Path(tmp) / "new", Path(tmp) / "old"
+        if not ram and (not FILE.exists() or FILE.stat().st_size != disk_size << 20):
+            prepare(staged, disk_size)
+        if check() != previous:
+            raise ValueError("Swap devices changed. Retry.")
+        try:
+            if swap.ZRAM in previous:
+                run("systemctl", "stop", RAM_UNIT, SETUP)
+            elif swap.DISK in previous:
+                run("systemctl", "stop", DISK_UNIT.name)
+            if swap.devices():
+                raise ValueError("Swap is still active. Refusing to resize.")
+            if ram and old[DISK_UNIT]:
+                run("systemctl", "disable", DISK_UNIT.name)
+            if FILE.exists() and (ram or staged.exists()):
+                FILE.rename(backup)
+            if staged.exists():
+                staged.rename(FILE)
+            for path, text in changes.items():
+                publish(path, text)
+            run("systemctl", "daemon-reload")
+            if not ram:
+                run("systemctl", "enable", DISK_UNIT.name)
+            run("systemctl", "start", target)
+            if swap.devices() != [swap.ZRAM if ram else swap.DISK] or swap.enabled() == ram:
+                raise ValueError("Kernel swap mode did not match the requested profile.")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Never move or remove a live swapfile. If activation succeeded but the
+            # post-check failed, leave it in place for manual inspection.
+            if not swap.devices():
+                if not ram and not old[DISK_UNIT] and DISK_UNIT.exists():
+                    run("systemctl", "disable", DISK_UNIT.name)
+                if backup.exists():
+                    backup.replace(FILE)
+                elif not old[DISK_UNIT]:
+                    FILE.unlink(missing_ok=True)
+                for path, text in old.items():
+                    publish(path, text)
+                run("systemctl", "daemon-reload")
+                if old[DISK_UNIT]:
+                    run("systemctl", "enable", DISK_UNIT.name)
+                if old_pool:
+                    (swap.ZSWAP / "max_pool_percent").write_text(old_pool.strip())
+                    (swap.ZSWAP / "enabled").write_text("Y" if before else "N")
+                if previous:
+                    run("systemctl", "start", RAM_UNIT if swap.ZRAM in previous else DISK_UNIT.name)
+            raise
+    return "ZRAM active. Hibernate is unavailable." if ram else guidance()
+
+
+def main(args):
+    values = swap.validate(args)
+    if os.geteuid() != 0 or not os.environ.get("PKEXEC_UID", "").isdecimal():
+        raise ValueError("Use Apply in Settings to request administrator authorization.")
+    os.environ.clear()
+    os.environ.update(PATH="/usr/bin", LC_ALL="C")
+    os.umask(0o077)
+    FILE.parent.mkdir(mode=0o700, exist_ok=True)
+    info = FILE.parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_mode & 0o022:
+        raise ValueError("Unsafe swapfile directory.")
+    lock = os.open(FILE.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print(apply(*values))
+    finally:
+        os.close(lock)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

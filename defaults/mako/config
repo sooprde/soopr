@@ -1,12 +1,16 @@
 # Default soopr Mako notification daemon config — synced live by sooprtheme
-font=monospace 10.5
-width=340
-height=120
-margin=12
-padding=12
-border-size=2
-border-radius=10
-default-timeout=5000
+font=Inter 11
+anchor=top-right
+sort=-time
+max-visible=5
 layer=overlay
+width=340
+height=140
+outer-margin=8,10,0,0
+margin=8,10,0,0
+padding=12,14
+border-size=1
+border-radius=16
+default-timeout=5000
 
 include=~/.cache/soopr/theme/mako.conf

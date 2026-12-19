@@ -379,11 +379,13 @@ impl CompiledKeymap {
         binds: &[KeybindConfigEntry],
         binde: &[KeybindConfigEntry],
         bindl: &[KeybindConfigEntry],
+        bindel: &[KeybindConfigEntry],
         bindr: &[KeybindConfigEntry],
         bindm: &[MouseBindConfigEntry],
     ) -> Result<Self, KeybindParseError> {
-        let mut keybinds =
-            Vec::with_capacity(binds.len() + binde.len() + bindl.len() + bindr.len() + 2);
+        let mut keybinds = Vec::with_capacity(
+            binds.len() + binde.len() + bindl.len() + bindel.len() + bindr.len() + 2,
+        );
         let mut custom_submaps: Vec<String> = Vec::new();
 
         let groups = [
@@ -407,6 +409,14 @@ impl CompiledKeymap {
                 bindl,
                 BindFlags {
                     repeat: false,
+                    locked: true,
+                    on_release: false,
+                },
+            ),
+            (
+                bindel,
+                BindFlags {
+                    repeat: true,
                     locked: true,
                     on_release: false,
                 },
@@ -731,6 +741,80 @@ pub fn default_repeatable_binds() -> Vec<KeybindConfigEntry> {
             action: BindAction::Resize { dx: 0.0, dy: step },
             submap: default_submap_name(),
         },
+    ]
+}
+
+/// Built-in default `[[bindl]]` lock-safe non-repeating media/mute shortcuts.
+#[must_use]
+pub fn default_locked_binds() -> Vec<KeybindConfigEntry> {
+    let entry = |key: &str, argv: &[&str]| KeybindConfigEntry {
+        mods: Vec::new(),
+        key: String::from(key),
+        action: BindAction::Spawn(argv.iter().map(|s| (*s).to_owned()).collect()),
+        submap: default_submap_name(),
+    };
+    vec![
+        entry(
+            "XF86AudioMute",
+            &["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
+        ),
+        entry(
+            "F10",
+            &["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
+        ),
+        entry(
+            "XF86AudioMicMute",
+            &["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"],
+        ),
+        entry("XF86AudioPlay", &["playerctl", "play-pause"]),
+        entry("XF86AudioPause", &["playerctl", "play-pause"]),
+        entry("XF86AudioNext", &["playerctl", "next"]),
+        entry("XF86AudioPrev", &["playerctl", "previous"]),
+    ]
+}
+
+/// Built-in default `[[bindel]]` repeatable + lock-safe volume and brightness shortcuts.
+#[must_use]
+pub fn default_repeatable_locked_binds() -> Vec<KeybindConfigEntry> {
+    let entry = |key: &str, argv: &[&str]| KeybindConfigEntry {
+        mods: Vec::new(),
+        key: String::from(key),
+        action: BindAction::Spawn(argv.iter().map(|s| (*s).to_owned()).collect()),
+        submap: default_submap_name(),
+    };
+    vec![
+        entry(
+            "XF86AudioLowerVolume",
+            &["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"],
+        ),
+        entry(
+            "F11",
+            &["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"],
+        ),
+        entry(
+            "XF86AudioRaiseVolume",
+            &[
+                "wpctl",
+                "set-volume",
+                "-l",
+                "1.5",
+                "@DEFAULT_AUDIO_SINK@",
+                "5%+",
+            ],
+        ),
+        entry(
+            "F12",
+            &[
+                "wpctl",
+                "set-volume",
+                "-l",
+                "1.5",
+                "@DEFAULT_AUDIO_SINK@",
+                "5%+",
+            ],
+        ),
+        entry("XF86MonBrightnessUp", &["brightnessctl", "set", "5%+"]),
+        entry("XF86MonBrightnessDown", &["brightnessctl", "set", "5%-"]),
     ]
 }
 

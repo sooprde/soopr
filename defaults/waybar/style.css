@@ -1,4 +1,16 @@
 /* Default soopr minimalist Waybar stylesheet — imports adaptive bar tokens from sooprtheme */
+@define-color bar_bg rgba(17, 17, 27, 0.56);
+@define-color bar_fg #f5f6fa;
+@define-color bar_fg_dim rgba(245, 246, 250, 0.68);
+@define-color bar_hover rgba(245, 246, 250, 0.12);
+@define-color bg_surface0 #313244;
+@define-color fg_primary #f5f6fa;
+@define-color border_inactive rgba(245, 246, 250, 0.18);
+@define-color accent_primary #89b4fa;
+@define-color on_accent #11111b;
+@define-color status_warn #f9e2af;
+@define-color status_error #f38ba8;
+
 @import "../../.cache/soopr/theme/waybar.css";
 
 * {
@@ -133,6 +145,7 @@ window#waybar > box {
     padding: 4px;
 }
 
+#custom-network,
 #custom-caffeine,
 #custom-battery,
 #custom-power,
@@ -170,6 +183,7 @@ window#waybar > box {
     background-image: url("../../.cache/soopr/theme/icons/ws-floating.svg");
 }
 
+#custom-network:hover,
 #custom-caffeine:hover,
 #custom-battery:hover,
 #custom-power:hover,
@@ -186,6 +200,7 @@ window#waybar > box {
     margin: 0 0 0 8px;
 }
 
+#custom-network,
 #custom-battery,
 #custom-caffeine {
     font-family: "JetBrainsMono Nerd Font";
@@ -193,8 +208,21 @@ window#waybar > box {
     margin: 2px 0 2px 4px;
 }
 
-#custom-caffeine {
+#custom-network {
     margin-left: 8px;
+}
+
+#custom-network.disconnected,
+#custom-network.disabled {
+    color: @bar_fg_dim;
+}
+
+#custom-network.hotspot {
+    color: @accent_primary;
+}
+
+#custom-caffeine {
+    margin-left: 4px;
     color: @bar_fg_dim;
 }
 

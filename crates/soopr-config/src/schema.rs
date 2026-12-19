@@ -16,7 +16,8 @@ use soopr_core::{
 
 use crate::keybind::{
     BindAction, CompiledKeymap, KeybindConfigEntry, KeybindParseError, MouseBindConfigEntry,
-    default_mouse_binds, default_repeatable_binds,
+    default_locked_binds, default_mouse_binds, default_repeatable_binds,
+    default_repeatable_locked_binds,
 };
 
 /// Maximum permitted `include = [...]` nesting depth (`02_WM_SPEC.md` §4.3 & Hard Rule #4).
@@ -1116,6 +1117,33 @@ impl Default for OsdConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwapMode {
+    Zram,
+    Zswap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SwapConfig {
+    pub mode: SwapMode,
+    pub zram_size_mb: u32,
+    pub zswap_max_pool_percent: u32,
+    pub swapfile_size_mb: u32,
+}
+
+impl Default for SwapConfig {
+    fn default() -> Self {
+        Self {
+            mode: SwapMode::Zram,
+            zram_size_mb: 4096,
+            zswap_max_pool_percent: 20,
+            swapfile_size_mb: 8192,
+        }
+    }
+}
+
 /// Root compositor configuration (`~/.config/soopr/soopr.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1133,6 +1161,8 @@ pub struct SooprConfig {
     pub dock: DockConfig,
     #[serde(default)]
     pub osd: OsdConfig,
+    #[serde(default)]
+    pub swap: SwapConfig,
     pub general: GeneralConfig,
     #[serde(default)]
     pub workspace: WorkspaceConfig,
@@ -1150,6 +1180,7 @@ pub struct SooprConfig {
     pub bind: Vec<KeybindConfigEntry>,
     pub binde: Vec<KeybindConfigEntry>,
     pub bindl: Vec<KeybindConfigEntry>,
+    pub bindel: Vec<KeybindConfigEntry>,
     pub bindr: Vec<KeybindConfigEntry>,
     pub bindm: Vec<MouseBindConfigEntry>,
 }
@@ -1161,6 +1192,12 @@ fn default_keybinds() -> Vec<KeybindConfigEntry> {
         mods: vec![String::from("SUPER")],
         key: String::from("Space"),
         action: BindAction::Spawn(vec![String::from("soopr-launcher")]),
+    });
+    binds.push(KeybindConfigEntry {
+        submap: Default::default(),
+        mods: vec![String::from("SUPER")],
+        key: String::from("v"),
+        action: BindAction::Spawn(vec![String::from("soopr-clipboard")]),
     });
     binds
 }
@@ -1175,6 +1212,7 @@ impl Default for SooprConfig {
             night_light: NightLightConfig::default(),
             dock: DockConfig::default(),
             osd: OsdConfig::default(),
+            swap: SwapConfig::default(),
             general: GeneralConfig::default(),
             workspace: WorkspaceConfig::default(),
             dwindle: DwindleConfig::default(),
@@ -1190,7 +1228,8 @@ impl Default for SooprConfig {
             layer_rule: Vec::new(),
             bind: default_keybinds(),
             binde: default_repeatable_binds(),
-            bindl: Vec::new(),
+            bindl: default_locked_binds(),
+            bindel: default_repeatable_locked_binds(),
             bindr: Vec::new(),
             bindm: default_mouse_binds(),
         }
@@ -1204,6 +1243,7 @@ impl SooprConfig {
             .iter_mut()
             .chain(&mut self.binde)
             .chain(&mut self.bindl)
+            .chain(&mut self.bindel)
             .chain(&mut self.bindr)
         {
             if binding.action == BindAction::SpawnDefaultTerminal {
@@ -1450,9 +1490,15 @@ impl Default for ValidatedConfig {
         let mut cfg = SooprConfig::default();
         cfg.resolve_terminal_binds();
         let rules = RuleEngine::default();
-        let keymap =
-            CompiledKeymap::compile(&cfg.bind, &cfg.binde, &cfg.bindl, &cfg.bindr, &cfg.bindm)
-                .unwrap_or_default();
+        let keymap = CompiledKeymap::compile(
+            &cfg.bind,
+            &cfg.binde,
+            &cfg.bindl,
+            &cfg.bindel,
+            &cfg.bindr,
+            &cfg.bindm,
+        )
+        .unwrap_or_default();
         Self {
             config: Arc::new(cfg),
             rules,
@@ -1513,6 +1559,8 @@ pub fn load_and_validate_config(root_path: &Path) -> Result<ValidatedConfig, Con
 
     let user_defined_bind = merged_table.contains_key("bind");
     let user_defined_binde = merged_table.contains_key("binde");
+    let user_defined_bindl = merged_table.contains_key("bindl");
+    let user_defined_bindel = merged_table.contains_key("bindel");
     let user_defined_bindm = merged_table.contains_key("bindm");
 
     let merged_value = toml::Value::Table(merged_table);
@@ -1530,6 +1578,17 @@ pub fn load_and_validate_config(root_path: &Path) -> Result<ValidatedConfig, Con
     if !user_defined_binde {
         cfg.binde = default_repeatable_binds();
     }
+    if !user_defined_bindl && !user_defined_bindel {
+        cfg.bindl = default_locked_binds();
+        cfg.bindel = default_repeatable_locked_binds();
+    } else {
+        if !user_defined_bindl {
+            cfg.bindl.clear();
+        }
+        if !user_defined_bindel {
+            cfg.bindel.clear();
+        }
+    }
     if !user_defined_bindm {
         cfg.bindm = default_mouse_binds();
     }
@@ -1545,6 +1604,8 @@ pub fn parse_and_validate_str(
     let table = parse_toml_table_with_span(raw_toml, virtual_path)?;
     let user_defined_bind = table.contains_key("bind");
     let user_defined_binde = table.contains_key("binde");
+    let user_defined_bindl = table.contains_key("bindl");
+    let user_defined_bindel = table.contains_key("bindel");
     let user_defined_bindm = table.contains_key("bindm");
 
     let mut cfg: SooprConfig =
@@ -1560,6 +1621,17 @@ pub fn parse_and_validate_str(
     }
     if !user_defined_binde {
         cfg.binde = default_repeatable_binds();
+    }
+    if !user_defined_bindl && !user_defined_bindel {
+        cfg.bindl = default_locked_binds();
+        cfg.bindel = default_repeatable_locked_binds();
+    } else {
+        if !user_defined_bindl {
+            cfg.bindl.clear();
+        }
+        if !user_defined_bindel {
+            cfg.bindel.clear();
+        }
     }
     if !user_defined_bindm {
         cfg.bindm = default_mouse_binds();
@@ -1585,6 +1657,17 @@ fn validate_soopr_config(
         .first()
         .cloned()
         .unwrap_or_else(|| PathBuf::from("soopr.toml"));
+    if !(128..=131072).contains(&cfg.swap.zram_size_mb)
+        || !(1..=90).contains(&cfg.swap.zswap_max_pool_percent)
+        || !(128..=262144).contains(&cfg.swap.swapfile_size_mb)
+    {
+        return Err(ConfigError::TomlSchema {
+            path: diag_path,
+            message:
+                "swap sizes must be 128–131072 MiB (ZRAM), 128–262144 MiB (disk) and pool 1–90%"
+                    .into(),
+        });
+    }
     for out_entry in &cfg.output {
         if let Err(msg) = out_entry.parsed_mode() {
             return Err(ConfigError::TomlSchema {
@@ -1622,8 +1705,15 @@ fn validate_soopr_config(
             path: diag_path,
             message: error.to_string(),
         })?;
-    let keymap = CompiledKeymap::compile(&cfg.bind, &cfg.binde, &cfg.bindl, &cfg.bindr, &cfg.bindm)
-        .map_err(ConfigError::InvalidKeybind)?;
+    let keymap = CompiledKeymap::compile(
+        &cfg.bind,
+        &cfg.binde,
+        &cfg.bindl,
+        &cfg.bindel,
+        &cfg.bindr,
+        &cfg.bindm,
+    )
+    .map_err(ConfigError::InvalidKeybind)?;
 
     Ok(ValidatedConfig {
         config: Arc::new(cfg),
@@ -1756,7 +1846,15 @@ fn merge_toml_tables(
 fn is_appendable_rule_array(key: &str) -> bool {
     matches!(
         key,
-        "output" | "window_rule" | "layer_rule" | "bind" | "binde" | "bindl" | "bindr" | "bindm"
+        "output"
+            | "window_rule"
+            | "layer_rule"
+            | "bind"
+            | "binde"
+            | "bindl"
+            | "bindel"
+            | "bindr"
+            | "bindm"
     )
 }
 

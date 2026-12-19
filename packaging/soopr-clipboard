@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""A transient view of cliphist. Only explicitly pinned text is kept separately."""
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def thumbnail():
+    # Separate address space, one frame only. Reject bombs before pixel allocation.
+    import io
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (160 << 20, 160 << 20))
+    resource.setrlimit(resource.RLIMIT_CPU, (2, 3))
+    from PIL import Image
+    raw = sys.stdin.buffer.read((16 << 20) + 1)
+    if len(raw) > 16 << 20:
+        return
+    with Image.open(io.BytesIO(raw), formats=["PNG", "JPEG", "WEBP", "GIF", "BMP"]) as image:
+        if image.width * image.height > 16_000_000:
+            return
+        image.thumbnail((96, 80))
+        image.convert("RGBA").save(sys.stdout.buffer, "PNG")
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--thumbnail"]:
+    thumbnail()
+    sys.exit(0)
+
+import soopr_popup as popup
+import soopr_ui as ui
+from soopr_ui import Gdk, Gio, GLib, Gtk
+
+PINS = Path(GLib.get_user_data_dir()) / "soopr/clipboard-pins.json"
+MAX_TEXT = 64 * 1024
+MAX_PINS = 64
+MISSING = "Install cliphist and start the wl-paste watchers to record history."
+EMPTY = "Clipboard is empty. Copy text or an image to see it here."
+
+
+@dataclass(frozen=True)
+class Entry:
+    ident: str
+    text: str
+    kind: str = "text"
+
+    @property
+    def key(self):
+        return (self.ident + "\t").encode()
+
+
+def parse(line):
+    ident, sep, text = line.partition("\t")
+    if not sep or not ident.isdecimal() or not text:
+        return None
+    kind = "text"
+    if text.startswith("[[ binary data "):
+        kind = "image" if re.search(r"\b(png|jpe?g|webp|gif|bmp)\b", text, re.I) else "binary"
+    return Entry(ident, text, kind)
+
+
+def history():
+    if not shutil.which("cliphist"):
+        return [], MISSING
+    try:
+        result = subprocess.run(["cliphist", "list"], capture_output=True, check=True, timeout=3)
+        entries = [item for line in result.stdout.decode(errors="replace").splitlines()
+                   if (item := parse(line))]
+        return entries, EMPTY
+    except (OSError, subprocess.SubprocessError):
+        return [], "Could not read cliphist. Check the clipboard database and wl-paste watchers."
+
+
+def load_pins(path):
+    try:
+        if path.stat().st_size > MAX_PINS * MAX_TEXT * 6 + 1024:
+            return []
+        data = json.loads(path.read_text())
+        if isinstance(data, list):
+            return list(dict.fromkeys(t for t in data if isinstance(t, str) and t
+                                     and len(t.encode()) <= MAX_TEXT))[:MAX_PINS]
+    except (ValueError, OSError):
+        pass
+    return []
+
+
+def save_pins(path, pins):
+    if len(pins) > MAX_PINS or any(len(t.encode()) > MAX_TEXT for t in pins):
+        raise ValueError("Pin up to 64 text entries of 64 KiB each.")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as file:
+        try:
+            json.dump(pins, file, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+            os.replace(file.name, path)
+        finally:
+            Path(file.name).unlink(missing_ok=True)
+
+
+def matches_preview(entry, text):
+    if entry.kind != "text":
+        return False
+    preview = " ".join(entry.text.split())
+    full = " ".join(text.split())
+    return preview == full or (preview.endswith("…") and full.startswith(preview[:-1]))
+
+
+def filtered(entries, pins, query):
+    needle = query.casefold()
+    items = [Entry("", text) for text in pins]
+    previews = {" ".join(text.split()) for text in pins}
+    items.extend(item for item in entries if item.kind != "text" or
+                 (" ".join(item.text.split()) not in previews and
+                  not (item.text.endswith("…") and any(matches_preview(item, t) for t in pins))))
+    return [item for item in items if needle in item.text.casefold()]
+
+
+def decode(item, limit):
+    # cliphist previews can be truncated. Read the original with a hard byte ceiling.
+    with subprocess.Popen(["cliphist", "decode"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        proc.stdin.write(item.key)
+        proc.stdin.close()
+        data = proc.stdout.read(limit + 1)
+        if len(data) > limit:
+            proc.kill()
+            raise ValueError("Entry is too large for this action.")
+        if proc.wait() or not data:
+            raise ValueError("Entry is no longer available.")
+        return data
+
+
+class Clipboard(popup.Panel):
+    hint = "↑ ↓   Select     ↵   Copy     Del   Delete"
+
+    def __init__(self, window):
+        self.entries, self.message = history()
+        self.pins = load_pins(PINS)
+        self.pending = []
+        self.decoder = self.source = None
+        super().__init__(window, "Search clipboard history…")
+        self.clear = ui.button(label="Clear Unpinned", css_classes=["tool", "clear"],
+                               sensitive=bool(self.entries), focusable=False)
+        self.clear.connect("clicked", lambda *_: self.edit("wipe"))
+        self.footer.append(self.clear)
+        window.connect("close-request", self.stop)
+
+    def stop(self, *_):
+        self.pending.clear()
+        for child in (self.source, self.decoder):
+            if child:
+                child.force_exit()
+
+    def resolve(self, query):
+        self.empty = "No matching clips" if query else self.message
+        return filtered(self.entries, self.pins, query)
+
+    def render(self):
+        self.pending.clear()
+        super().render()
+        self.next_image()
+
+    def next_image(self):
+        if self.decoder or not self.pending:
+            return
+        item, picture = self.pending.pop(0)
+        try:
+            # One decoder at a time and only for the current page. Pipe encoded bytes
+            # directly into the resource-limited child, never through GTK.
+            read_fd, write_fd = os.pipe()
+            source = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDIN_PIPE |
+                                                Gio.SubprocessFlags.STDERR_SILENCE)
+            decoder = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE |
+                                                 Gio.SubprocessFlags.STDERR_SILENCE)
+            source.take_stdout_fd(write_fd)
+            decoder.take_stdin_fd(read_fd)
+            try:
+                self.source = source.spawnv(["cliphist", "decode"])
+                self.decoder = decoder.spawnv([sys.executable, "-I", str(Path(__file__).resolve()),
+                                               "--thumbnail"])
+            finally:
+                source.close()
+                decoder.close()
+            self.source.communicate_async(GLib.Bytes.new(item.key), None, None)
+            self.decoder.communicate_async(None, None, self.decoded, picture)
+        except GLib.Error:
+            if self.source:
+                self.source.force_exit()
+            self.source = self.decoder = None
+            GLib.idle_add(self.next_image)
+
+    def decoded(self, proc, result, picture):
+        self.source = self.decoder = None
+        try:
+            _, data, _ = proc.communicate_finish(result)
+            if data and data.get_size() and picture.get_root():
+                texture = Gdk.Texture.new_from_bytes(data)
+                picture.get_parent().get_child().set_opacity(0)
+                picture.set_paintable(texture)
+        except GLib.Error:
+            pass
+        self.next_image()
+
+    def describe(self, item):
+        if item.kind == "image":
+            # The high-DPI texture should never resize the window when it arrives.
+            box = Gtk.Overlay(width_request=48, height_request=40)
+            box.set_child(ui.vector("soopr-wallpaper-picker", 22))
+            picture = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+            box.add_overlay(picture)
+            self.pending.append((item, picture))
+            name = item.text.removeprefix("[[ binary data ").removesuffix(" ]]")
+            return popup.preview(box), name, "Image"
+        return ui.vector("clipboard", 21), " ".join(item.text.split()), ""
+
+    def extras(self, row, item):
+        if item.kind == "text":
+            title = "Pin as plain text on disk" if item.ident else "Unpin"
+            pin = popup.tool("pin", title, lambda: self.edit("pin", item))
+            if not item.ident:
+                pin.add_css_class("pinned")
+            row.append(pin)
+        row.append(popup.tool("delete", "Delete", lambda: self.edit("delete", item)))
+
+    def edit(self, operation, item=None):
+        pins = self.pins.copy()
+        try:
+            if operation == "wipe":
+                subprocess.run(["cliphist", "wipe"], check=True, timeout=3)
+                self.entries.clear()
+            elif operation == "pin" and item.ident:
+                text = decode(item, MAX_TEXT).decode()
+                pins = [text] + [p for p in pins if p != text]
+            else:
+                if not item.ident:
+                    pins.remove(item.text)
+                if operation == "delete":
+                    for entry in self.entries.copy():
+                        # A truncated preview may belong to another entry. Confirm its
+                        # actual contents before deleting a saved favorite from history.
+                        same_pin = (not item.ident and matches_preview(entry, item.text)
+                                    and decode(entry, MAX_TEXT) == item.text.encode())
+                        if entry == item or same_pin:
+                            subprocess.run(["cliphist", "delete"], input=entry.key, check=True, timeout=3)
+                            self.entries.remove(entry)
+            if pins != self.pins:
+                save_pins(PINS, pins)
+                self.pins = pins
+            self.clear.set_sensitive(bool(self.entries))
+            self.refresh()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.status.set_text(str(error))
+
+    def keypress(self, controller, key, *args):
+        if key == Gdk.KEY_Delete and self.items:
+            self.edit("delete", self.items[self.index])
+            return True
+        return super().keypress(controller, key, *args)
+
+    def choose(self, item):
+        popup.copy(decode(item, 32 << 20) if item.ident else item.text.encode())
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("soopr-clipboard", Clipboard, fullscreen=False))

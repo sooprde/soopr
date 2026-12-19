@@ -30,6 +30,7 @@ fi
 # Support running directly out of a built repository (`<repo>/packaging/start-soopr`
 # -> `<repo>/target/release/sooprwm`) in a clean QEMU VM without prior installation.
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+SELF_PATH="${SCRIPT_DIR}/$(basename -- "$0")"
 REPO_RELEASE_DIR="$(CDPATH= cd -- "${SCRIPT_DIR}/.." 2>/dev/null && pwd)/target/release"
 if [ -x "${REPO_RELEASE_DIR}/sooprwm" ]; then
     case ":${PATH}:" in
@@ -49,9 +50,9 @@ else
 fi
 
 # If launched from a bare TTY without an active D-Bus user bus, wrap in `dbus-run-session`
-# so Waybar, Mako, portals, and dconf work reliably out of the box.
+# so Waybar, SwayNC, portals, and dconf work reliably out of the box.
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
-    exec dbus-run-session -- "$0" "$@"
+    exec dbus-run-session -- "${SELF_PATH}" "$@"
 fi
 
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
@@ -72,6 +73,10 @@ elif command -v systemctl >/dev/null 2>&1; then
         QT_QPA_PLATFORM \
         SDL_VIDEODRIVER \
         ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true
+fi
+
+if [ -n "${HOME:-}" ] && [ -d "${HOME}" ]; then
+    cd -- "${HOME}" || true
 fi
 
 exec "${SOOPRWM_BIN}" --backend tty "$@"

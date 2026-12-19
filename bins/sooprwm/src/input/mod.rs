@@ -1040,11 +1040,16 @@ impl State {
 
     /// Exports the compositor session to a child: Wayland socket, IPC socket and, when the lazy
     /// `xwayland-satellite` sockets are bound, `DISPLAY=:<N>` (no process runs until first use).
-    /// Also unblocks `SIGINT`/`SIGTERM`/`SIGCHLD` masked by `calloop::Signals` on the parent thread.
+    /// Also defaults the child's working directory to `$HOME` so terminals and launcher/dock apps
+    /// never start trapped inside a build/repository directory, and unblocks `SIGINT`/`SIGTERM`/`SIGCHLD`
+    /// masked by `calloop::Signals` on the parent thread.
     pub(crate) fn apply_session_env(&self, cmd: &mut Command) {
         cmd.env("WAYLAND_DISPLAY", &self.core.wayland_socket_name)
             .env(SOOPR_SOCKET_ENV, &self.core.ipc.socket_path)
             .stdin(Stdio::null());
+        if let Some(home) = user_home_dir() {
+            cmd.current_dir(home);
+        }
         if let Some(display) = self.core.xwayland_satellite.display_env() {
             cmd.env("DISPLAY", display);
         }
@@ -2578,6 +2583,15 @@ impl VirtualPointerHandler for State {
     }
 }
 
+/// Resolves `$HOME` when set to a non-empty existing directory.
+#[must_use]
+pub(crate) fn user_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2798,5 +2812,44 @@ mod tests {
         })
         .join()
         .map_err(|_| String::from("worker thread panicked"))?
+    }
+
+    #[test]
+    fn spawned_commands_default_working_directory_to_home() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use super::{SERIAL_COUNTER, user_home_dir};
+        use crate::State;
+
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        let home = user_home_dir().ok_or("HOME must be set to an existing directory")?;
+        let canonical_home = std::fs::canonicalize(&home)?;
+
+        let mut cmd = Command::new("sh");
+        state.apply_session_env(&mut cmd);
+        assert_eq!(cmd.get_current_dir(), Some(home.as_path()));
+
+        let out_file = std::env::temp_dir().join(format!(
+            "soopr-spawn-cwd-{}-{}.txt",
+            std::process::id(),
+            u32::from(SERIAL_COUNTER.next_serial())
+        ));
+        let script = format!("pwd -P > '{}'", out_file.display());
+        assert!(state.try_spawn_command(&["sh".into(), "-c".into(), script], false));
+
+        for _ in 0..40 {
+            state.core.reap_children();
+            if state.core.spawned_children.is_empty() && out_file.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let recorded = std::fs::read_to_string(&out_file)?;
+        let _ = std::fs::remove_file(&out_file);
+        assert_eq!(
+            std::path::Path::new(recorded.trim()),
+            canonical_home.as_path()
+        );
+        Ok(())
     }
 }

@@ -21,6 +21,9 @@ import time
 import tomllib
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import soopr_swap as swap
+import soopr_ui as ui
+
 import cairo
 import gi
 
@@ -50,6 +53,7 @@ CATEGORIES = (
     ("Connectivity", "connectivity"),
     ("Security", "security"),
     ("System & Updates", "updates"),
+    ("Swap / Memory", "swap"),
 )
 
 
@@ -131,7 +135,16 @@ def updates(cr):
         cr.rotate(pi)
 
 
-ICON_PATHS = {"appearance": appearance, "display": display, "workspaces": workspaces,
+def memory_icon(cr):
+    rounded_rect(cr, 2, 4, 14, 10, 2)
+    for x in (5, 9, 13):
+        cr.move_to(x, 7)
+        cr.line_to(x, 10)
+        cr.move_to(x, 14)
+        cr.line_to(x, 16)
+
+
+ICON_PATHS = {"swap": memory_icon, "appearance": appearance, "display": display, "workspaces": workspaces,
               "clock": clock, "connectivity": connectivity, "security": security,
               "updates": updates}
 
@@ -165,6 +178,7 @@ window.settings { background: transparent; box-shadow: none; color: @window_fg_c
     font-family: Inter, "Noto Sans", sans-serif; font-size: 13px; }
 .settings .panel { background: @soopr_panel_bg; border: 1px solid @soopr_panel_border;
     border-radius: 18px; }
+.settings.memory .panel { background: mix(@window_bg_color, @soopr_panel_bg, .44); }
 .settings .header { border-bottom: 1px solid @soopr_panel_border; padding: 0 16px 0 22px; }
 .settings .heading { font-weight: 700; font-size: 16px; }
 .settings .sidebar { background: @soopr_card_bg; border-right: 1px solid @soopr_panel_border;
@@ -188,6 +202,14 @@ window.settings { background: transparent; box-shadow: none; color: @window_fg_c
 .settings button.selected { background: @accent_bg_color; color: @accent_fg_color; }
 .settings .presets button { padding: 1px 7px; }
 .settings button.reset { color: @error_color; }
+.settings .swap-info popover > contents, .settings .swap-info popover > arrow {
+    background: mix(@window_bg_color, @soopr_panel_bg, .08);
+}
+.settings .swap-info button { padding: 3px; min-width: 26px; border-radius: 50%; }
+.settings spinbutton, .settings spinbutton text {
+    background: transparent; color: @window_fg_color; box-shadow: none;
+}
+.settings spinbutton { background: @soopr_card_bg; border-radius: 10px; }
 .settings .badge { color: @accent; background: alpha(@accent, .15);
     border-radius: 8px; font-size: 11px; font-weight: 600; padding: 1px 7px; }
 .settings .segments { background: alpha(@window_fg_color, .07); border-radius: 10px; padding: 3px; }
@@ -254,7 +276,7 @@ def run(*args, timeout=8, codes=(0,)):
 
 
 def launch(*args):
-    subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL,
+    subprocess.Popen(args, cwd=Path.home(), start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -765,8 +787,10 @@ def control_icon(close):
 
 class Settings(Gtk.ApplicationWindow):
     def __init__(self, app, tab=None):
+        monitor = Gdk.Display.get_default().get_monitors().get_item(0)
+        width = min(840, monitor.get_geometry().width - 24) if monitor else 840
         super().__init__(application=app, title="Settings", decorated=False, resizable=False,
-                         default_width=840, default_height=560, css_classes=["settings"])
+                         default_width=width, default_height=560, css_classes=["settings"])
         self.closed = False
         self.pending = {}
         self.theme_jobs = 0
@@ -818,7 +842,7 @@ class Settings(Gtk.ApplicationWindow):
         body.append(header)
         main = Gtk.Box(vexpand=True)
         body.append(main)
-        sidebar = column(4, width_request=205, css_classes=["sidebar"])
+        sidebar = column(4, width_request=205 if width >= 840 else 172, css_classes=["sidebar"])
         main.append(sidebar)
         self.nav = []
         for index, (name, icon) in enumerate(CATEGORIES):
@@ -837,7 +861,7 @@ class Settings(Gtk.ApplicationWindow):
         main.append(self.scroll)
         self.read_config()
         self.load_style()
-        self.show_page({"workspaces": 2, "date-time": 3, "security": 5}.get(tab, 0))
+        self.show_page({"workspaces": 2, "date-time": 3, "security": 5, "swap": 7}.get(tab, 0))
         for queue in (self.edits, self.actions, self.reads, self.updates):
             Thread(target=worker, args=(queue,), daemon=queue is not self.edits).start()
 
@@ -926,7 +950,7 @@ class Settings(Gtk.ApplicationWindow):
 """
         if "@define-color accent " not in theme:
             theme += "\n@define-color accent @accent_bg_color;"
-        self.provider.load_from_string(theme + "\n" + CSS)
+        self.provider.load_from_string(ui.FALLBACK + theme + "\n" + CSS)
 
     def message(self, text, error=False):
         self.notice.set_text(text.replace("\n", " "))
@@ -1025,6 +1049,7 @@ class Settings(Gtk.ApplicationWindow):
     def show_page(self, index):
         self.flush_sliders()
         self.index = index
+        (self.add_css_class if index == 7 else self.remove_css_class)("memory")
         for i, item in enumerate(self.nav):
             if i == index:
                 item.add_css_class("selected")
@@ -1035,7 +1060,7 @@ class Settings(Gtk.ApplicationWindow):
         self.scroll.get_vadjustment().set_value(0)
         self.tick_clock = None
         (self.appearance, self.display, self.workspaces, self.date_time, self.connectivity,
-         self.security, self.system)[index]()
+         self.security, self.system, self.swap_page)[index]()
         self.update_clock_timer()
 
     def group(self, title):
@@ -1615,6 +1640,130 @@ class Settings(Gtk.ApplicationWindow):
         self.row("Session", button("Lock Screen Now", lambda: self.submit(
             lambda: lock_screen(self.config))))
 
+    def swap_page(self):
+        page = self.page
+        self.group("Live memory")
+        summary = label("Reading memory…", margin_top=10)
+        state = label("", "detail", margin_top=5, margin_bottom=10, wrap=True)
+        self.card.append(summary)
+        self.card.append(state)
+
+        def refresh():
+            if self.closed or self.page != page:
+                return False
+            if self.is_active() or not self.get_mapped():
+                try:
+                    total, used, size, taken = swap.usage(swap.memory())
+                    paths = swap.devices()
+                    mode = swap.mode(paths, swap.enabled())
+                    summary.set_text(f"{mode}     RAM  {used / 1048576:.1f} / {total / 1048576:.1f} GiB"
+                                     f"     Swap  {taken / 1024:.0f} / {size / 1024:.0f} MiB")
+                    if mode in ("None", "ZRAM", "Conflicting swap devices"):
+                        status = "Unavailable · requires disk swap"
+                    elif "disk" not in Path("/sys/power/state").read_text().split():
+                        status = "Unavailable · kernel lacks disk sleep"
+                    elif Path("/sys/power/resume").read_text().strip() == "0:0":
+                        status = "Check resume device and offset"
+                    elif swap.DISK in paths and Path("/sys/power/resume_offset").read_text().strip() == "0":
+                        status = "Check resume_offset"
+                    elif size - taken < used:
+                        status = "Check free disk swap space"
+                    else:
+                        status = "Resume configured · confirm availability in Power"
+                    pool = ""
+                    if mode == "Zswap + Swapfile":
+                        limit = (swap.ZSWAP / "max_pool_percent").read_text().strip()
+                        pool = f"Pool limit {limit}%     "
+                    state.set_text(pool + "Hibernate   " + status)
+                except (OSError, ValueError) as error:
+                    state.set_text(str(error))
+            return True
+
+        refresh()
+        GLib.timeout_add_seconds(5, refresh)
+        self.group("Swap profile")
+        mode = self.value("swap.mode", "zram")
+        fields = {}
+        note = label("", "detail", wrap=True, max_width_chars=55, selectable=True)
+
+        def select(key):
+            nonlocal mode
+            mode = key
+            for name, spin in fields.items():
+                spin.set_sensitive((name == "zram_size_mb") == (key == "zram"))
+            note.set_text("Compressed RAM only. Hibernate will be unavailable." if key == "zram" else
+                          "Allow enough disk space for Hibernate. Apply to get resume and "
+                          "resume_offset parameters for your bootloader.")
+
+        controls = self.choices({"zram": "ZRAM", "zswap": "Zswap + Disk Swapfile"}, mode, select)
+        info = pointer(Gtk.MenuButton(child=ui.vector("info", 22), valign=Gtk.Align.CENTER,
+                                      css_classes=["swap-info"], tooltip_text="Compare swap modes"))
+        popover = Gtk.Popover(position=Gtk.PositionType.BOTTOM)
+        body = column(7, margin_start=9, margin_end=9, margin_top=8, margin_bottom=8)
+        for name, text in (
+            ("ZRAM", "A fast compressed block device in RAM. No SSD writes or wear from swap. "
+             "Best for everyday responsiveness. No Hibernate."),
+            ("Zswap + Disk Swapfile", "A compressed RAM cache absorbs spikes before writing to "
+             "an SSD swapfile. Supports Hibernate in Power after resume is configured."),
+        ):
+            body.append(label(name, "section"))
+            body.append(label(text, wrap=True, max_width_chars=38))
+        popover.set_child(body)
+        info.set_popover(popover)
+        controls.append(info)
+        self.row("Mode", controls)
+        titles = ("ZRAM size (MiB)", "Zswap pool limit (%)", "Disk swapfile (MiB)")
+        for title, (key, (low, high, default)) in zip(titles, swap.LIMITS.items()):
+            spin = Gtk.SpinButton.new_with_range(low, high, 1 if high < 100 else 128)
+            spin.set_value(self.value("swap." + key, default))
+            spin.set_valign(Gtk.Align.CENTER)
+            spin.set_numeric(True)
+            fields[key] = spin
+            self.row(title, spin)
+        select(mode)
+
+        def apply():
+            args = [mode, *(str(spin.get_value_as_int()) for spin in fields.values())]
+            try:
+                swap.validate(args)
+                swap.guard(swap.memory())
+            except (ValueError, OSError) as error:
+                self.message(str(error), True)
+                note.set_text(str(error))
+                return
+
+            def change():
+                result = run("/usr/bin/pkexec", "/usr/lib/soopr/soopr-swap-helper", *args, timeout=None)
+                try:
+                    run("sooprctl", "config", "swap", *args)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    raise RuntimeError(f"System changed but saving preferences failed. {error} {result}") from error
+                return result
+
+            def finished(result):
+                self.read_config()
+                refresh()
+                self.message("Swap profile applied")
+                note.set_text(result)
+                apply_button.set_label("Done")
+                apply_button.disconnect(handler)
+                apply_button.connect("clicked", lambda *_: self.close())
+                for spin in fields.values():
+                    spin.set_sensitive(False)
+                controls.set_sensitive(False)
+
+            self.message("Authorizing swap change…")
+            self.submit(change, finished, control=page,
+                        on_error=lambda: note.set_text(self.notice.get_text()))
+
+        footer = Gtk.Box(spacing=12)
+        note.set_hexpand(True)
+        footer.append(note)
+        apply_button = ui.button(label="Apply", valign=Gtk.Align.CENTER, css_classes=["selected"])
+        handler = apply_button.connect("clicked", lambda *_: apply())
+        footer.append(apply_button)
+        page.append(footer)
+
     def system(self):
         self.group("About this system")
         fields = []
@@ -1858,7 +2007,7 @@ def test_workspace_page():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tab", choices=["date-time", "workspaces", "security"])
+    parser.add_argument("--tab", choices=["date-time", "workspaces", "security", "swap"])
     args = parser.parse_args()
     GLib.set_prgname(APP_ID)
     try:

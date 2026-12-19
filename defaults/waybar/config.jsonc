@@ -23,6 +23,7 @@
         "custom/ws-mode",
         "custom/control-center",
         "clock",
+        "custom/network",
         "custom/caffeine",
         "custom/battery",
         "custom/power"
@@ -101,6 +102,14 @@
         "tooltip": true,
         "tooltip-format": "{:%A, %d %B %Y\n%I:%M:%S %p}",
         "on-click": "soopr-clock"
+    },
+    "custom/network": {
+        "exec": "exec sooprctl network --waybar",
+        "return-type": "json",
+        "restart-interval": 30,
+        "exec-on-event": false,
+        "on-click": "soopr-quick-settings --expand wifi",
+        "on-click-right": "soopr-quick-settings"
     },
     "custom/caffeine": {
         "exec": "sooprctl caffeine status --waybar",

@@ -197,7 +197,14 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     let resolved_backend = resolve_backend_choice(cli.backend, has_wayland_env, has_x11_env);
 
     let explicit_custom_config = cli.config.is_some();
-    let config_path = cli.config.unwrap_or_else(default_config_path);
+    let raw_config_path = cli.config.unwrap_or_else(default_config_path);
+    let config_path = if raw_config_path.is_absolute() {
+        raw_config_path
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw_config_path)
+    } else {
+        raw_config_path
+    };
     if !explicit_custom_config && !config_path.exists() {
         match bootstrap_for_config_path(&config_path, BootstrapOptions::default()) {
             Ok(report) => {
@@ -239,6 +246,16 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             ValidatedConfig::default()
         }
     };
+
+    if let Some(home) = input::user_home_dir()
+        && let Err(err) = std::env::set_current_dir(&home)
+    {
+        tracing::warn!(
+            home = %home.display(),
+            error = %err,
+            "Could not switch compositor working directory to $HOME"
+        );
+    }
 
     let mut event_loop: EventLoop<'static, State> =
         EventLoop::try_new().map_err(|err| format!("failed to create calloop EventLoop: {err}"))?;

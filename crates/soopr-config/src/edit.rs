@@ -308,3 +308,44 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod swap_tests {
+    #[test]
+    fn atomic_swap_preferences_preserve_comments_and_reject_invalid_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("soopr-swap-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            "# mine\n[swap]\nmode = 'zram' # mode\n[custom]\nflag = true\n",
+        )?;
+        let config = super::persist_dotted_keys_atomic(
+            &path,
+            &[
+                ("swap.mode", "'zswap'"),
+                ("swap.zram_size_mb", "2048"),
+                ("swap.zswap_max_pool_percent", "30"),
+                ("swap.swapfile_size_mb", "16384"),
+            ],
+        )?;
+        assert_eq!(config.config.swap.swapfile_size_mb, 16384);
+        let saved = std::fs::read_to_string(&path)?;
+        assert!(
+            saved.contains("# mine")
+                && saved.contains("# mode")
+                && saved.contains("[custom]\nflag = true")
+        );
+        for invalid in [
+            ("swap.mode", "'both'"),
+            ("swap.zswap_max_pool_percent", "101"),
+        ] {
+            assert!(
+                super::persist_dotted_keys_atomic(&path, &[("swap.zram_size_mb", "512"), invalid])
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&path)?, saved);
+        }
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+}

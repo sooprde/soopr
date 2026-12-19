@@ -62,6 +62,27 @@ fn is_top_right_popup(app_id: &str) -> bool {
     matches!(app_id, "soopr-power" | "soopr-quick-settings")
 }
 
+fn is_search_panel(app_id: &str) -> bool {
+    matches!(app_id, "soopr-spotlight" | "soopr-clipboard")
+}
+
+fn search_panel_rect(area: LogicalRect, size: (f64, f64), dock_top: Option<f64>) -> LogicalRect {
+    let width = size.0.min(area.width);
+    let bottom = dock_top.map_or(area.y + area.height, |top| top - 10.);
+    let height = size.1.min((bottom - area.y).max(1.));
+    let y = if dock_top.is_some() {
+        bottom - height
+    } else {
+        area.y + (area.height - height) * 0.62
+    };
+    LogicalRect::new(
+        area.x + (area.width - width) * 0.5,
+        y.max(area.y),
+        width,
+        height,
+    )
+}
+
 fn dialog_constraints(constraints: SizeConstraints) -> bool {
     matches!(constraints.min_size, Some((w,h)) if w > 0.0 && h > 0.0)
         && constraints.min_size == constraints.max_size
@@ -74,7 +95,7 @@ fn classify_tier(
     dialog: bool,
     constraints: SizeConstraints,
 ) -> WindowTier {
-    if dialog || dialog_constraints(constraints) {
+    if dialog || is_search_panel(app_id) || dialog_constraints(constraints) {
         return WindowTier::Popup;
     }
     if let Some(tier) = rules
@@ -1030,10 +1051,10 @@ impl State {
                     self.core.ipc.mark_workspaces_dirty();
                     self.notify_window_capture_damage(win_id);
                     self.sync_layout_and_focus();
-                } else if is_top_right_popup(&app_id)
+                } else if (is_top_right_popup(&app_id) || is_search_panel(&app_id))
                     && let Some((width, height)) = constraints.min_size
                     && self.core.windows.get(win_id).is_some_and(|win| {
-                        win.top_anchor.is_some()
+                        (win.top_anchor.is_some() || is_search_panel(&app_id))
                             && (win.render_rect.width, win.render_rect.height) != (width, height)
                     })
                 {
@@ -1101,7 +1122,10 @@ impl State {
                         self.core
                             .layout
                             .predict_fullscreen_configure_size(target_ws)
-                    } else if app_id == "soopr-minimized-dock" || is_top_right_popup(&app_id) {
+                    } else if app_id == "soopr-minimized-dock"
+                        || is_top_right_popup(&app_id)
+                        || is_search_panel(&app_id)
+                    {
                         (0, 0)
                     } else {
                         match initial_mode {
@@ -1335,6 +1359,25 @@ impl State {
             {
                 if win.is_overlay() {
                     item.render_rect = mon.logical_rect;
+                    anchored = true;
+                } else if is_search_panel(&win.app_id) {
+                    let area = self
+                        .core
+                        .outputs
+                        .get(out_id)
+                        .map_or(mon.logical_rect, |rt| popup_area(&rt.output));
+                    let size = read_size_constraints(&win.toplevel)
+                        .min_size
+                        .filter(|(w, h)| *w > 0. && *h > 0.)
+                        .unwrap_or((item.render_rect.width, item.render_rect.height));
+                    let dock_top = self
+                        .core
+                        .dock
+                        .frame
+                        .as_ref()
+                        .filter(|_| self.core.dock.output == Some(out_id))
+                        .map(|frame| frame.glass_bounds().y);
+                    item.render_rect = search_panel_rect(area, size, dock_top);
                     anchored = true;
                 } else if let Some((anchor, x)) = win.top_anchor {
                     let area = self
@@ -1811,6 +1854,18 @@ type DecorationGlobalMarker = XdgDecorationState;
 #[cfg(test)]
 mod placement_tests {
     use super::{LogicalRect, WindowAnchor, top_popup_rect};
+
+    #[test]
+    fn search_expands_upward_above_dock_or_centers_lower() {
+        let area = LogicalRect::new(100., 40., 1000., 700.);
+        for height in [120., 400.] {
+            let rect = super::search_panel_rect(area, (500., height), Some(650.));
+            assert_eq!(rect.x, 350.);
+            assert_eq!(rect.y + height, 640.);
+        }
+        let rect = super::search_panel_rect(area, (500., 200.), None);
+        assert_eq!(rect.y, 350.);
+    }
 
     #[test]
     fn resize_enforces_updated_client_minimum_with_ssd_inset() {

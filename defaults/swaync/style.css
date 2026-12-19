@@ -1,4 +1,21 @@
 /* Default soopr macOS-style Control Center — imports live semantic tokens from sooprtheme */
+@define-color cc_panel_bg rgba(24, 24, 37, 0.72);
+@define-color cc_card_bg rgba(245, 246, 250, 0.10);
+@define-color cc_panel_border rgba(245, 246, 250, 0.20);
+@define-color cc_card_border rgba(245, 246, 250, 0.18);
+@define-color cc_card_hover rgba(245, 246, 250, 0.14);
+@define-color cc_slider_trough rgba(245, 246, 250, 0.16);
+@define-color cc_slider_fill #89b4fa;
+@define-color cc_slider_knob #ffffff;
+@define-color cc_fg #f5f6fa;
+@define-color cc_fg_secondary #cdd6f4;
+@define-color cc_fg_muted #a6adc8;
+@define-color cc_accent #89b4fa;
+@define-color cc_accent_hover #9cc2ff;
+@define-color cc_accent_fg #11111b;
+@define-color cc_urgent #f38ba8;
+@define-color cc_shadow rgba(0, 0, 0, 0.36);
+
 @import url("../../.cache/soopr/theme/swaync.css");
 
 * {
@@ -256,7 +273,17 @@ tooltip label {
 .notification-row {
     background: transparent;
     outline: none;
-    margin: 3px 4px;
+    margin: 4px;
+}
+
+.floating-notifications .notification-row,
+.floating-notifications.background .notification-row {
+    margin: 8px 10px 0 6px;
+}
+
+.floating-notifications .notification-row:last-child,
+.floating-notifications.background .notification-row:last-child {
+    margin-bottom: 10px;
 }
 
 .notification-row:focus,
@@ -274,13 +301,19 @@ tooltip label {
     color: @cc_fg;
     border: 1px solid @cc_card_border;
     border-radius: 16px;
-    padding: 8px;
+    padding: 10px 12px;
 }
 
 .floating-notifications .notification-row .notification-background .notification {
     background-color: @cc_panel_bg;
-    border-color: @cc_panel_border;
-    box-shadow: 0 8px 24px @cc_shadow;
+    border: 1px solid @cc_panel_border;
+    border-radius: 16px;
+    box-shadow: none;
+}
+
+.notification-group.collapsed .notification-row:not(:last-child) .notification-action,
+.notification-group.collapsed .notification-row:not(:last-child) .notification-default-action {
+    opacity: 0;
 }
 
 .notification-row .notification-background .notification.critical {
@@ -300,18 +333,24 @@ tooltip label {
     background-color: @cc_card_hover;
 }
 
-.notification-content .summary {
+.notification-content .summary,
+.notification-row .notification-background .notification .notification-default-action .notification-content .text-box .summary {
     color: @cc_fg;
     font-weight: 700;
+    font-size: 13px;
 }
 
-.notification-content .body {
+.notification-content .body,
+.notification-row .notification-background .notification .notification-default-action .notification-content .text-box .body {
     color: @cc_fg_secondary;
+    font-size: 12px;
 }
 
-.notification-content .time {
+.notification-content .time,
+.notification-row .notification-background .notification .notification-default-action .notification-content .text-box .time {
     color: @cc_fg_muted;
     font-size: 11px;
+    font-weight: 500;
 }
 
 .notification-content .image {

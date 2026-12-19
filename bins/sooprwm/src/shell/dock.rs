@@ -55,6 +55,10 @@ pub fn apps<'a>(cfg: &DockConfig, windows: impl Iterator<Item = (&'a str, Target
         });
     }
     for (name, target) in windows {
+        // A transient search panel must not shift its own dock trigger.
+        if matches!(name, "soopr-spotlight" | "soopr-clipboard") {
+            continue;
+        }
         let mut id = key(name);
         if !entries.contains_key(&id) {
             if let Some((_, short)) = id.rsplit_once('.')
@@ -167,6 +171,10 @@ const DIVIDER: f64 = 16.;
 const PAD: f64 = 12.;
 const HEIGHT: f64 = 64.;
 const GAP: f64 = 10.;
+pub const CAPSULE_RADIUS: f64 = 20.;
+const SHADOW_PAD_X: f64 = 12.;
+const SHADOW_PAD_TOP: f64 = 10.;
+const SHADOW_PAD_BOTTOM: f64 = 10.;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Icon {
@@ -212,6 +220,12 @@ pub struct Frame {
     pub highlight: Option<f64>,
     pub search_hover: bool,
     pub menu: Option<Menu>,
+    /// Subtle vertical breathing expansion of the glass capsule synchronized with hover springs.
+    pub lift: f64,
+    /// Peak upward liquid dome swell above `body.y - lift` (`0.0` at rest or in `power_saver`).
+    pub swell: f64,
+    /// `(center_x, spring_zoom)` contributions shaping the continuous top glass contour.
+    pub domes: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -223,6 +237,61 @@ pub enum Hit {
 }
 
 impl Frame {
+    /// Smooth upward liquid-glass bulge height (`>= 0.0`) above `body.y - lift` at logical `x`.
+    /// Vanishes with zero slope at the capsule's rounded endcaps (`body.x + r` and
+    /// `body.x + body.width - r`) so the curved top meniscus joins both endcap arcs tangentially.
+    #[must_use]
+    pub fn bulge_at(&self, x: f64) -> f64 {
+        if self.domes.is_empty() {
+            return 0.;
+        }
+        let r = CAPSULE_RADIUS
+            .min(self.body.width / 2.)
+            .min((self.body.height + self.lift) / 2.);
+        let inner_left = self.body.x + r;
+        let inner_right = self.body.x + self.body.width - r;
+        if inner_right <= inner_left || x <= inner_left || x >= inner_right {
+            return 0.;
+        }
+        let edge_dist = (x - inner_left).min(inner_right - x);
+        let t = (edge_dist / 14.).clamp(0., 1.);
+        let taper = t * t * (3. - 2. * t);
+        let blended = self
+            .domes
+            .iter()
+            .map(|&(cx, zoom)| {
+                let dx = x - cx;
+                (zoom * 0.80) * (-dx * dx / 2900.).exp()
+            })
+            .fold(0.0_f64, |acc, v| (acc * acc + v * v).sqrt());
+        blended * taper
+    }
+
+    /// Logical Y coordinate of the top frosted-glass contour at `x`.
+    #[must_use]
+    pub fn contour_y(&self, x: f64) -> f64 {
+        self.body.y - self.lift - self.bulge_at(x)
+    }
+
+    /// Padded logical raster bounds enclosing the breathing capsule, fluid hover dome, and drop shadow.
+    #[must_use]
+    pub fn glass_bounds(&self) -> Rect {
+        let top_extra = (self.lift + self.swell).ceil() + SHADOW_PAD_TOP;
+        Rect::new(
+            self.body.x - SHADOW_PAD_X,
+            self.body.y - top_extra,
+            self.body.width + SHADOW_PAD_X * 2.,
+            self.body.height + top_extra + SHADOW_PAD_BOTTOM,
+        )
+    }
+
+    fn contains_contour_point(&self, x: f64, y: f64) -> bool {
+        x >= self.body.x
+            && x < self.body.x + self.body.width
+            && y >= self.contour_y(x)
+            && y < self.body.y + self.body.height
+    }
+
     fn hit(&self, x: f64, y: f64) -> Option<Hit> {
         if let Some(menu) = &self.menu
             && menu.rect.contains_point(x, y)
@@ -239,7 +308,7 @@ impl Frame {
             .iter()
             .find(|icon| icon.slot.contains_point(x, y) || icon.rect.contains_point(x, y))
             .map(|icon| Hit::App(icon.app.clone()))
-            .or_else(|| self.body.contains_point(x, y).then_some(Hit::Background))
+            .or_else(|| self.contains_contour_point(x, y).then_some(Hit::Background))
     }
 }
 
@@ -355,7 +424,7 @@ impl Dock {
         );
         let hidden = should_hide(cfg, mode, zone, windows);
         let in_lane = area.contains_point(px, py)
-            && py >= zone.y - 28.
+            && py >= zone.y - 32.
             && (px - center).abs() <= self.width.x.max(natural) / 2. + 18.;
         let edge = area.contains_point(px, py) && py >= bottom - 2.;
         self.revealed = edge || (in_lane && self.revealed) || self.menu.is_some();
@@ -379,7 +448,7 @@ impl Dock {
             .last
             .replace(now)
             .map_or(0., |last| now.saturating_sub(last).as_secs_f64());
-        let hover = in_lane && self.menu.is_none() && show && py >= zone.y - 14.;
+        let hover = in_lane && self.menu.is_none() && show && py >= zone.y - 24.;
         let amplitude = match level {
             LiquidLevel::Full => 23.,
             LiquidLevel::Subtle => 8.,
@@ -419,14 +488,33 @@ impl Dock {
             body_width,
             HEIGHT,
         );
+        let peak_zoom = if level == LiquidLevel::Off {
+            0.
+        } else {
+            widths
+                .iter()
+                .map(|w| (w - SLOT).max(0.) * scale)
+                .fold(0.0_f64, f64::max)
+        };
+        let lift = if level == LiquidLevel::Off {
+            0.
+        } else {
+            (peak_zoom * 0.24).min(6.)
+        };
         let mut frame = Frame {
             body,
-            highlight: (hover && level == LiquidLevel::Full).then_some(px.round()),
+            highlight: (hover && level != LiquidLevel::Off).then_some(px.round()),
+            lift,
             ..Frame::default()
         };
         let mut x = center - content * scale / 2. + PAD * scale;
         if cfg.search_pill {
-            let r = Rect::new(x.round(), body.y + 14., (SEARCH * scale).round(), 36.);
+            let r = Rect::new(
+                x.round(),
+                (body.y + 14. - lift * 0.35).round(),
+                (SEARCH * scale).round(),
+                36.,
+            );
             frame.search = Some(r);
             frame.search_hover = r.contains_point(px, py);
             if !apps.is_empty() {
@@ -442,6 +530,10 @@ impl Dock {
                 x += DIVIDER * scale;
             }
             let slot = Rect::new(x, body.y, width * scale, HEIGHT);
+            let zoom_scaled = (width - SLOT).max(0.) * scale;
+            if level != LiquidLevel::Off && zoom_scaled > 0.05 {
+                frame.domes.push((slot.center().0, zoom_scaled));
+            }
             let side = ((width - 12.) * scale).round().max(1.);
             let rect = Rect::new(
                 (slot.center().0 - side / 2.).round(),
@@ -464,6 +556,13 @@ impl Dock {
             }
             frame.icons.push(Icon { app, rect, slot });
             x += width * scale;
+        }
+        if !frame.domes.is_empty() {
+            frame.swell = frame
+                .domes
+                .iter()
+                .map(|&(cx, _)| frame.bulge_at(cx))
+                .fold(0.0_f64, f64::max);
         }
         self.frame = Some(frame);
         moving
@@ -715,6 +814,76 @@ mod tests {
             dock.frame.ok_or("no frame")?.body.width,
             initial.body.width - SLOT
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fluid_capsule_contour_wraps_magnified_icons_and_degrades_in_power_saver()
+    -> Result<(), String> {
+        let cfg = DockConfig::default();
+        let mut dock = Dock::default();
+        dock.update(
+            scene(&cfg),
+            apps(&cfg, std::iter::empty()),
+            std::iter::empty(),
+        );
+        let initial = dock.frame.clone().ok_or("missing initial frame")?;
+        assert_eq!((initial.lift, initial.swell), (0., 0.));
+        assert_eq!(initial.contour_y(initial.body.center().0), initial.body.y);
+
+        // Hover across both the first and last pinned icons and verify the curved liquid
+        // meniscus rises cleanly above every magnified icon's top border.
+        for idx in [0_usize, initial.icons.len().saturating_sub(1)] {
+            let target_center = initial.icons.get(idx).ok_or("missing icon")?.rect.center();
+            for step in 1..=90 {
+                let view = Scene {
+                    pointer: target_center,
+                    animate: true,
+                    level: LiquidLevel::Full,
+                    now: Duration::from_millis(step * 16 + (idx as u64) * 2000),
+                    ..scene(&cfg)
+                };
+                dock.update(view, apps(&cfg, std::iter::empty()), std::iter::empty());
+            }
+            let hovered = dock.frame.as_ref().ok_or("missing hovered frame")?;
+            assert!(hovered.lift > 0. && hovered.swell > 10.);
+            let bounds = hovered.glass_bounds();
+            for icon in &hovered.icons {
+                let cx = icon.rect.center().0;
+                assert!(
+                    hovered.contour_y(cx) < icon.rect.y - 3.,
+                    "glass contour ({}) must wrap above icon top ({})",
+                    hovered.contour_y(cx),
+                    icon.rect.y
+                );
+                assert!(bounds.y <= hovered.contour_y(cx));
+                assert!(
+                    bounds.x <= icon.rect.x
+                        && icon.rect.x + icon.rect.width <= bounds.x + bounds.width
+                );
+            }
+        }
+
+        // Power-saver (`LiquidLevel::Off`) disables fluid swell/lift completely.
+        let saver_center = initial.icons.first().ok_or("missing first")?.rect.center();
+        let mut saver_dock = Dock::default();
+        for t_ms in [0_u64, 120_u64] {
+            saver_dock.update(
+                Scene {
+                    pointer: saver_center,
+                    animate: true,
+                    level: LiquidLevel::Off,
+                    now: Duration::from_millis(t_ms),
+                    ..scene(&cfg)
+                },
+                apps(&cfg, std::iter::empty()),
+                std::iter::empty(),
+            );
+        }
+        let saver_frame = saver_dock.frame.as_ref().ok_or("missing saver frame")?;
+        assert_eq!((saver_frame.lift, saver_frame.swell), (0., 0.));
+        assert!(saver_frame.domes.is_empty());
+        assert!(saver_frame.highlight.is_none());
         Ok(())
     }
 }

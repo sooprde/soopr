@@ -3,7 +3,11 @@ import fcntl
 import math
 import os
 from pathlib import Path
+import re
+import shlex
 import signal
+import subprocess
+import tomllib
 
 import cairo
 import gi
@@ -101,6 +105,33 @@ def desktop_apps(directories=None):
                 yield ident, app
 
 
+def terminal_command(file):
+    try:
+        data = tomllib.loads(file.read_text())
+        general = data.get("general", {})
+        value = general.get("terminal", data.get("terminal")) if isinstance(general, dict) else None
+        args = [value] if isinstance(value, str) else value
+        if (isinstance(args, list) and args and all(isinstance(a, str) and "\0" not in a for a in args)
+                and args[0].strip()):
+            return args
+    except (OSError, ValueError):
+        pass
+    return ["kitty"]
+
+
+def launch_terminal(app, config):
+    # Split before expanding codes, so quoted arguments stay intact. Never invoke a shell.
+    argv = []
+    for arg in shlex.split(app.get_string("Exec") or ""):
+        cleaned = re.sub(r"%[fFuUick%]", lambda m: "%" if m[0] == "%%" else "", arg)
+        if cleaned or not arg:
+            argv.append(cleaned)
+    if not argv or not argv[0]:
+        raise ValueError("Missing application command")
+    subprocess.Popen([*terminal_command(config), "-e", *argv],
+                     cwd=app.get_string("Path") or str(Path.home()), start_new_session=True)
+
+
 def aliases(ident, app):
     for key in (ident, app.get_startup_wm_class(), app.get_executable(), app.get_display_name()):
         if key:
@@ -172,6 +203,22 @@ def draw_symbol(cr, key, rgb):
     elif key == "add":
         line(5, 12, (19, 12))
         line(12, 5, (12, 19))
+    elif key == "info":
+        circle(12, 12, 9)
+        line(12, 11, (12, 16))
+        circle(12, 7.5, .45)
+    elif key == "delete":
+        line(5, 6, (19, 6))
+        line(9, 5, (10, 3), (14, 3), (15, 5))
+        line(6, 7, (7, 20), (17, 20), (18, 7))
+        for x in (10, 14):
+            line(x, 10, (x, 16))
+    elif key == "clipboard":
+        line(8, 5, (5, 5), (5, 21), (19, 21), (19, 5), (16, 5))
+        cr.rectangle(8, 3, 8, 4)
+        cr.stroke()
+        line(9, 12, (15, 12))
+        line(9, 16, (13, 16))
     elif key == "pin":
         line(8, 3, (16, 3), (15, 10), (19, 14), (5, 14), (9, 10), (8, 3))
         line(12, 14, (12, 21))
@@ -180,6 +227,19 @@ def draw_symbol(cr, key, rgb):
         line(15, 15, (21, 21))
     elif key == "folder":
         line(2, 6, (9, 6), (11, 9), (22, 9), (22, 20), (2, 20), (2, 6))
+    elif key == "Wifi":
+        for radius, spread in ((14, 0.78), (9.5, 0.75), (5.2, 0.72)):
+            circle(12, 18.5, radius, -math.pi / 2 - spread, -math.pi / 2 + spread)
+        circle(12, 18.8, 1.2)
+    elif key == "Bluetooth":
+        line(7, 7, (17, 17), (12, 21.5), (12, 2.5), (17, 7), (7, 17))
+    elif key == "Hotspot":
+        circle(9.5, 12, 5.2, 0.55, math.tau - 0.55)
+        circle(14.5, 12, 5.2, math.pi + 0.55, math.pi + math.tau - 0.55)
+    elif key == "ChevronDown":
+        line(6, 9.5, (12, 15.5), (18, 9.5))
+    elif key == "ChevronUp":
+        line(6, 15, (12, 9), (18, 15))
     else:
         cr.rectangle(3, 4, 18, 16)
         cr.stroke()

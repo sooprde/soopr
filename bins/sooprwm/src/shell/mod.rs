@@ -104,7 +104,7 @@ impl State {
             && let Some(mon) = self.core.layout.monitors.get(&active)
         {
             let area = mon.logical_rect;
-            let near = |px, py| area.contains_point(px, py) && py >= area.y + area.height - 105.;
+            let near = |px, py| area.contains_point(px, py) && py >= area.y + area.height - 120.;
             if self.core.dock.menu.is_some() || near(x, y) || near(old.x, old.y) {
                 self.schedule_output_redraw(active);
             }

@@ -49,8 +49,12 @@ const COMPANION_DEFAULTS: &[(&str, &str)] = &[
 pub struct BootstrapOptions {
     /// Replace soopr.toml and, when included, Waybar, SwayNC and GTK defaults.
     pub force_soopr_toml: bool,
+    /// Safely refresh managed defaults (`soopr.toml`, Waybar, SwayNC, GTK, Hyprlock), creating
+    /// timestamped `.bak.<YYYYMMDD-HHMMSS>` backups of any modified existing files and preserving
+    /// custom `[swap]`, `[[output]]` and `include` blocks from an existing `soopr.toml`.
+    pub update_configs: bool,
     /// Also seed companion Wayland app configs (`waybar`, `swaync`, `kitty`, `fuzzel`, `hypridle`, `hyprlock`)
-    /// preserving existing files unless covered by `force_soopr_toml`.
+    /// preserving existing files unless covered by `force_soopr_toml` or `update_configs`.
     pub include_companions: bool,
 }
 
@@ -58,16 +62,18 @@ impl Default for BootstrapOptions {
     fn default() -> Self {
         Self {
             force_soopr_toml: false,
+            update_configs: false,
             include_companions: true,
         }
     }
 }
 
-/// Summary of files created or preserved during configuration bootstrap.
+/// Summary of files created, backed up, or preserved during configuration bootstrap.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BootstrapReport {
     pub defaults_source_dir: Option<PathBuf>,
     pub created_files: Vec<PathBuf>,
+    pub backed_up_files: Vec<PathBuf>,
     pub skipped_existing: Vec<PathBuf>,
     pub theme_cache_rendered: bool,
 }
@@ -78,19 +84,18 @@ pub struct BootstrapReport {
 /// case embedded `include_str!` defaults are used seamlessly.
 #[must_use]
 pub fn resolve_defaults_dir() -> Option<PathBuf> {
-    let mut candidates = Vec::with_capacity(5);
+    let mut candidates = Vec::with_capacity(8);
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        // `<repo>/target/{release,debug}/<bin>` -> `<repo>/defaults`
-        if let Some(repo_root) = exe_dir.parent().and_then(Path::parent) {
-            candidates.push(repo_root.join("defaults"));
-        }
         // `<prefix>/bin/<bin>` -> `<prefix>/share/soopr/defaults`
         if let Some(prefix_root) = exe_dir.parent() {
             candidates.push(prefix_root.join("share").join("soopr").join("defaults"));
         }
-        candidates.push(exe_dir.join("defaults"));
+        // `<repo>/target/{release,debug}[/deps|/build/...]/<bin>` -> `<repo>/defaults`
+        for ancestor in exe_dir.ancestors().take(7) {
+            candidates.push(ancestor.join("defaults"));
+        }
     }
     candidates.push(PathBuf::from("/usr/local/share/soopr/defaults"));
     candidates.push(PathBuf::from("/usr/share/soopr/defaults"));
@@ -228,6 +233,115 @@ fn adapt_swaync_backlight_device(bytes: Vec<u8>, detected: Option<&str>) -> Vec<
     }
 }
 
+fn backup_timestamp_suffix() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_u64, |d| d.as_secs());
+    let days = (secs / 86_400) as i64 + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let doe = (days - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    format!("{year:04}{month:02}{day:02}-{hour:02}{min:02}{sec:02}")
+}
+
+fn backup_file_if_changed(
+    dest: &Path,
+    new_bytes: &[u8],
+    suffix: &str,
+) -> Result<Option<PathBuf>, ConfigError> {
+    let Ok(existing) = fs::read(dest) else {
+        return Ok(None);
+    };
+    if existing == new_bytes {
+        return Ok(None);
+    }
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let mut bak = dest.with_file_name(format!("{fname}.bak.{suffix}"));
+    if bak.exists() {
+        let seq = BOOTSTRAP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        bak = dest.with_file_name(format!("{fname}.bak.{suffix}.{seq}"));
+    }
+    write_file_atomic(&bak, &existing)?;
+    Ok(Some(bak))
+}
+
+/// Carries forward user `[swap]` and `[[output]]` blocks and top-level `include` entries from an older
+/// `soopr.toml` onto the fresh default template when `--update-configs` is requested.
+fn merge_preserved_user_sections(default_bytes: Vec<u8>, existing_path: &Path) -> Vec<u8> {
+    let Ok(old_raw) = fs::read_to_string(existing_path) else {
+        return default_bytes;
+    };
+    let Ok(default_raw) = String::from_utf8(default_bytes.clone()) else {
+        return default_bytes;
+    };
+    let (Ok(old_doc), Ok(mut default_doc)) = (
+        old_raw.parse::<toml_edit::DocumentMut>(),
+        default_raw.parse::<toml_edit::DocumentMut>(),
+    ) else {
+        return default_bytes;
+    };
+    let mut prefix_doc = toml_edit::DocumentMut::new();
+    if let Some(inc) = old_doc.get("include")
+        && default_doc.get("include").is_none()
+    {
+        prefix_doc.insert("include", inc.clone());
+    }
+    let mut suffix_doc = toml_edit::DocumentMut::new();
+    if let Some(outputs) = old_doc.get("output")
+        && default_doc.get("output").is_none()
+    {
+        suffix_doc.insert("output", outputs.clone());
+    }
+    let default_raw = if let Some(swap) = old_doc.get("swap") {
+        let mut swap = swap.clone();
+        if let Some(table) = swap.as_table_mut() {
+            table.set_position(
+                default_doc
+                    .get("swap")
+                    .and_then(|item| item.as_table())
+                    .and_then(|t| t.position()),
+            );
+        }
+        default_doc.insert("swap", swap);
+        default_doc.to_string()
+    } else if prefix_doc.is_empty() && suffix_doc.is_empty() {
+        return default_bytes;
+    } else {
+        default_raw
+    };
+    let mut parts = Vec::with_capacity(3);
+    let p_str = prefix_doc.to_string();
+    if !p_str.trim().is_empty() {
+        parts.push(p_str.trim().to_owned());
+    }
+    parts.push(default_raw.trim().to_owned());
+    let s_str = suffix_doc.to_string();
+    if !s_str.trim().is_empty() {
+        parts.push(s_str.trim().to_owned());
+    }
+    let candidate = format!("{}\n", parts.join("\n\n"));
+    if crate::parse_and_validate_str(&candidate, existing_path).is_ok() {
+        candidate.into_bytes()
+    } else {
+        default_bytes
+    }
+}
+
 /// Bootstraps `soopr/soopr.toml` (plus `soopr/themes/`, `soopr/templates/`, and missing companion
 /// configs when requested) inside `xdg_config_root`.
 pub fn bootstrap_user_config_dir(
@@ -239,6 +353,8 @@ pub fn bootstrap_user_config_dir(
         defaults_source_dir: defaults_source_dir.clone(),
         ..BootstrapReport::default()
     };
+    let bak_suffix = backup_timestamp_suffix();
+    let replace_managed = opts.force_soopr_toml || opts.update_configs;
 
     let soopr_dir = xdg_config_root.join("soopr");
     for sub in [
@@ -253,32 +369,43 @@ pub fn bootstrap_user_config_dir(
     }
 
     let main_toml = soopr_dir.join("soopr.toml");
-    if main_toml.exists() && !opts.force_soopr_toml {
+    if main_toml.exists() && !replace_managed {
         report.skipped_existing.push(main_toml);
     } else {
-        let bytes = read_default_asset(
+        let mut bytes = read_default_asset(
             defaults_source_dir.as_deref(),
             "soopr.toml",
             DEFAULT_SOOPR_TOML,
         );
-        write_file_atomic(&main_toml, &bytes)?;
-        report.created_files.push(main_toml);
+        if opts.update_configs && main_toml.exists() {
+            bytes = merge_preserved_user_sections(bytes, &main_toml);
+            if let Some(bak) = backup_file_if_changed(&main_toml, &bytes, &bak_suffix)? {
+                report.backed_up_files.push(bak);
+                write_file_atomic(&main_toml, &bytes)?;
+                report.created_files.push(main_toml);
+            } else {
+                report.skipped_existing.push(main_toml);
+            }
+        } else {
+            write_file_atomic(&main_toml, &bytes)?;
+            report.created_files.push(main_toml);
+        }
     }
 
     if opts.include_companions {
         for &(rel_path, embedded_src) in COMPANION_DEFAULTS {
             let dest = xdg_config_root.join(rel_path);
-            let overwrite = opts.force_soopr_toml
-                && matches!(
-                    rel_path,
-                    "waybar/config.jsonc"
-                        | "waybar/style.css"
-                        | "swaync/config.json"
-                        | "swaync/style.css"
-                        | "gtk-3.0/gtk.css"
-                        | "gtk-4.0/gtk.css"
-                        | "hypr/hyprlock.conf"
-                );
+            let managed = matches!(
+                rel_path,
+                "waybar/config.jsonc"
+                    | "waybar/style.css"
+                    | "swaync/config.json"
+                    | "swaync/style.css"
+                    | "gtk-3.0/gtk.css"
+                    | "gtk-4.0/gtk.css"
+                    | "hypr/hyprlock.conf"
+            );
+            let overwrite = replace_managed && managed;
             if dest.exists() && !overwrite {
                 report.skipped_existing.push(dest);
             } else {
@@ -288,8 +415,18 @@ pub fn bootstrap_user_config_dir(
                     bytes =
                         adapt_swaync_backlight_device(bytes, detect_backlight_device().as_deref());
                 }
-                write_file_atomic(&dest, &bytes)?;
-                report.created_files.push(dest);
+                if opts.update_configs && dest.exists() {
+                    if let Some(bak) = backup_file_if_changed(&dest, &bytes, &bak_suffix)? {
+                        report.backed_up_files.push(bak);
+                        write_file_atomic(&dest, &bytes)?;
+                        report.created_files.push(dest);
+                    } else {
+                        report.skipped_existing.push(dest);
+                    }
+                } else {
+                    write_file_atomic(&dest, &bytes)?;
+                    report.created_files.push(dest);
+                }
             }
         }
     }
@@ -380,7 +517,11 @@ mod tests {
         for text in [DEFAULT_SOOPR_TOML, ""] {
             let cfg = crate::parse_and_validate_str(text, path)?.config;
             assert_eq!(cfg.general.terminal, ["kitty"]);
-            for (key, program) in [("Space", "soopr-launcher"), ("Return", "kitty")] {
+            for (key, program) in [
+                ("Space", "soopr-launcher"),
+                ("Return", "kitty"),
+                ("v", "soopr-clipboard"),
+            ] {
                 assert!(cfg.bind.iter().any(|b| b.mods == ["SUPER"]
                     && b.key == key
                     && b.action == crate::BindAction::Spawn(vec![program.to_owned()])));
@@ -426,6 +567,8 @@ mod tests {
             "soopr-launcher",
             "soopr-power",
             "soopr-quick-settings",
+            "soopr-spotlight",
+            "soopr-clipboard",
         ] {
             assert!(validated.placement_rules.iter().any(|r| {
                 r.tier == Some(crate::schema::WindowTier::Popup) && r.matches(app, "")
@@ -697,5 +840,98 @@ action = { spawn = ["soopr-monitor"] }"#
             adapt_swaync_backlight_device(src.clone(), Some("evil\", \"x")),
             src
         );
+    }
+
+    #[test]
+    fn update_configs_creates_timestamped_backups_and_preserves_custom_outputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{BootstrapOptions, bootstrap_user_config_dir};
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("soopr-update-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("soopr"))?;
+        fs::create_dir_all(root.join("waybar"))?;
+        fs::create_dir_all(root.join("swaync"))?;
+        fs::create_dir_all(root.join("kitty"))?;
+
+        let stale_toml = "[swap]\nmode = 'zswap'\n[general]\ngaps_in = 5.0\n\n[[output]]\nmatch_name = \"eDP-1\"\nscale = 1.5\n";
+        fs::write(root.join("soopr/soopr.toml"), stale_toml)?;
+        fs::write(
+            root.join("waybar/config.jsonc"),
+            "{\"modules-right\": [\"battery\"]}",
+        )?;
+        fs::write(
+            root.join("swaync/config.json"),
+            "{\"notification-grouping\": true}",
+        )?;
+        fs::write(root.join("kitty/kitty.conf"), "font_size 13.5\n")?;
+
+        let report = bootstrap_user_config_dir(
+            &root,
+            BootstrapOptions {
+                force_soopr_toml: false,
+                update_configs: true,
+                include_companions: true,
+            },
+        )?;
+        assert_eq!(report.backed_up_files.len(), 3);
+        for bak in &report.backed_up_files {
+            assert!(bak.is_file());
+            assert!(
+                bak.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".bak."))
+            );
+        }
+
+        // Custom `[[output]]` survived while new `[[bindel]]` and Waybar modules were synced.
+        let validated = crate::load_and_validate_config(&root.join("soopr/soopr.toml"))?;
+        assert_eq!(validated.config.output.len(), 1);
+        assert_eq!(validated.config.output.first().map(|o| o.scale), Some(1.5));
+        assert_eq!(validated.config.swap.mode, crate::schema::SwapMode::Zswap);
+        assert!(validated.config.bind.iter().any(|b| b.key == "v"
+            && b.action == crate::BindAction::Spawn(vec!["soopr-clipboard".into()])));
+        assert!(!validated.config.bindel.is_empty());
+
+        let updated_waybar = fs::read_to_string(root.join("waybar/config.jsonc"))?;
+        assert!(updated_waybar.contains("custom/network"));
+        assert!(updated_waybar.contains("custom/caffeine"));
+        assert!(updated_waybar.contains("custom/battery"));
+        assert_eq!(
+            fs::read_to_string(root.join("kitty/kitty.conf"))?,
+            "font_size 13.5\n"
+        );
+
+        // Re-running `--update-configs` when already synced is idempotent (0 new `.bak` files).
+        let second = bootstrap_user_config_dir(
+            &root,
+            BootstrapOptions {
+                force_soopr_toml: false,
+                update_configs: true,
+                include_companions: true,
+            },
+        )?;
+        assert!(second.backed_up_files.is_empty());
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn notification_configs_enforce_vertical_downward_flow_without_stack_grouping() {
+        assert!(DEFAULT_SWAYNC_CONFIG.contains("\"positionX\": \"right\""));
+        assert!(DEFAULT_SWAYNC_CONFIG.contains("\"positionY\": \"top\""));
+        assert!(DEFAULT_SWAYNC_CONFIG.contains("\"notification-grouping\": false"));
+        assert!(DEFAULT_SWAYNC_CONFIG.contains("\"layer-shell-cover-screen\": false"));
+        assert!(DEFAULT_SWAYNC_CONFIG.contains("\"notification-window-height\": -1"));
+        assert!(
+            DEFAULT_SWAYNC_STYLE.contains(".floating-notifications .notification-row,\n.floating-notifications.background .notification-row")
+        );
+
+        let mako = include_str!("../../../defaults/mako/config");
+        assert!(mako.contains("anchor=top-right"));
+        assert!(mako.contains("sort=-time"));
+        assert!(mako.contains("max-visible=5"));
     }
 }

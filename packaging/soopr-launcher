@@ -4,13 +4,10 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import re
-import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 
 import soopr_ui as ui
 from soopr_ui import Gdk, GLib, Gtk
@@ -113,33 +110,6 @@ def filtered(apps, shortcuts, query, hidden=(), pinned=()):
     return sorted((item for item in items + apps if item.key not in hidden
                    and needle in f"{item.name} {item.ident} {item.path}".casefold()),
                   key=lambda item: ranks.get(item.key, len(ranks)))
-
-
-def terminal_command(file):
-    try:
-        data = tomllib.loads(file.read_text())
-        general = data.get("general", {})
-        value = general.get("terminal", data.get("terminal")) if isinstance(general, dict) else None
-        args = [value] if isinstance(value, str) else value
-        if (isinstance(args, list) and args and all(isinstance(a, str) and "\0" not in a for a in args)
-                and args[0].strip()):
-            return args
-    except (OSError, ValueError):
-        pass
-    return ["kitty"]
-
-
-def launch_terminal(app):
-    # Split before expanding codes, so quoted arguments stay intact. Never invoke a shell.
-    argv = []
-    for arg in shlex.split(app.get_string("Exec") or ""):
-        cleaned = re.sub(r"%[fFuUick%]", lambda m: "%" if m[0] == "%%" else "", arg)
-        if cleaned or not arg:
-            argv.append(cleaned)
-    if not argv or not argv[0]:
-        raise ValueError("Missing application command")
-    subprocess.Popen([*terminal_command(CONFIG / "soopr.toml"), "-e", *argv],
-                     cwd=app.get_string("Path") or None, start_new_session=True)
 
 
 def read_state(file):
@@ -414,7 +384,7 @@ class Launcher:
             if item.path:
                 subprocess.Popen(["xdg-open", item.path], start_new_session=True)
             elif item.app and item.app.get_boolean("Terminal"):
-                launch_terminal(item.app)
+                ui.launch_terminal(item.app, CONFIG / "soopr.toml")
             elif item.app:
                 item.app.launch([], self.window.get_display().get_app_launch_context())
             else:
@@ -542,4 +512,5 @@ class Launcher:
 
 
 if __name__ == "__main__":
+    os.chdir(Path.home())
     sys.exit(ui.run("soopr-launcher", Launcher))

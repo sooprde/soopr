@@ -2,6 +2,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 mod battery;
+mod network;
 
 use std::{
     fs,
@@ -126,6 +127,11 @@ enum Commands {
         #[arg(long, conflicts_with = "json")]
         waybar: bool,
     },
+    /// Read NetworkManager connectivity or stream event-driven icon changes to Waybar.
+    Network {
+        #[arg(long, conflicts_with = "json")]
+        waybar: bool,
+    },
     /// Change dock visibility or pinned applications.
     #[command(subcommand)]
     Dock(DockCommand),
@@ -216,6 +222,11 @@ struct InitArgs {
     #[arg(long = "force")]
     force: bool,
 
+    /// Non-destructively update managed defaults (`soopr.toml`, Waybar, SwayNC, GTK, Hyprlock)
+    /// while saving timestamped `.bak.<YYYYMMDD-HHMMSS>` backups and preserving `[swap]`, `[[output]]` and `include`.
+    #[arg(long = "update-configs")]
+    update_configs: bool,
+
     /// Only bootstrap `~/.config/soopr/soopr.toml` and skip companion configs.
     #[arg(long = "no-companions")]
     no_companions: bool,
@@ -229,6 +240,14 @@ struct InitArgs {
 enum ConfigSubcommand {
     /// Set a dotted configuration key (e.g., `sooprctl config set general.gaps_in 12.0 --persist`).
     Set(ConfigSetArgs),
+    /// Store Settings preferences in one write. Does not change kernel state.
+    Swap {
+        #[arg(value_parser = ["zram", "zswap"])]
+        mode: String,
+        zram_size_mb: u32,
+        zswap_max_pool_percent: u32,
+        swapfile_size_mb: u32,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -967,6 +986,7 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
 fn run_init(args: &InitArgs, as_json: bool) -> Result<(), String> {
     let opts = soopr_config::BootstrapOptions {
         force_soopr_toml: args.force,
+        update_configs: args.update_configs,
         include_companions: !args.no_companions,
     };
     let cfg_root = soopr_config::default_xdg_config_root();
@@ -980,12 +1000,16 @@ fn run_init(args: &InitArgs, as_json: bool) -> Result<(), String> {
         println!("{json}");
     } else {
         println!(
-            "Bootstrapped soopr configuration in `{}` (created={}, preserved_existing={}, theme_cache_rendered={})",
+            "Bootstrapped soopr configuration in `{}` (updated={}, backed_up={}, preserved_existing={}, theme_cache_rendered={})",
             cfg_root.display(),
             report.created_files.len(),
+            report.backed_up_files.len(),
             report.skipped_existing.len(),
             report.theme_cache_rendered,
         );
+        for bak in &report.backed_up_files {
+            println!("  ~ backup {}", bak.display());
+        }
         for created in &report.created_files {
             println!("  + {}", created.display());
         }
@@ -1238,6 +1262,34 @@ fn run(cli: Cli) -> Result<(), String> {
     if let Commands::Battery { waybar } = cli.command {
         return battery::run(waybar).map_err(|err| err.to_string());
     }
+    if let Commands::Network { waybar } = cli.command {
+        return network::run(waybar).map_err(|err| err.to_string());
+    }
+    if let Commands::Config {
+        sub:
+            ConfigSubcommand::Swap {
+                mode,
+                zram_size_mb,
+                zswap_max_pool_percent,
+                swapfile_size_mb,
+            },
+    } = &cli.command
+    {
+        return soopr_config::edit::persist_dotted_keys_atomic(
+            &soopr_config::default_config_path(),
+            &[
+                ("swap.mode", &format!("{mode:?}")),
+                ("swap.zram_size_mb", &zram_size_mb.to_string()),
+                (
+                    "swap.zswap_max_pool_percent",
+                    &zswap_max_pool_percent.to_string(),
+                ),
+                ("swap.swapfile_size_mb", &swapfile_size_mb.to_string()),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    }
     if let Commands::Init(ref init_args) = cli.command {
         return run_init(init_args, cli.json);
     }
@@ -1338,8 +1390,12 @@ fn run(cli: Cli) -> Result<(), String> {
             persist: set_args.persist,
         },
         Commands::Battery { .. }
+        | Commands::Network { .. }
         | Commands::Theme { .. }
         | Commands::Events
+        | Commands::Config {
+            sub: ConfigSubcommand::Swap { .. },
+        }
         | Commands::Init(_) => return Ok(()),
     };
 
