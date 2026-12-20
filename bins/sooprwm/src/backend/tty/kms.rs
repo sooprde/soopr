@@ -1072,6 +1072,7 @@ fn connector_disconnected(
     // 3. Deterministically close all `wlr-layer-shell` surfaces on this output (`01_ARCHITECTURE.md` §4.2 item 1),
     // release pre-allocated blur FBOs cleanly (0 VRAM leak), remove `OutputRuntime`, and schedule 5-second delayed `wl_output` global destruction (item 2).
     if let Some(mut removed_rt) = state.core.outputs.remove(output_id) {
+        state.core.native.remove_output(output_id);
         let out_name = removed_rt.output.name();
         removed_rt
             .redraw_state

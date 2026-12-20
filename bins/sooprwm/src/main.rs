@@ -510,6 +510,11 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     state.core.performance = performance::Performance::detect(&mut state.backend);
     state.core.performance.configure(&mut state.core.config);
 
+    // Nested test sessions must leave the host desktop's frame policy alone.
+    let _decorations = (resolved_backend == ResolvedBackend::Tty
+        && std::env::var("XDG_CURRENT_DESKTOP").as_deref() == Ok("soopr"))
+    .then(shell::decorations::SessionFrames::start);
+
     // Launch non-blocking parallel `[autostart]` commands when present in `soopr.toml`.
     for argv in &autostart_cmds {
         state.spawn_command(argv);

@@ -924,6 +924,11 @@ impl State {
                 }
             }
             BindAction::CloseActive => {
+                // An exclusive layer owns the keyboard while the underlying
+                // workspace retains its focused window for restoration.
+                if self.core.dismiss_launcher() {
+                    return;
+                }
                 if let Some(win_id) = self.core.focused_window
                     && let Some(win) = self.core.windows.get(win_id)
                 {
@@ -1084,10 +1089,25 @@ impl State {
 
         let resolved_program = if !program.contains('/')
             && let Ok(exe) = std::env::current_exe()
-            && let Some(sibling) = exe.parent().map(|d| d.join(program))
-            && sibling.is_file()
+            && let Some(exe_dir) = exe.parent()
         {
-            sibling
+            let sibling = exe_dir.join(program);
+            if sibling.is_file() {
+                sibling
+            } else if crate::shell::icons::utility(program)
+                && std::env::var_os("PATH").is_none_or(|paths| {
+                    !std::env::split_paths(&paths).any(|dir| dir.join(program).is_file())
+                })
+                && let Some(repo_pkg) = exe_dir
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .map(|root| root.join("packaging").join(program))
+                && repo_pkg.is_file()
+            {
+                repo_pkg
+            } else {
+                std::path::PathBuf::from(program)
+            }
         } else {
             std::path::PathBuf::from(program)
         };
@@ -2294,18 +2314,18 @@ impl State {
                 .or_else(|| self.hit_test_window_group(tiers.overlays, false, pos));
         }
 
-        if !self.core.pointer.is_grabbed()
-            && !self.core.keyboard.is_grabbed()
-            && let Some(hit) = self.core.dock.hit(output_id, pos.x, pos.y)
-        {
-            return Some((SceneHitOwner::Dock(hit), None));
-        }
-
         // 1. `Layer::Overlay` (always frontmost client layer).
         if let Some(ref output) = output_opt
             && let Some(hit) = hit_test_wlr_layer_level(output, WlrLayer::Overlay, false, pos)
         {
             return Some(hit);
+        }
+
+        if !self.core.pointer.is_grabbed()
+            && !self.core.keyboard.is_grabbed()
+            && let Some(hit) = self.core.dock.hit(output_id, pos.x, pos.y)
+        {
+            return Some((SceneHitOwner::Dock(hit), None));
         }
 
         // 2. `Layer::Top` (Waybar is hidden behind fullscreen windows unless a `Top` surface holds `Exclusive`).

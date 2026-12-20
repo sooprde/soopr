@@ -23,17 +23,29 @@ FALLBACK = """
 @define-color window_bg_color #1e1e2e;
 @define-color window_fg_color #f4f5ff;
 @define-color accent_bg_color #89b4fa;
+@define-color accent_fg_color @window_bg_color;
 @define-color soopr_panel_bg alpha(@window_bg_color, .48);
+@define-color soopr_bar_bg @soopr_panel_bg;
 @define-color soopr_card_bg alpha(@window_fg_color, .10);
 @define-color soopr_panel_border alpha(@window_fg_color, .18);
 """
 BASE = """
+switch:not(:checked) {
+    background: alpha(@window_fg_color, .14);
+    border: 1px solid @soopr_panel_border;
+    box-shadow: none;
+}
+switch:not(:checked):hover { background: alpha(@window_fg_color, .20); }
+switch:not(:checked) > slider {
+    background: alpha(@window_fg_color, .84);
+    border: none; box-shadow: none;
+}
 window.shell { background: transparent; color: @window_fg_color; box-shadow: none; }
 .shell button { box-shadow: none; outline: none; border: none; color: inherit; }
 .shell label { color: inherit; }
 popover { background: transparent; color: @window_fg_color; }
 popover > contents, popover arrow {
-    background: mix(@window_bg_color, @soopr_panel_bg, .34);
+    background: @soopr_panel_bg;
     color: @window_fg_color;
     border: 1px solid @soopr_panel_border;
 }
@@ -70,15 +82,33 @@ SYSTEM = {"soopr-" + key: name for key, name in (
     ("clock", "Clock"), ("power", "Power Menu"), ("launcher", "Launcher"))}
 
 
-def style(window, css):
+# Native BarMotion owns the opening spring and paints outside the client.
+# Keep the first row of pixels square, unshadowed and exactly bar-colored.
+BAR_CSS = """
+window.bar-popup {
+    background: transparent; border: none; margin: 0; padding: 0;
+    box-shadow: none; border-radius: 0 0 20px 20px;
+}
+.bar-popup .panel {
+    background: @soopr_bar_bg; border: none; margin: 0;
+    box-shadow: none; border-radius: 0 0 20px 20px;
+}
+"""
+
+
+def theme_css():
     try:
         theme = THEME.read_text()
     except OSError:
         theme = ""
+    return FALLBACK + theme + BASE
+
+
+def style(window, css):
     # Scope this override to the transient process. Global GTK CSS can otherwise
     # replace both the active palette and the dock's exact button dimensions.
     provider = Gtk.CssProvider()
-    provider.load_from_string(FALLBACK + theme + BASE + css)
+    provider.load_from_string(theme_css() + css)
     Gtk.StyleContext.add_provider_for_display(window.get_display(), provider,
                                                Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
 
@@ -240,6 +270,24 @@ def draw_symbol(cr, key, rgb):
         line(6, 9.5, (12, 15.5), (18, 9.5))
     elif key == "ChevronUp":
         line(6, 15, (12, 9), (18, 15))
+    elif key == "soopy":
+        line(6, 8, (18, 8), (19.5, 20), (4.5, 20), (6, 8))
+        circle(12, 8, 3.3, math.pi, math.tau)
+        circle(12, 12.2, 2.9, 0, math.pi)
+    elif key == "package":
+        line(12, 2.5, (20.5, 7), (20.5, 17), (12, 21.5), (3.5, 17), (3.5, 7), (12, 2.5))
+        line(3.5, 7, (12, 11.5), (20.5, 7))
+        line(12, 11.5, (12, 21.5))
+    elif key == "download":
+        line(12, 3.5, (12, 15))
+        line(7.5, 11, (12, 15.5), (16.5, 11))
+        line(4.5, 19.5, (19.5, 19.5))
+    elif key == "check":
+        line(5, 12.5, (9.8, 17.2), (19, 7.2))
+    elif key == "external":
+        line(14, 4.5, (19.5, 4.5), (19.5, 10))
+        line(10.5, 13.5, (19.5, 4.5))
+        line(19, 13.5, (19, 19.5), (4.5, 19.5), (4.5, 5), (10.5, 5))
     else:
         cr.rectangle(3, 4, 18, 16)
         cr.stroke()
@@ -265,6 +313,8 @@ def vector(key, size):
 
 
 def icon(name, app, size):
+    if name and name.removesuffix(".desktop").casefold() in ("soopy", "org.soopr.soopy"):
+        return vector("soopy", size)
     key = system_id(name)
     if key:
         return vector(key, size)
@@ -338,11 +388,14 @@ def dismiss_on_focus_loss(window):
     window.connect("unmap", cancel)
 
 
-def run(app_id, build, *, fullscreen=True):
+def run(app_id, build, *, fullscreen=True, instance=None):
     """Hold the lock until all windows have closed. A second invocation toggles off."""
     GLib.set_prgname(app_id)
     app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
-    with (Path(GLib.get_user_runtime_dir()) / (app_id + ".pid")).open("a+") as lock:
+    # Distinct bar buttons may share an app_id for placement. Only a repeat
+    # of the same button should close without presenting its requested view.
+    name = f"{app_id}-{instance}" if instance else app_id
+    with (Path(GLib.get_user_runtime_dir()) / (name + ".pid")).open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

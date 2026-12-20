@@ -509,8 +509,27 @@ pub struct ThemeConfig {
     pub presets: Vec<String>,
     pub bar_polarity: BarPolarityPolicy,
     pub surface_style: String,
+    #[serde(alias = "surface_opacity", deserialize_with = "deserialize_opacity")]
     pub glass_opacity: Option<f32>,
     pub cursor_size: Option<u32>,
+}
+
+fn deserialize_opacity<'de, D: Deserializer<'de>>(de: D) -> Result<Option<f32>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Opacity {
+        Fraction(f32),
+        Percent(String),
+    }
+    match Opacity::deserialize(de)? {
+        Opacity::Fraction(v) => Ok(Some(v)),
+        Opacity::Percent(text) => text
+            .trim()
+            .strip_suffix('%')
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|v| Some(v / 100.))
+            .ok_or_else(|| serde::de::Error::custom("expected a decimal or percentage opacity")),
+    }
 }
 
 fn canonical_preset(name: &str) -> &str {
@@ -1144,6 +1163,12 @@ impl Default for SwapConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub activate_linux_watermark: bool,
+}
+
 /// Root compositor configuration (`~/.config/soopr/soopr.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1153,6 +1178,7 @@ pub struct SooprConfig {
     pub background_color: [f32; 4],
     #[serde(default)]
     pub performance: PerformanceConfig,
+    pub appearance: AppearanceConfig,
     #[serde(default)]
     pub floating: FloatingConfig,
     #[serde(default)]
@@ -1199,6 +1225,19 @@ fn default_keybinds() -> Vec<KeybindConfigEntry> {
         key: String::from("v"),
         action: BindAction::Spawn(vec![String::from("soopr-clipboard")]),
     });
+    for (mods, key, mode) in [
+        (vec![], "Print", "full"),
+        (vec!["SUPER", "SHIFT"], "s", "region"),
+        (vec!["ALT"], "Print", "window"),
+        (vec!["SUPER"], "p", "region"),
+    ] {
+        binds.push(KeybindConfigEntry {
+            submap: Default::default(),
+            mods: mods.into_iter().map(String::from).collect(),
+            key: key.into(),
+            action: BindAction::Spawn(vec!["soopr-screenshot".into(), mode.into()]),
+        });
+    }
     binds
 }
 
@@ -1208,6 +1247,7 @@ impl Default for SooprConfig {
             include: Vec::new(),
             background_color: [0.09, 0.09, 0.12, 1.0],
             performance: PerformanceConfig::default(),
+            appearance: AppearanceConfig::default(),
             floating: FloatingConfig::default(),
             night_light: NightLightConfig::default(),
             dock: DockConfig::default(),
@@ -1273,7 +1313,13 @@ impl SooprConfig {
             _ => "tiling",
         }
         .into();
-        self.theme.surface_style = match self.theme.surface_style.trim() {
+        self.theme.surface_style = match self
+            .theme
+            .surface_style
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "frosted" => "frosted",
             "solid" => "solid",
             _ => "glass",
@@ -1984,11 +2030,33 @@ mod sanitize_tests {
     }
 
     #[test]
+    fn watermark_is_opt_in() -> Result<(), toml::de::Error> {
+        for text in ["", "[appearance]", crate::bootstrap::DEFAULT_SOOPR_TOML] {
+            assert!(
+                !toml::from_str::<SooprConfig>(text)?
+                    .appearance
+                    .activate_linux_watermark
+            );
+        }
+        let enabled: SooprConfig = toml::from_str("[appearance]\nactivate_linux_watermark = true")?;
+        assert!(enabled.appearance.activate_linux_watermark);
+        Ok(())
+    }
+
+    #[test]
     fn surface_defaults_and_bounds() -> Result<(), toml::de::Error> {
         let defaults: SooprConfig = toml::from_str("")?;
         assert_eq!(defaults.theme.surface_style, "glass");
         assert_eq!(defaults.decoration.blur.passes, 5);
         assert_eq!(defaults.theme.glass_opacity, None);
+        for raw in ["0.48", "'48%'"] {
+            let mut cfg: SooprConfig = toml::from_str(&format!(
+                "[theme]\nsurface_style='Frosted'\nsurface_opacity={raw}"
+            ))?;
+            cfg.sanitize();
+            assert_eq!(cfg.theme.glass_opacity, Some(0.48));
+            assert_eq!(cfg.theme.surface_style, "frosted");
+        }
         for (style, raw, expected, alpha) in [
             ("solid", "1.5", "solid", Some(1.0)),
             ("frosted", "0.1", "frosted", Some(0.25)),

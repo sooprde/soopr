@@ -5,14 +5,15 @@
   "layer": "overlay",
   "control-center-layer": "top",
   "layer-shell": true,
-  "layer-shell-cover-screen": false,
+  "layer-shell-cover-screen": true,
   "cssPriority": "user",
   "notification-grouping": false,
   "control-center-positionX": "right",
   "control-center-positionY": "top",
-  "control-center-margin-top": 8,
+  "control-center-exclusive-zone": true,
+  "control-center-margin-top": 0,
   "control-center-margin-bottom": 8,
-  "control-center-margin-right": 10,
+  "control-center-margin-right": 36,
   "control-center-margin-left": 0,
   "control-center-width": 340,
   "control-center-height": 600,
@@ -48,22 +49,21 @@
       "buttons-per-row": 2,
       "actions": [
         {
-          "label": "󰖩  Wi-Fi",
-          "type": "toggle",
-          "command": "sh -c '[ \"$SWAYNC_TOGGLE_STATE\" = true ] && nmcli radio wifi on || nmcli radio wifi off'",
-          "update-command": "sh -c '[ \"$(nmcli radio wifi 2>/dev/null)\" = enabled ] && echo true || echo false'"
+          "label": "󰖩  Connectivity",
+          "type": "normal",
+          "command": "sh -c 'swaync-client -cp -sw; exec soopr-quick-settings --mode connectivity --expand wifi'"
         },
         {
-          "label": "󰂯  Bluetooth",
+          "label": "󰅶  Caffeine",
           "type": "toggle",
-          "command": "sh -c '[ \"$SWAYNC_TOGGLE_STATE\" = true ] && bluetoothctl power on || bluetoothctl power off'",
-          "update-command": "sh -c 'bluetoothctl show 2>/dev/null | grep -q \"Powered: yes\" && echo true || echo false'"
+          "command": "sooprctl caffeine toggle",
+          "update-command": "sh -c 'sooprctl caffeine status --json | grep -Eq \"\\\"enabled\\\"[[:space:]]*:[[:space:]]*true\" && echo true || echo false'"
         },
         {
-          "label": "󰀃  Hotspot",
+          "label": "󰖨  Night Light",
           "type": "toggle",
-          "command": "sh -c 'if [ \"$SWAYNC_TOGGLE_STATE\" = true ]; then nmcli device wifi hotspot ssid soopr-hotspot; else nmcli connection down Hotspot; fi'",
-          "update-command": "sh -c 'nmcli -t -f NAME connection show --active 2>/dev/null | grep -qx Hotspot && echo true || echo false'"
+          "command": "sh -c 'swaync-client -cp -sw; sooprctl night-light set toggle --persist && exec soopr-quick-settings --mode nightlight'",
+          "update-command": "sh -c 'sooprctl night-light status --json | grep -Eq \"\\\"enabled\\\"[[:space:]]*:[[:space:]]*true\" && echo true || echo false'"
         },
         {
           "label": "󰖔  Do Not Disturb",

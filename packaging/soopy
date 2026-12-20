@@ -1,0 +1,1286 @@
+#!/usr/bin/env python3
+"""Soopy — 0 MB idle adaptive glass App Shop for Soopr & official Arch packages."""
+import argparse
+import codecs
+import os
+from pathlib import Path
+from queue import Queue
+import shutil
+import subprocess
+import sys
+from threading import Thread
+import urllib.parse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import soopr_ui as ui
+import soopy_store as store
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+APP_ID = "soopy"
+THEME_DIR = Path(GLib.get_user_cache_dir()) / "soopr/theme"
+CONFIG_TOML = Path(GLib.get_user_config_dir()) / "soopr/soopr.toml"
+PAGE_STEP = 60
+
+VECTOR_KEYS = frozenset({
+    "soopy", "package", "download", "check", "external", "folder", "info",
+    "clipboard", "search", "add", "delete", "pin", "soopr-settings",
+    "soopr-wallpaper-picker", "soopr-monitor", "soopr-clock", "soopr-launcher",
+    "soopr-power", "Lock", "Hibernate", "Reboot", "Shutdown", "Wifi", "Bluetooth",
+})
+
+CSS_DEFAULTS = """
+@define-color accent @accent_bg_color;
+@define-color accent_fg_color #11111b;
+@define-color error_color #d20f39;
+@define-color success_color #40a02b;
+"""
+
+CSS = """
+window.soopy {
+    background: transparent;
+    box-shadow: none;
+    color: @window_fg_color;
+    font-family: Inter, "Noto Sans", sans-serif;
+    font-size: 13px;
+}
+.soopy .panel {
+    background: @soopr_panel_bg;
+    border: 1px solid @soopr_panel_border;
+    border-radius: 18px;
+}
+.soopy .header {
+    border-bottom: 1px solid @soopr_panel_border;
+    padding: 0 14px 0 18px;
+}
+.soopy .heading {
+    font-weight: 700;
+    font-size: 16px;
+}
+.soopy .toolbar {
+    border-bottom: 1px solid alpha(@window_fg_color, .10);
+    padding: 10px 16px;
+    background: alpha(@window_fg_color, .03);
+}
+.soopy .search-box {
+    background: @soopr_card_bg;
+    border: 1px solid @soopr_panel_border;
+    border-radius: 11px;
+    padding: 4px 10px;
+}
+.soopy .search-box:focus-within {
+    border-color: alpha(@accent_bg_color, .82);
+}
+.soopy entry.search, .soopy entry.search text {
+    background: transparent;
+    color: @window_fg_color;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    min-height: 26px;
+    padding: 0;
+    font-size: 13.5px;
+}
+.soopy entry.search placeholder {
+    color: alpha(@window_fg_color, .68);
+}
+.soopy button {
+    background: alpha(@window_fg_color, .08);
+    color: @window_fg_color;
+    border-radius: 9px;
+    min-height: 28px;
+    min-width: 0;
+    padding: 1px 11px;
+    box-shadow: none;
+    text-shadow: none;
+    border: none;
+    font-weight: 500;
+    transition: background-color 130ms ease-out;
+}
+.soopy button:hover {
+    background: alpha(@window_fg_color, .16);
+}
+.soopy button.selected, .soopy button.primary {
+    background: @accent_bg_color;
+    color: @accent_fg_color;
+    font-weight: 600;
+}
+.soopy button.primary:hover {
+    background: mix(@accent_bg_color, white, .10);
+}
+.soopy button.danger {
+    color: @error_color;
+    background: alpha(@error_color, .13);
+}
+.soopy button.danger:hover {
+    background: alpha(@error_color, .23);
+}
+.soopy button.ghost {
+    background: transparent;
+    padding: 2px 6px;
+    min-height: 24px;
+}
+.soopy button.ghost:hover {
+    background: alpha(@window_fg_color, .12);
+}
+.soopy button.close {
+    padding: 0;
+    border-radius: 50%;
+    min-width: 28px;
+    min-height: 28px;
+}
+.soopy button:disabled {
+    opacity: .50;
+}
+.soopy .segments {
+    background: alpha(@window_fg_color, .07);
+    border-radius: 10px;
+    padding: 3px;
+}
+.soopy .segments button {
+    border-radius: 7px;
+    min-height: 26px;
+    padding: 0 11px;
+}
+.soopy .segments button:not(.selected):not(:hover) {
+    background: transparent;
+}
+.soopy .chip {
+    border-radius: 999px;
+    min-height: 25px;
+    padding: 0 11px;
+    font-size: 12px;
+}
+.soopy .list-area {
+    padding: 12px 14px 16px;
+}
+.soopy .app-card {
+    background: @soopr_card_bg;
+    border: 1px solid @soopr_panel_border;
+    border-radius: 14px;
+    padding: 10px 12px;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+.soopy .app-card:hover {
+    background: alpha(@window_fg_color, .13);
+}
+.soopy .app-card.active-card {
+    border-color: alpha(@accent_bg_color, .75);
+    background: mix(@soopr_card_bg, @accent_bg_color, .12);
+}
+.soopy .card-hit {
+    background: transparent;
+    padding: 0;
+    border-radius: 10px;
+}
+.soopy .card-hit:hover {
+    background: transparent;
+}
+.soopy .app-title {
+    font-weight: 700;
+    font-size: 13.5px;
+}
+.soopy .summary {
+    color: alpha(@window_fg_color, .84);
+    font-size: 12.5px;
+}
+.soopy .meta {
+    color: alpha(@window_fg_color, .68);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+}
+.soopy .badge {
+    border-radius: 7px;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 7px;
+}
+.soopy .badge.soopr {
+    color: @accent;
+    background: alpha(@accent, .18);
+}
+.soopy .badge.pacman {
+    color: alpha(@window_fg_color, .86);
+    background: alpha(@window_fg_color, .12);
+}
+.soopy .badge.installed {
+    color: @success_color;
+    background: alpha(@success_color, .16);
+}
+.soopy .badge.update {
+    color: @accent_fg_color;
+    background: @accent_bg_color;
+}
+.soopy .drawer {
+    background: alpha(@window_fg_color, .05);
+    border-left: 1px solid @soopr_panel_border;
+    padding: 14px 16px;
+}
+.soopy .drawer-key {
+    font-size: 11px;
+    font-weight: 600;
+    color: alpha(@window_fg_color, .68);
+}
+.soopy .drawer-val {
+    font-size: 12px;
+    color: @window_fg_color;
+}
+.soopy .mono {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11.5px;
+}
+.soopy .footer {
+    border-top: 1px solid @soopr_panel_border;
+    padding: 8px 16px;
+    background: alpha(@window_fg_color, .04);
+}
+.soopy .error {
+    color: @error_color;
+    font-weight: 600;
+}
+.soopy .empty-box {
+    background: @soopr_card_bg;
+    border: 1px solid @soopr_panel_border;
+    border-radius: 14px;
+    padding: 28px 20px;
+}
+.soopy .log-view, .soopy .log-view text {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11.5px;
+    background: transparent;
+    color: @window_fg_color;
+}
+.soopy .log-frame {
+    background: alpha(@window_fg_color, .06);
+    border: 1px solid @soopr_panel_border;
+    border-radius: 10px;
+    padding: 6px 8px;
+}
+.soopy progressbar trough {
+    background: alpha(@window_fg_color, .14);
+    border-radius: 999px;
+    min-height: 6px;
+}
+.soopy progressbar progress {
+    background: @accent_bg_color;
+    border-radius: 999px;
+    min-height: 6px;
+}
+"""
+
+
+class ForegroundIcon(Gtk.DrawingArea):
+    __gtype_name__ = "SoopyForegroundIcon"
+
+    def do_css_changed(self, change):
+        Gtk.DrawingArea.do_css_changed(self, change)
+        self.queue_draw()
+
+
+def control_icon(close: bool) -> Gtk.DrawingArea:
+    def paint(widget, cr, width, height):
+        Gdk.cairo_set_source_rgba(cr, widget.get_color())
+        cr.translate(width / 2, height / 2)
+        cr.set_line_width(1.65)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        if close:
+            cr.move_to(-4, -4)
+            cr.line_to(4, 4)
+            cr.move_to(4, -4)
+            cr.line_to(-4, 4)
+        else:
+            cr.move_to(-4.7, 2)
+            cr.line_to(4.7, 2)
+        cr.stroke()
+
+    area = ForegroundIcon(content_width=12, content_height=12)
+    area.set_draw_func(paint)
+    return area
+
+
+def pointer(widget):
+    widget.set_cursor_from_name("pointer")
+    return widget
+
+
+def make_label(text: str, style: str | None = None, **kwargs) -> Gtk.Label:
+    lbl = Gtk.Label(label=text, xalign=0, **kwargs)
+    if style:
+        lbl.add_css_class(style)
+    return lbl
+
+
+def build_desktop_index() -> dict[str, object]:
+    """Map package/executable/desktop aliases to DesktopAppInfo for instant Open."""
+    mapping: dict[str, object] = {}
+    for ident, app in ui.desktop_apps():
+        if not app.should_show():
+            continue
+        for alias in (
+            ident,
+            ident.casefold(),
+            ident.rsplit(".", 1)[-1].casefold(),
+            Path(app.get_executable() or "").name.casefold(),
+            (app.get_startup_wm_class() or "").casefold(),
+        ):
+            if alias and alias not in mapping:
+                mapping[alias] = app
+    return mapping
+
+
+def worker_loop(queue: Queue) -> None:
+    while (job := queue.get()) is not None:
+        task, done = job
+        try:
+            res = task()
+        except Exception as err:  # noqa: BLE001 - surface friendly error to GTK thread
+            GLib.idle_add(done, None, str(err))
+        else:
+            GLib.idle_add(done, res, None)
+
+
+class SoopyWindow(Gtk.ApplicationWindow):
+    __gtype_name__ = "SoopyApplicationWindow"
+
+    def __init__(self, app=None, *, initial_tab: str = "all", initial_query: str = "",
+                 paths: store.SooprStorePaths | None = None, auto_load: bool = True):
+        display = Gdk.Display.get_default()
+        monitors = display.get_monitors() if display else None
+        monitor = monitors.get_item(0) if (monitors and monitors.get_n_items() > 0) else None
+        width = min(920, monitor.get_geometry().width - 24) if monitor else 920
+        height = min(620, monitor.get_geometry().height - 48) if monitor else 620
+
+        super().__init__(
+            application=app,
+            title="Soopy",
+            decorated=False,
+            resizable=True,
+            default_width=width,
+            default_height=height,
+            css_classes=["shell", "soopy"],
+        )
+        self.paths = paths or store.default_store_paths()
+        self.closed = False
+        self.busy_action = False
+        self.pulse_timer = 0
+        self.search_timer = 0
+        self.active_tab = initial_tab if initial_tab in dict(store.TABS) else "all"
+        self.active_category = "All"
+        self.display_limit = PAGE_STEP
+        self.soopr_apps: list[store.StoreApp] = []
+        self.pacman_apps: list[store.StoreApp] = []
+        self.filtered_apps: list[store.StoreApp] = []
+        self.selected_key: str | None = None
+        self.detail_cache: dict[str, dict[str, str]] = {}
+        self.desktop_index: dict[str, object] = {}
+
+        self.io_queue: Queue = Queue()
+        self.tx_queue: Queue = Queue()
+
+        self.connect("realize", self._set_app_id)
+        self.connect("close-request", self.shutdown)
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(keys)
+
+        self.provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), self.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1
+        )
+        self.theme_monitor = Gio.File.new_for_path(str(THEME_DIR)).monitor_directory(
+            Gio.FileMonitorFlags.NONE, None
+        )
+        self.theme_monitor.connect("changed", self._on_theme_changed)
+        self.load_style()
+
+        self._build_ui(initial_query)
+
+        for queue in (self.io_queue, self.tx_queue):
+            Thread(target=worker_loop, args=(queue,), daemon=True).start()
+
+        if auto_load:
+            self.reload_catalog(refresh_remote=False)
+
+    def _set_app_id(self, *_):
+        surface = self.get_surface()
+        if hasattr(surface, "set_application_id"):
+            surface.set_application_id(APP_ID)
+
+    def _on_theme_changed(self, _monitor, file, other, *_):
+        changed = {f.get_basename() for f in (file, other) if f}
+        if "gtk4.css" in changed:
+            self.load_style()
+
+    def load_style(self):
+        try:
+            theme = (THEME_DIR / "gtk4.css").read_text(encoding="utf-8")
+        except OSError:
+            theme = ""
+        self.provider.load_from_string(ui.FALLBACK + CSS_DEFAULTS + theme + ui.BASE + CSS)
+
+    def _build_ui(self, initial_query: str):
+        panel = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            css_classes=["panel"],
+            overflow=Gtk.Overflow.HIDDEN,
+        )
+        self.set_child(panel)
+
+        # 1. Header Bar
+        header = Gtk.Box(spacing=12, height_request=48, css_classes=["header"])
+        brand = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        brand.append(ui.vector("soopy", 20))
+        brand.append(make_label("Soopy", "heading"))
+        header.append(brand)
+
+        tab_wrap = Gtk.Box(hexpand=True, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        segments = Gtk.Box(spacing=3, css_classes=["segments"])
+        self.tab_buttons: dict[str, Gtk.Button] = {}
+        for key, title in store.TABS:
+            btn = pointer(Gtk.Button(label=title, valign=Gtk.Align.CENTER))
+            if key == self.active_tab:
+                btn.add_css_class("selected")
+            btn.connect("clicked", lambda _b, k=key: self.set_tab(k))
+            segments.append(btn)
+            self.tab_buttons[key] = btn
+        tab_wrap.append(segments)
+        header.append(tab_wrap)
+
+        controls = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        self.upgrade_all_btn = pointer(
+            Gtk.Button(label="Update All", visible=False, css_classes=["primary"])
+        )
+        self.upgrade_all_btn.connect("clicked", lambda *_: self.run_pacman_action("upgrade", []))
+        controls.append(self.upgrade_all_btn)
+
+        self.refresh_btn = pointer(
+            Gtk.Button(
+                child=ui.vector("Reboot", 15),
+                tooltip_text="Refresh catalog & package status",
+                css_classes=["close"],
+            )
+        )
+        self.refresh_btn.connect("clicked", lambda *_: self.reload_catalog(refresh_remote=True))
+        controls.append(self.refresh_btn)
+
+        min_btn = pointer(Gtk.Button(child=control_icon(False), tooltip_text="Minimize", css_classes=["close"]))
+        min_btn.connect("clicked", lambda *_: self._minimize())
+        controls.append(min_btn)
+
+        close_btn = pointer(Gtk.Button(child=control_icon(True), tooltip_text="Close", css_classes=["close"]))
+        close_btn.connect("clicked", lambda *_: self.close())
+        controls.append(close_btn)
+
+        header.append(controls)
+        panel.append(header)
+
+        # 2. Search Bar + Category Chips
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, css_classes=["toolbar"])
+        search_row = Gtk.Box(spacing=8, css_classes=["search-box"])
+        search_row.append(ui.vector("search", 17))
+        self.search_entry = Gtk.Entry(
+            placeholder_text="Search official Arch packages & Soopr apps…",
+            hexpand=True,
+            max_length=128,
+            css_classes=["search"],
+        )
+        if initial_query:
+            self.search_entry.set_text(initial_query)
+        self.search_entry.connect("changed", self._on_search_changed)
+        search_row.append(self.search_entry)
+
+        self.clear_search_btn = pointer(
+            Gtk.Button(label="Clear", visible=bool(initial_query), css_classes=["ghost"])
+        )
+        self.clear_search_btn.connect("clicked", lambda *_: self.search_entry.set_text(""))
+        search_row.append(self.clear_search_btn)
+        toolbar.append(search_row)
+
+        chips_box = Gtk.Box(spacing=6)
+        self.category_buttons: dict[str, Gtk.Button] = {}
+        for cat in store.CATEGORIES:
+            chip = pointer(Gtk.Button(label=cat, css_classes=["chip"]))
+            if cat == self.active_category:
+                chip.add_css_class("selected")
+            chip.connect("clicked", lambda _b, c=cat: self.set_category(c))
+            chips_box.append(chip)
+            self.category_buttons[cat] = chip
+        chips_scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            vscrollbar_policy=Gtk.PolicyType.NEVER,
+            child=chips_box,
+        )
+        toolbar.append(chips_scroll)
+        panel.append(toolbar)
+
+        # 3. Main Split: Card List + Inline Detail Drawer
+        content = Gtk.Box(vexpand=True, hexpand=True)
+        self.cards_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=8, css_classes=["list-area"]
+        )
+        self.list_scroll = Gtk.ScrolledWindow(
+            hexpand=True,
+            vexpand=True,
+            kinetic_scrolling=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            child=self.cards_box,
+        )
+        content.append(self.list_scroll)
+
+        self.drawer_revealer = Gtk.Revealer(
+            transition_type=Gtk.RevealerTransitionType.SLIDE_LEFT,
+            transition_duration=180,
+            reveal_child=False,
+        )
+        self.drawer_body = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=10,
+            width_request=304,
+            css_classes=["drawer"],
+        )
+        drawer_scroll = Gtk.ScrolledWindow(
+            vexpand=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            width_request=304,
+            child=self.drawer_body,
+        )
+        self.drawer_revealer.set_child(drawer_scroll)
+        content.append(self.drawer_revealer)
+        panel.append(content)
+
+        # 4. Bottom Live Progress & Log Banner
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, css_classes=["footer"])
+        status_row = Gtk.Box(spacing=10)
+        self.status_label = make_label(
+            "Loading software catalog…", "meta", hexpand=True, ellipsize=Pango.EllipsizeMode.END
+        )
+        status_row.append(self.status_label)
+
+        self.log_toggle = pointer(Gtk.Button(label="Show Log", visible=False, css_classes=["ghost"]))
+        self.log_toggle.connect("clicked", self._toggle_log)
+        status_row.append(self.log_toggle)
+        footer.append(status_row)
+
+        self.progress = Gtk.ProgressBar(visible=False)
+        footer.append(self.progress)
+
+        self.log_revealer = Gtk.Revealer(
+            transition_type=Gtk.RevealerTransitionType.SLIDE_UP,
+            transition_duration=150,
+            reveal_child=False,
+            visible=False,
+        )
+        self.log_view = Gtk.TextView(
+            editable=False,
+            cursor_visible=False,
+            monospace=True,
+            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            css_classes=["log-view"],
+        )
+        log_scroll = Gtk.ScrolledWindow(
+            min_content_height=110,
+            max_content_height=140,
+            child=self.log_view,
+            css_classes=["log-frame"],
+        )
+        self.log_revealer.set_child(log_scroll)
+        footer.append(self.log_revealer)
+        panel.append(footer)
+
+    def _minimize(self):
+        subprocess.Popen(
+            ["sooprctl", "dispatch", "minimize-focused"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _toggle_log(self, *_):
+        reveal = not self.log_revealer.get_reveal_child()
+        self.log_revealer.set_visible(True)
+        self.log_revealer.set_reveal_child(reveal)
+        self.log_toggle.set_label("Hide Log" if reveal else "Show Log")
+
+    def _on_key_pressed(self, _ctrl, keyval, _keycode, state):
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if (ctrl and keyval in (Gdk.KEY_f, Gdk.KEY_F)) or (
+            keyval == Gdk.KEY_slash and not isinstance(self.get_focus(), Gtk.Entry)
+        ):
+            self.search_entry.grab_focus()
+            return True
+        if keyval == Gdk.KEY_Escape:
+            if self.drawer_revealer.get_reveal_child():
+                self.close_drawer()
+                return True
+            if self.search_entry.get_text():
+                self.search_entry.set_text("")
+                return True
+            self.close()
+            return True
+        return False
+
+    def shutdown(self, *_):
+        if self.busy_action:
+            self.set_status("Wait for the active package operation to finish before closing.", error=True)
+            return True
+        self.closed = True
+        self._stop_pulse()
+        if self.search_timer:
+            GLib.source_remove(self.search_timer)
+            self.search_timer = 0
+        self.theme_monitor.cancel()
+        self.io_queue.put(None)
+        self.tx_queue.put(None)
+        return False
+
+    def set_status(self, text: str, *, error: bool = False):
+        self.status_label.set_text(text.replace("\n", " "))
+        self.status_label.set_tooltip_text(text or None)
+        if error:
+            self.status_label.add_css_class("error")
+        else:
+            self.status_label.remove_css_class("error")
+
+    def _start_pulse(self, message: str):
+        self.set_status(message, error=False)
+        self.progress.set_visible(True)
+        if not self.pulse_timer:
+            self.pulse_timer = GLib.timeout_add(100, self._pulse_tick)
+
+    def _pulse_tick(self):
+        if self.closed:
+            self.pulse_timer = 0
+            return GLib.SOURCE_REMOVE
+        self.progress.pulse()
+        return GLib.SOURCE_CONTINUE
+
+    def _stop_pulse(self):
+        if self.pulse_timer:
+            GLib.source_remove(self.pulse_timer)
+            self.pulse_timer = 0
+        self.progress.set_visible(False)
+
+    def append_log(self, text: str):
+        if self.closed or not text:
+            return
+        self.log_toggle.set_visible(True)
+        buf = self.log_view.get_buffer()
+        buf.insert(buf.get_end_iter(), text)
+        if buf.get_char_count() > 96_000:
+            cutoff = buf.get_iter_at_offset(buf.get_char_count() - 80_000)
+            buf.delete(buf.get_start_iter(), cutoff)
+        self.log_view.scroll_to_iter(buf.get_end_iter(), 0.0, False, 0.0, 0.0)
+
+    def submit(self, task, callback, *, transaction: bool = False, on_error=None):
+        queue = self.tx_queue if transaction else self.io_queue
+
+        def done(result, error):
+            if self.closed:
+                return
+            if error:
+                self.set_status(error, error=True)
+                if on_error:
+                    on_error(error)
+            else:
+                callback(result)
+
+        queue.put((task, done))
+
+    def reload_catalog(self, *, refresh_remote: bool = False):
+        self.refresh_btn.set_sensitive(False)
+        self._start_pulse("Refreshing Soopr & Pacman catalogs…" if refresh_remote else "Loading catalog…")
+
+        def load_task():
+            desktop_idx = build_desktop_index()
+            soopr_items, catalog_src = store.load_soopr_apps(
+                self.paths, refresh_remote=refresh_remote
+            )
+            pacman_items = store.query_pacman_apps()
+            return soopr_items, pacman_items, desktop_idx, catalog_src
+
+        def on_loaded(payload):
+            self._stop_pulse()
+            self.refresh_btn.set_sensitive(not self.busy_action)
+            self.soopr_apps, self.pacman_apps, self.desktop_index, catalog_src = payload
+            self.detail_cache.clear()
+            self.refresh_view(reset_scroll=False, catalog_src=catalog_src)
+
+        def on_failed(_err):
+            self._stop_pulse()
+            self.refresh_btn.set_sensitive(not self.busy_action)
+
+        self.submit(load_task, on_loaded, on_error=on_failed)
+
+    def set_tab(self, tab_key: str):
+        if tab_key not in self.tab_buttons:
+            return
+        self.active_tab = tab_key
+        for key, btn in self.tab_buttons.items():
+            if key == tab_key:
+                btn.add_css_class("selected")
+            else:
+                btn.remove_css_class("selected")
+        self.display_limit = PAGE_STEP
+        self.refresh_view(reset_scroll=True)
+
+    def set_category(self, category: str):
+        if category not in self.category_buttons:
+            return
+        self.active_category = category
+        for cat, btn in self.category_buttons.items():
+            if cat == category:
+                btn.add_css_class("selected")
+            else:
+                btn.remove_css_class("selected")
+        self.display_limit = PAGE_STEP
+        self.refresh_view(reset_scroll=True)
+
+    def _on_search_changed(self, entry: Gtk.Entry):
+        text = entry.get_text()
+        self.clear_search_btn.set_visible(bool(text))
+        if self.search_timer:
+            GLib.source_remove(self.search_timer)
+        self.search_timer = GLib.timeout_add(140, self._apply_search_debounced)
+
+    def _apply_search_debounced(self):
+        self.search_timer = 0
+        self.display_limit = PAGE_STEP
+        self.refresh_view(reset_scroll=True)
+        return GLib.SOURCE_REMOVE
+
+    def all_apps(self) -> list[store.StoreApp]:
+        return self.soopr_apps + self.pacman_apps
+
+    def refresh_view(self, *, reset_scroll: bool = False, catalog_src: str = ""):
+        all_items = self.all_apps()
+        updates_count = sum(1 for a in self.pacman_apps if a.has_update)
+        self.upgrade_all_btn.set_visible(updates_count > 0)
+        if updates_count > 0:
+            self.upgrade_all_btn.set_label(f"Update All ({updates_count})")
+
+        query = self.search_entry.get_text().strip()
+        self.filtered_apps = store.filter_and_rank_apps(
+            all_items,
+            tab=self.active_tab,
+            category=self.active_category,
+            query=query,
+        )
+        self._render_cards()
+        if reset_scroll:
+            self.list_scroll.get_vadjustment().set_value(0)
+
+        if self.selected_key:
+            current = next((a for a in all_items if a.key == self.selected_key), None)
+            if current:
+                self._populate_drawer(current)
+            else:
+                self.close_drawer()
+
+        if not self.busy_action:
+            installed_total = sum(1 for a in all_items if a.installed)
+            note = f"Showing {min(len(self.filtered_apps), self.display_limit)} of {len(self.filtered_apps)} matches"
+            note += f" · {len(self.soopr_apps)} Soopr · {len(self.pacman_apps)} Pacman · {installed_total} installed"
+            if catalog_src == "offline-fallback":
+                note += " (offline catalog fallback)"
+            self.set_status(note, error=False)
+
+    def _app_icon_widget(self, app: store.StoreApp, size: int) -> Gtk.Widget:
+        if app.icon_path and os.path.isabs(app.icon_path) and Path(app.icon_path).is_file():
+            try:
+                tex = Gdk.Texture.new_from_filename(app.icon_path)
+                img = Gtk.Image.new_from_paintable(tex)
+                img.set_pixel_size(size)
+                return img
+            except GLib.Error:
+                pass
+        if app.icon_name in VECTOR_KEYS:
+            return ui.vector(app.icon_name, size)
+        desktop_app = self._find_desktop_app(app)
+        if desktop_app:
+            return ui.icon(app.pkg_name, desktop_app, size)
+        display = Gdk.Display.get_default()
+        if display:
+            theme = Gtk.IconTheme.get_for_display(display)
+            for candidate in (app.icon_name, app.pkg_name):
+                if candidate and theme.has_icon(candidate.removesuffix("-symbolic")):
+                    return ui.icon(candidate, None, size)
+        return ui.vector("soopy" if app.source == "soopr" else "package", size)
+
+    def _find_desktop_app(self, app: store.StoreApp):
+        for candidate in (
+            app.desktop_id.removesuffix(".desktop").casefold() if app.desktop_id else "",
+            app.pkg_name.casefold(),
+            app.icon_name.casefold(),
+        ):
+            if candidate and candidate in self.desktop_index:
+                return self.desktop_index[candidate]
+        return None
+
+    def _can_open_app(self, app: store.StoreApp) -> bool:
+        if not app.installed:
+            return False
+        if self._find_desktop_app(app) is not None:
+            return True
+        local_bin = self.paths.bin_dir / app.pkg_name
+        if local_bin.is_file() and os.access(local_bin, os.X_OK):
+            return True
+        return app.source == "soopr" and app.install_type == "binary" and bool(shutil.which(app.pkg_name))
+
+    def launch_installed_app(self, app: store.StoreApp):
+        try:
+            desktop_app = self._find_desktop_app(app)
+            if desktop_app is not None:
+                if desktop_app.get_boolean("Terminal"):
+                    ui.launch_terminal(desktop_app, CONFIG_TOML)
+                else:
+                    desktop_app.launch([], self.get_display().get_app_launch_context())
+                self.set_status(f"Opened {app.name}")
+                return
+            local_bin = self.paths.bin_dir / app.pkg_name
+            target = str(local_bin) if (local_bin.is_file() and os.access(local_bin, os.X_OK)) else shutil.which(app.pkg_name)
+            if not target:
+                raise RuntimeError(f"No desktop launcher found for {app.name}.")
+            subprocess.Popen(
+                [target],
+                cwd=Path.home(),
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.set_status(f"Launched {app.name}")
+        except (GLib.Error, OSError, ValueError, RuntimeError) as err:
+            self.set_status(str(err), error=True)
+
+    def _render_cards(self):
+        while child := self.cards_box.get_first_child():
+            self.cards_box.remove(child)
+
+        if not self.filtered_apps:
+            empty = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=6,
+                halign=Gtk.Align.FILL,
+                valign=Gtk.Align.START,
+                css_classes=["empty-box"],
+            )
+            empty.append(make_label("No matching applications found", "app-title"))
+            empty.append(
+                make_label(
+                    "Try clearing the search query or switching between All, Soopr, Pacman, and Installed.",
+                    "summary",
+                    wrap=True,
+                )
+            )
+            self.cards_box.append(empty)
+            return
+
+        visible_slice = self.filtered_apps[: self.display_limit]
+        for app in visible_slice:
+            self.cards_box.append(self._build_card(app))
+
+        remaining = len(self.filtered_apps) - len(visible_slice)
+        if remaining > 0:
+            more = pointer(
+                Gtk.Button(
+                    label=f"Show More ({remaining} remaining)",
+                    halign=Gtk.Align.CENTER,
+                    margin_top=6,
+                )
+            )
+            more.connect("clicked", self._show_more)
+            self.cards_box.append(more)
+
+    def _show_more(self, *_):
+        self.display_limit += PAGE_STEP
+        self._render_cards()
+
+    def _build_card(self, app: store.StoreApp) -> Gtk.Widget:
+        classes = ["app-card"]
+        if app.key == self.selected_key:
+            classes.append("active-card")
+        card = Gtk.Box(spacing=10, css_classes=classes)
+
+        hit = pointer(Gtk.Button(hexpand=True, css_classes=["card-hit"]))
+        hit.connect("clicked", lambda _b, a=app: self.select_app(a))
+
+        body = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        icon_widget = self._app_icon_widget(app, 36)
+        icon_widget.set_valign(Gtk.Align.CENTER)
+        body.append(icon_widget)
+
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True)
+        title_row = Gtk.Box(spacing=6)
+        title_row.append(
+            make_label(
+                app.name,
+                "app-title",
+                ellipsize=Pango.EllipsizeMode.END,
+                max_width_chars=34,
+            )
+        )
+        src_badge = make_label(
+            "Soopr" if app.source == "soopr" else "Pacman",
+            "badge",
+            valign=Gtk.Align.CENTER,
+        )
+        src_badge.add_css_class("soopr" if app.source == "soopr" else "pacman")
+        title_row.append(src_badge)
+
+        if app.has_update:
+            upd = make_label("Update", "badge", valign=Gtk.Align.CENTER)
+            upd.add_css_class("update")
+            title_row.append(upd)
+        elif app.installed:
+            inst = make_label("Installed", "badge", valign=Gtk.Align.CENTER)
+            inst.add_css_class("installed")
+            title_row.append(inst)
+
+        info.append(title_row)
+        info.append(
+            make_label(
+                app.summary,
+                "summary",
+                ellipsize=Pango.EllipsizeMode.END,
+                single_line_mode=True,
+            )
+        )
+
+        ver_text = (
+            f"{app.installed_version} → {app.update_version}"
+            if app.has_update
+            else (app.installed_version or app.version or "latest")
+        )
+        meta_parts = [ver_text, app.category]
+        if app.size_label:
+            meta_parts.append(app.size_label)
+        elif app.repo and app.source == "pacman":
+            meta_parts.append(app.repo)
+        info.append(make_label(" · ".join(p for p in meta_parts if p), "meta"))
+
+        body.append(info)
+        hit.set_child(body)
+        card.append(hit)
+
+        actions = self._build_action_buttons(app, compact=True)
+        card.append(actions)
+        return card
+
+    def _build_action_buttons(self, app: store.StoreApp, *, compact: bool) -> Gtk.Box:
+        box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        sensitive = not self.busy_action
+
+        if app.status == "coming_soon" and not app.installed:
+            soon = Gtk.Button(label="Soon" if compact else "Coming Soon", sensitive=False)
+            box.append(soon)
+            return box
+
+        if app.installed:
+            if self._can_open_app(app):
+                open_btn = pointer(Gtk.Button(label="Open", sensitive=sensitive))
+                open_btn.connect("clicked", lambda _b, a=app: self.launch_installed_app(a))
+                box.append(open_btn)
+            if app.has_update:
+                upd_btn = pointer(
+                    Gtk.Button(label="Update", sensitive=sensitive, css_classes=["primary"])
+                )
+                upd_btn.connect("clicked", lambda _b, a=app: self.trigger_install_or_update(a, update=True))
+                box.append(upd_btn)
+            rem_btn = pointer(
+                Gtk.Button(label="Remove", sensitive=sensitive, css_classes=["danger"])
+            )
+            rem_btn.connect("clicked", lambda _b, a=app: self.trigger_remove(a))
+            box.append(rem_btn)
+        else:
+            inst_btn = pointer(
+                Gtk.Button(label="Install", sensitive=sensitive, css_classes=["primary"])
+            )
+            inst_btn.connect("clicked", lambda _b, a=app: self.trigger_install_or_update(a, update=False))
+            box.append(inst_btn)
+        return box
+
+    def select_app(self, app: store.StoreApp):
+        self.selected_key = app.key
+        self._render_cards()
+        self._populate_drawer(app)
+        self.drawer_revealer.set_reveal_child(True)
+
+        if app.source == "pacman" and app.key not in self.detail_cache:
+            key = app.key
+            pkg = app.pkg_name
+            is_inst = app.installed
+
+            def fetch():
+                return store.query_pacman_details(pkg, installed=is_inst)
+
+            def fetched(info):
+                self.detail_cache[key] = info or {}
+                if self.selected_key == key:
+                    self._populate_drawer(app)
+
+            self.submit(fetch, fetched)
+
+    def close_drawer(self):
+        self.selected_key = None
+        self.drawer_revealer.set_reveal_child(False)
+        self._render_cards()
+
+    def _populate_drawer(self, app: store.StoreApp):
+        while child := self.drawer_body.get_first_child():
+            self.drawer_body.remove(child)
+
+        top = Gtk.Box(spacing=8)
+        top.append(make_label("Application Details", "drawer-key", hexpand=True, valign=Gtk.Align.CENTER))
+        close_btn = pointer(
+            Gtk.Button(child=control_icon(True), tooltip_text="Close details", css_classes=["close"])
+        )
+        close_btn.connect("clicked", lambda *_: self.close_drawer())
+        top.append(close_btn)
+        self.drawer_body.append(top)
+
+        hero = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        hero.append(self._app_icon_widget(app, 48))
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True)
+        titles.append(make_label(app.name, "app-title", wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR))
+        titles.append(make_label(app.pkg_name, "mono", selectable=True))
+        hero.append(titles)
+        self.drawer_body.append(hero)
+
+        self.drawer_body.append(self._build_action_buttons(app, compact=False))
+
+        extra = self.detail_cache.get(app.key) or {}
+        desc_text = app.description or extra.get("Description") or app.summary
+        self.drawer_body.append(
+            make_label(desc_text, "summary", wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True)
+        )
+
+        size_val = (
+            app.size_label
+            or extra.get("Installed Size")
+            or extra.get("Download Size")
+            or ("Pending query…" if app.source == "pacman" and app.key not in self.detail_cache else "—")
+        )
+        homepage = app.homepage or extra.get("URL") or ""
+        fields = [
+            ("Source", "Soopr Ecosystem" if app.source == "soopr" else f"Pacman ({app.repo or 'official'})"),
+            ("Category", app.category),
+            ("Version", f"{app.installed_version} → {app.update_version}" if app.has_update else (app.version or "—")),
+            ("Status", "Installed" if app.installed else ("Coming Soon" if app.status == "coming_soon" else "Available")),
+            ("Size", size_val),
+        ]
+        if app.source == "soopr":
+            fields.append(("Package Type", app.install_type))
+            if app.sha256:
+                fields.append(("SHA256 (Mandatory)", f"{app.sha256[:16]}…{app.sha256[-8:]}"))
+        else:
+            if extra.get("Licenses"):
+                fields.append(("License", extra["Licenses"]))
+            if extra.get("Depends On") and extra["Depends On"] != "None":
+                deps = extra["Depends On"]
+                fields.append(("Dependencies", deps[:140] + ("…" if len(deps) > 140 else "")))
+
+        for k, v in fields:
+            block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            block.append(make_label(k, "drawer-key"))
+            val_lbl = make_label(
+                v,
+                "mono" if "SHA256" in k else "drawer-val",
+                wrap=True,
+                wrap_mode=Pango.WrapMode.WORD_CHAR,
+                selectable=True,
+            )
+            block.append(val_lbl)
+            self.drawer_body.append(block)
+
+        if homepage and urllib.parse.urlparse(homepage).scheme == "https":
+            link_box = Gtk.Box(spacing=6)
+            link_box.append(ui.vector("external", 14))
+            link_box.append(Gtk.Label(label="Project Homepage"))
+            link_btn = pointer(Gtk.Button(child=link_box, halign=Gtk.Align.START))
+            link_btn.connect("clicked", lambda _b, u=homepage: self._open_https(u))
+            self.drawer_body.append(link_btn)
+
+    def _open_https(self, url: str):
+        if urllib.parse.urlparse(url).scheme != "https":
+            return
+        try:
+            subprocess.Popen(
+                ["xdg-open", url],
+                cwd=Path.home(),
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as err:
+            self.set_status(str(err), error=True)
+
+    def _set_busy(self, active: bool, banner: str = ""):
+        self.busy_action = active
+        self.refresh_btn.set_sensitive(not active)
+        self.upgrade_all_btn.set_sensitive(not active)
+        if active:
+            self._start_pulse(banner)
+        else:
+            self._stop_pulse()
+        self._render_cards()
+        if self.selected_key:
+            sel = next((a for a in self.all_apps() if a.key == self.selected_key), None)
+            if sel:
+                self._populate_drawer(sel)
+
+    def trigger_install_or_update(self, app: store.StoreApp, *, update: bool = False):
+        if self.busy_action:
+            return
+        if app.source == "soopr":
+            self._run_soopr_install(app, update=update)
+        else:
+            self.run_pacman_action("upgrade" if update else "install", [app.pkg_name])
+
+    def trigger_remove(self, app: store.StoreApp):
+        if self.busy_action:
+            return
+        if app.source == "soopr":
+            self._run_soopr_remove(app)
+        else:
+            self.run_pacman_action("remove", [app.pkg_name])
+
+    def _run_soopr_install(self, app: store.StoreApp, *, update: bool = False):
+        verb = "Updating" if update else "Installing"
+        self.log_view.get_buffer().set_text("")
+        self._set_busy(True, f"{verb} {app.name} (verifying SHA256)…")
+        self.append_log(f"==> Downloading {app.download_url}\n==> Expected SHA256: {app.sha256}\n")
+
+        def task():
+            return store.install_soopr_app(app, self.paths)
+
+        def done(record):
+            self.append_log(f"==> SHA256 verified ({record['sha256']})\n==> Installed {len(record['files'])} file(s).\n")
+            self._set_busy(False)
+            self.set_status(f"{app.name} ({app.version}) installed cleanly.")
+            self.reload_catalog(refresh_remote=False)
+
+        def failed(err):
+            self.append_log(f"ERROR: {err}\n")
+            self._set_busy(False)
+            self.set_status(f"Could not install {app.name}: {err}", error=True)
+
+        self.submit(task, done, transaction=True, on_error=failed)
+
+    def _run_soopr_remove(self, app: store.StoreApp):
+        self.log_view.get_buffer().set_text("")
+        self._set_busy(True, f"Removing {app.name}…")
+
+        def task():
+            return store.remove_soopr_app(app.pkg_name, self.paths)
+
+        def done(removed):
+            self.append_log(f"==> Removed {len(removed)} file(s) for {app.pkg_name}.\n")
+            self._set_busy(False)
+            self.set_status(f"Removed {app.name}.")
+            self.reload_catalog(refresh_remote=False)
+
+        def failed(err):
+            self.append_log(f"ERROR: {err}\n")
+            self._set_busy(False)
+            self.set_status(f"Could not remove {app.name}: {err}", error=True)
+
+        self.submit(task, done, transaction=True, on_error=failed)
+
+    def run_pacman_action(self, action: str, packages: list[str]):
+        if self.busy_action:
+            return
+        try:
+            argv = store.pkexec_helper_argv(action, packages)
+        except ValueError as err:
+            self.set_status(str(err), error=True)
+            return
+
+        target_desc = ", ".join(packages) if packages else "system packages"
+        label_map = {"install": "Installing", "remove": "Removing", "upgrade": "Updating"}
+        self.log_view.get_buffer().set_text("")
+        self._set_busy(True, f"{label_map.get(action, 'Managing')} {target_desc} via pkexec…")
+        self.append_log(f"==> Requesting PolicyKit authorization: {' '.join(argv)}\n")
+
+        def task():
+            env = dict(os.environ, LC_ALL="C")
+            tail = ""
+            with subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+            ) as proc:
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                assert proc.stdout is not None
+                while chunk := proc.stdout.read1(4096):
+                    text = decoder.decode(chunk).replace("\r", "\n")
+                    tail = (tail + text)[-2048:]
+                    GLib.idle_add(self.append_log, text)
+                if rem := decoder.decode(b"", final=True):
+                    tail = (tail + rem)[-2048:]
+                    GLib.idle_add(self.append_log, rem)
+                code = proc.wait()
+            if code != 0:
+                if code in (126, 127) or "dismissed" in tail.lower() or "not authorized" in tail.lower():
+                    raise RuntimeError("Administrator authorization was cancelled.")
+                last_line = next(
+                    (ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()),
+                    f"Package helper exited with status {code}",
+                )
+                raise RuntimeError(last_line)
+            return True
+
+        def done(_ok):
+            self._set_busy(False)
+            self.set_status(f"Completed {action} for {target_desc}.")
+            self.reload_catalog(refresh_remote=False)
+
+        def failed(err):
+            self._set_busy(False)
+            self.set_status(str(err), error=True)
+            self.log_revealer.set_visible(True)
+            self.log_revealer.set_reveal_child(True)
+            self.log_toggle.set_visible(True)
+            self.log_toggle.set_label("Hide Log")
+
+        self.submit(task, done, transaction=True, on_error=failed)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tab", choices=[k for k, _ in store.TABS], default="all")
+    parser.add_argument("--search", default="")
+    parser.add_argument("--smoke-close-ms", type=int, default=0, help=argparse.SUPPRESS)
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        os.chdir(Path.home())
+    except OSError:
+        pass
+    GLib.set_prgname(APP_ID)
+    app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def on_activate(application):
+        win = SoopyWindow(application, initial_tab=args.tab, initial_query=args.search)
+        win.present()
+        if args.smoke_close_ms > 0:
+            GLib.timeout_add(args.smoke_close_ms, lambda: (win.close(), GLib.SOURCE_REMOVE)[1])
+
+    app.connect("activate", on_activate)
+    return app.run(sys.argv[:1])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

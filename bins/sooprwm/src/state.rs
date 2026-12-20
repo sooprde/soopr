@@ -103,7 +103,10 @@ impl State {
             .iter()
             .filter(|(id, visual)| {
                 !visual.surface.alive()
-                    || (visual.is_layer && !self.core.tracked_layers.contains_key(*id))
+                    || (matches!(
+                        visual.layer,
+                        ClosingLayer::Launcher(_) | ClosingLayer::ControlCenter(_)
+                    ) && !self.core.tracked_layers.contains_key(*id))
                     || !crate::protocols::session::surface_has_committed_buffer(&visual.surface)
             })
             .map(|(id, visual)| (id.clone(), visual.output))
@@ -232,6 +235,9 @@ impl State {
                 output.blur_state.invalidate_profile();
             }
         }
+        if !config.appearance.activate_linux_watermark {
+            self.core.native.clear_watermark();
+        }
         self.core.config = config;
         self.core.rules = validated.rules;
         self.core.placement_rules = validated.placement_rules;
@@ -357,6 +363,9 @@ impl State {
     /// Applies any workspace-affecting [`LayoutOp`] (`SwitchWorkspace`, `ToggleSpecialWorkspace`,
     /// `MoveWindowToWorkspace`) and triggers synchronized workspace slides + `dim_special` animations.
     pub fn apply_workspace_layout_op_animated(&mut self, op: LayoutOp<WindowId>) {
+        if dismisses_launcher(&op) {
+            self.core.dismiss_launcher();
+        }
         self.core.clock.sync_live();
         let now = self.core.clock.now();
 
@@ -581,6 +590,28 @@ pub enum BarMotion {
     Retract,
 }
 
+fn dismisses_launcher(op: &LayoutOp<WindowId>) -> bool {
+    matches!(
+        op,
+        LayoutOp::SwitchWorkspace { .. }
+            | LayoutOp::ToggleSpecialWorkspace { .. }
+            | LayoutOp::MoveWindowToWorkspace { follow: true, .. }
+    )
+}
+
+/// Sample a fullscreen overlay without changing its geometry. Clear the
+/// start time at rest so a steady launcher never requests another frame.
+pub fn launcher_opacity(opened: &mut Option<Duration>, now: Duration, duration: Duration) -> f32 {
+    if let Some(start) = *opened
+        && now.saturating_sub(start) < duration
+    {
+        let t = now.saturating_sub(start).as_secs_f32() / duration.as_secs_f32();
+        return t * t * (3. - 2. * t);
+    }
+    *opened = None;
+    1.
+}
+
 impl BarMotion {
     /// Freeze the trigger at map time. A keyboard launch can leave the pointer
     /// on another monitor, so fall back to the corresponding end of this bar.
@@ -608,13 +639,14 @@ impl BarMotion {
     }
 
     pub fn compact(self, rect: LogicalRect, pivot: f64) -> LogicalRect {
-        let (sx, sy, dy) = match self {
-            Self::Open => (0.38, 0.28, 10.),
-            Self::Retract => (0.36, 0.26, 8.),
+        // Keep the top seam pinned while the bottom edge slides down or retracts.
+        let (sx, sy) = match self {
+            Self::Open => (0.38, 0.28),
+            Self::Retract => (0.36, 0.26),
         };
         LogicalRect::new(
             rect.x + pivot * (1. - sx),
-            rect.y - dy,
+            rect.y,
             rect.width * sx,
             rect.height * sy,
         )
@@ -672,14 +704,14 @@ impl BarMotion {
                 rect,
                 0.,
                 alpha,
-                CubicBezier::new(0.25, 0.85, 0.30, 1.0),
+                CubicBezier::new(0.18, 0.91, 0.26, 1.08),
             ),
             Self::Retract => (
                 rect,
                 compact,
                 alpha,
                 0.,
-                CubicBezier::new(0.35, 0., 0.65, 1.),
+                CubicBezier::new(0.36, -0.09, 0.58, 1.),
             ),
         };
         let mut track = ClosingAnimTrack {
@@ -688,6 +720,7 @@ impl BarMotion {
         };
         track.rect.retarget(to, now, duration, curve);
         let fade = match self {
+            Self::Retract if rect == compact => CubicBezier::new(1. / 3., 0., 2. / 3., 1.),
             Self::Open => CubicBezier::new(0.25, 0.7, 0.35, 1.),
             Self::Retract => CubicBezier::new(0.4, 0., 0.7, 0.65),
         };
@@ -698,6 +731,7 @@ impl BarMotion {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClosingLayer {
+    Launcher(OutputId),
     Overlay(WorkspaceId),
     Workspace(WorkspaceId),
     Anchored(WorkspaceId),
@@ -707,8 +741,10 @@ pub enum ClosingLayer {
 
 #[derive(Debug)]
 pub struct BarEffects {
+    pub fillets: Option<Box<crate::render::native::Fillets>>,
     pub blur: BlurMode,
     pub mask: Option<BlurMaskSurfaceInfo>,
+    pub regions: Option<SmallVec<[Rectangle<i32, Logical>; 8]>>,
     pub shadow: Option<(CachedShadowVisual, bool)>,
     pub blur_ids: CachedBlurElementIds,
 }
@@ -716,7 +752,7 @@ pub struct BarEffects {
 pub struct BarSurface {
     pub pivot: f64,
     pub target: LogicalRect,
-    pub is_layer: bool,
+    pub layer: ClosingLayer,
     pub surface: WlSurface,
     pub output: OutputId,
     pub opened: Option<Duration>,
@@ -728,7 +764,6 @@ pub struct BarSurface {
 pub struct AnchoredEffects {
     pub overlay: bool,
     pub compact: LogicalRect,
-    pub blur: BlurMode,
     pub shadow: bool,
     pub focused: bool,
 }
@@ -736,12 +771,15 @@ pub struct AnchoredEffects {
 /// Persistent per-window visual shader & damage caches preserving stable IDs during idle frames.
 #[derive(Debug, Default)]
 pub struct WindowVisualState {
+    pub fillets: Option<Box<crate::render::native::Fillets>>,
     pub opening_started: bool,
     pub border: CachedBorderVisual,
     pub header: Option<crate::render::HeaderBuffer>,
     pub shadow: CachedShadowVisual,
     pub blur_ids: CachedBlurElementIds,
     pub anchored: Option<AnchoredEffects>,
+    pub popup_mask: Option<BlurMaskSurfaceInfo>,
+    pub popup_blur: Option<BlurMode>,
     pub last_snapshot: Option<(ErasedContextId, CachedSurfaceSnapshot)>,
 }
 
@@ -782,6 +820,25 @@ impl CoreState {
             });
     }
 
+    /// Only the launcher receives closed. Workspace members remain mapped
+    /// and continue to participate in the regular slide and focus policy.
+    pub fn dismiss_launcher(&self) -> bool {
+        let mut dismissed = false;
+        for tracked in self.tracked_layers.values() {
+            if tracked.is_mapped && tracked.desktop_layer.namespace() == "soopr-launcher" {
+                tracked.desktop_layer.layer_surface().send_close();
+                dismissed = true;
+            }
+        }
+        for (_, win) in &self.windows {
+            if win.is_mapped && win.is_overlay() {
+                win.toplevel.send_close();
+                dismissed = true;
+            }
+        }
+        dismissed
+    }
+
     pub fn unmap_bar_surface(&mut self, id: &ObjectId) {
         self.popup_blur_ids.remove(id);
         let Some(visual) = self.bar_surfaces.remove(id) else {
@@ -793,14 +850,13 @@ impl CoreState {
             && alpha > 0.001
         {
             self.clock.sync_live();
-            let compact = BarMotion::Retract.compact(visual.target, visual.pivot);
-            let track = BarMotion::Retract.track(rect, compact, alpha, self.clock.now(), duration);
-            let layer = if visual.is_layer {
-                ClosingLayer::ControlCenter(visual.output)
+            let compact = if matches!(visual.layer, ClosingLayer::Launcher(_)) {
+                rect
             } else {
-                ClosingLayer::Waybar(visual.output)
+                BarMotion::Retract.compact(visual.target, visual.pivot)
             };
-            self.enqueue_close(layer, context, snapshot, track, Some(visual.effects));
+            let track = BarMotion::Retract.track(rect, compact, alpha, self.clock.now(), duration);
+            self.enqueue_close(visual.layer, context, snapshot, track, Some(visual.effects));
         }
     }
 }
@@ -845,6 +901,20 @@ pub enum HeaderPress {
 /// The layout rectangle includes the frame. All Wayland surface origins start below it.
 pub const HEADER_HEIGHT: i32 = 28;
 
+// Clients without xdg-decoration (notably GTK and Firefox) still need
+// compositor controls on normal floats. Never send a protocol configure
+// for an object that doesn't exist, or frame undecorated shell popups.
+pub fn frame_mode(
+    tier: soopr_config::schema::WindowTier,
+    decoration: Option<DecorationMode>,
+) -> Option<DecorationMode> {
+    if tier == soopr_config::schema::WindowTier::Workspace {
+        decoration.or(Some(DecorationMode::ServerSide))
+    } else {
+        decoration
+    }
+}
+
 pub fn header_height(decoration: Option<DecorationMode>, placement: WindowPlacement) -> i32 {
     if decoration == Some(DecorationMode::ServerSide) && placement == WindowPlacement::Floating {
         HEADER_HEIGHT
@@ -865,7 +935,9 @@ pub fn header_buttons(width: f64) -> [(HeaderAction, f64); 3] {
 
 impl WindowCore {
     pub fn is_overlay(&self) -> bool {
-        self.parent.is_none() && self.app_id == "soopr-launcher"
+        // GTK's in-process file chooser shares the program name and may
+        // have no XDG parent when the actual launcher is a layer surface.
+        !self.is_modal_dialog && self.parent.is_none() && self.app_id == "soopr-launcher"
     }
 
     pub fn entrance(
@@ -875,12 +947,7 @@ impl WindowCore {
         target: LogicalRect,
     ) -> Option<LogicalRect> {
         if self.is_overlay() {
-            return Some(LogicalRect::new(
-                target.x + target.width * 0.04,
-                target.y + target.height * 0.04,
-                target.width * 0.92,
-                target.height * 0.92,
-            ));
+            return Some(target);
         }
         self.bar_start(motion, bar, target)
     }
@@ -897,7 +964,10 @@ impl WindowCore {
     }
 
     pub fn header_height(&self, placement: WindowPlacement) -> i32 {
-        header_height(self.decoration, placement)
+        if self.is_overlay() || self.top_anchor.is_some() {
+            return 0;
+        }
+        header_height(frame_mode(self.tier, self.decoration), placement)
     }
 
     pub fn client_size(
@@ -973,7 +1043,7 @@ impl EdgeHandle {
 /// Primary window arena record stored exactly once in `SlotMap<WindowId, WindowCore>`.
 pub struct WindowCore {
     pub toplevel: ToplevelSurface,
-    /// No decoration object means the client owns its frame.
+    /// Negotiated protocol state, separate from native frame policy.
     pub decoration: Option<DecorationMode>,
     pub foreign_toplevel_handle: Option<ForeignToplevelHandle>,
     pub app_id: String,
@@ -1253,6 +1323,47 @@ mod tests {
     use soopr_config::schema::AnimationsConfig;
 
     #[test]
+    fn launcher_workspace_dismissal_fades_without_moving_and_stops() {
+        use super::{
+            LayoutOp, RedrawState, dismisses_launcher, launcher_opacity, needs_animation_frame,
+        };
+        let viewport = LogicalRect::new(-1920., 0., 1920., 1080.);
+        let duration = Duration::from_millis(240);
+        let mut opened = Some(Duration::ZERO);
+        assert_eq!(launcher_opacity(&mut opened, Duration::ZERO, duration), 0.);
+        let half = launcher_opacity(&mut opened, duration / 2, duration);
+        assert_eq!(half, 0.5);
+        assert!(dismisses_launcher(&LayoutOp::SwitchWorkspace {
+            output: None,
+            index: 3
+        }));
+        assert!(dismisses_launcher(&LayoutOp::ToggleSpecialWorkspace {
+            name: "scratch".into()
+        }));
+        for start in [half, launcher_opacity(&mut opened, duration, duration)] {
+            let mut close = BarMotion::Retract.track(viewport, viewport, start, duration, duration);
+            let mut last = start;
+            for step in 0..=12 {
+                let now = duration + duration * step / 12;
+                let (rect, alpha) = close.tick(now);
+                assert_eq!(rect, viewport);
+                assert!(alpha <= last && alpha >= 0.);
+                last = alpha;
+                assert_eq!(
+                    needs_animation_frame(!close.is_complete_at(now), true, &RedrawState::Idle),
+                    step < 12
+                );
+            }
+            assert_eq!(1. - last, 1.);
+        }
+        assert!(opened.is_none());
+        assert_eq!(
+            launcher_opacity(&mut Some(Duration::ZERO), Duration::ZERO, Duration::ZERO),
+            1.
+        );
+    }
+
+    #[test]
     fn edge_follows_clamps_and_retracts_to_idle() {
         let mut edge = super::EdgeHandle::default();
         let id = slotmap::SlotMap::<super::OutputId, ()>::with_key().insert(());
@@ -1285,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_visibility_tracks_live_scene_even_after_forced_unmap() {
+    fn reveal_reverses_and_stops_after_forced_unmap() {
         let mut reveal = super::Reveal::default();
         let d = Duration::from_millis(320);
         assert_eq!(reveal.sample(true, d, d), (0., true));
@@ -1332,7 +1443,7 @@ mod tests {
         assert_eq!(start.x + pivot * 0.38, 119.);
         assert!(
             (start.width - 114.).abs() < 1e-6
-                && start.y == 30.
+                && start.y == rect.y
                 && (start.height - 56.).abs() < 1e-6
         );
         assert_eq!(alpha, 0.);
@@ -1343,7 +1454,7 @@ mod tests {
             assert!((0.0..=1.0).contains(&alpha));
             peak = peak.max(frame.width / rect.width);
         }
-        assert!(peak > 0.99 && peak <= 1.);
+        assert!(peak > 1. && peak < 1.04);
         assert_eq!(track.tick(now + open), (rect, 1.));
         assert!(track.is_complete_at(now + open));
         let off = AnimationsConfig {
@@ -1365,11 +1476,19 @@ mod tests {
         let now = Duration::from_secs(3);
         let close = BarMotion::Retract.duration(&AnimationsConfig::default());
         let compact = BarMotion::Retract.compact(rect, 19.);
-        assert_eq!((compact.width, compact.height, compact.y), (108., 52., 32.));
+        assert_eq!(
+            (compact.width, compact.height, compact.y),
+            (108., 52., rect.y)
+        );
         let mut track = BarMotion::Retract.track(rect, compact, 1., now, close);
         assert_eq!(track.tick(now), (rect, 1.));
         let (mid, opacity) = track.tick(now + close / 2);
-        assert!(mid.width < rect.width && mid.y < rect.y && (0.0..1.).contains(&opacity));
+        assert!(
+            mid.width < rect.width
+                && mid.y == rect.y
+                && mid.height < rect.height
+                && (0.0..1.).contains(&opacity)
+        );
         let frame = std::sync::Arc::new(());
         let weak = std::sync::Arc::downgrade(&frame);
         let mut queue = vec![ClosingAnimation { track, frame }];

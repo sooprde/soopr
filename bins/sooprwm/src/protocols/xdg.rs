@@ -147,7 +147,8 @@ struct InitialPlacement {
 impl InitialPlacement {
     /// A fixed-size SSD client still needs its full requested content height.
     fn with_frame(mut self, decoration: Option<DecorationMode>) -> Self {
-        if decoration == Some(DecorationMode::ServerSide)
+        if crate::state::frame_mode(self.tier, decoration) == Some(DecorationMode::ServerSide)
+            && self.anchor.is_none()
             && matches!(self.mode, InitialRuleMode::Floating)
         {
             let inset = f64::from(crate::state::HEADER_HEIGHT);
@@ -175,13 +176,37 @@ fn popup_area(handle: &Output) -> LogicalRect {
     )
 }
 
+/// Use the actual lower edge of Waybar. The exclusive zone may include a
+/// bottom margin or a second reservation, neither belongs in the seam.
+fn bar_popup_area(handle: &Output) -> LogicalRect {
+    let area = popup_area(handle);
+    let bar = {
+        let map = smithay::desktop::layer_map_for_output(handle);
+        map.layers()
+            .find(|l| l.namespace() == "waybar")
+            .and_then(|l| map.layer_geometry(l))
+    };
+    let Some(bar) = bar.filter(|g| g.size.h > 0 && g.size.w > 0) else {
+        return area;
+    };
+    let origin = handle.current_location();
+    let y = f64::from(origin.y + bar.loc.y + bar.size.h);
+    LogicalRect::new(
+        f64::from(origin.x + bar.loc.x),
+        y,
+        f64::from(bar.size.w),
+        (area.y + area.height - y).max(1.),
+    )
+}
+
 fn top_popup_rect(
     area: LogicalRect,
     (width, height): (f64, f64),
     anchor: WindowAnchor,
     cursor_x: f64,
 ) -> LogicalRect {
-    let margin = 10.0_f64.min(area.width * 0.5);
+    // Leave the Waybar endcap and the concave fillet clear on both sides.
+    let margin = 26_f64.min(area.width * 0.5);
     let width = width.min((area.width - 2. * margin).max(1.));
     let left = area.x + margin;
     let right = (area.x + area.width - width - margin).max(left);
@@ -190,17 +215,7 @@ fn top_popup_rect(
         WindowAnchor::TopRight => right,
         WindowAnchor::TopCursor => (cursor_x - width * 0.5).clamp(left, right),
     };
-    let gap = if anchor == WindowAnchor::TopLeft {
-        10.
-    } else {
-        8.
-    };
-    LogicalRect::new(
-        x,
-        area.y + gap,
-        width,
-        height.min((area.height - gap).max(1.)),
-    )
+    LogicalRect::new(x, area.y, width, height.min(area.height.max(1.)))
 }
 
 impl XdgShellHandler for State {
@@ -638,15 +653,25 @@ impl State {
         let Some(win) = self.core.windows.get_mut(id) else {
             return;
         };
+        // ServerSide remains negotiated while tiled: ClientSide would ask
+        // the toolkit to draw its own frame. Placement decides the SSD inset.
+        let mode = negotiated_decoration(mode);
         win.decoration = mode;
         toplevel.with_pending_state(|state| state.decoration_mode = mode);
         if win.is_mapped {
+            if self.core.layout.window_placement(&id) == Some(WindowPlacement::Floating) {
+                self.core.refresh_floating_constraints(id);
+            }
             self.sync_layout_and_focus();
         }
         if toplevel.is_initial_configure_sent() {
             let _ = toplevel.send_pending_configure();
         }
     }
+}
+
+fn negotiated_decoration(request: Option<DecorationMode>) -> Option<DecorationMode> {
+    request.map(|_| DecorationMode::ServerSide)
 }
 
 impl XdgDecorationHandler for State {
@@ -1118,34 +1143,35 @@ impl State {
                             constraints,
                         )
                         .with_frame(decoration);
-                    let predicted_size = if parent.is_none() && app_id == "soopr-launcher" {
-                        self.core
-                            .layout
-                            .predict_fullscreen_configure_size(target_ws)
-                    } else if app_id == "soopr-minimized-dock"
-                        || is_top_right_popup(&app_id)
-                        || is_search_panel(&app_id)
-                    {
-                        (0, 0)
-                    } else {
-                        match initial_mode {
-                            InitialRuleMode::Tiled => {
-                                self.core.layout.predict_insert_configure_size(target_ws)
-                            }
-                            InitialRuleMode::Floating => {
-                                self.core.layout.predict_floating_configure_size(
-                                    info,
-                                    rect.map(|r| (r.width, r.height)),
-                                    center,
-                                    target_ws,
-                                )
-                            }
-                            InitialRuleMode::Fullscreen => self
-                                .core
+                    let predicted_size =
+                        if !is_modal && parent.is_none() && app_id == "soopr-launcher" {
+                            self.core
                                 .layout
-                                .predict_fullscreen_configure_size(target_ws),
-                        }
-                    };
+                                .predict_fullscreen_configure_size(target_ws)
+                        } else if app_id == "soopr-minimized-dock"
+                            || is_top_right_popup(&app_id)
+                            || is_search_panel(&app_id)
+                        {
+                            (0, 0)
+                        } else {
+                            match initial_mode {
+                                InitialRuleMode::Tiled => {
+                                    self.core.layout.predict_insert_configure_size(target_ws)
+                                }
+                                InitialRuleMode::Floating => {
+                                    self.core.layout.predict_floating_configure_size(
+                                        info,
+                                        rect.map(|r| (r.width, r.height)),
+                                        center,
+                                        target_ws,
+                                    )
+                                }
+                                InitialRuleMode::Fullscreen => self
+                                    .core
+                                    .layout
+                                    .predict_fullscreen_configure_size(target_ws),
+                            }
+                        };
 
                     let placement = match initial_mode {
                         InitialRuleMode::Tiled => WindowPlacement::Tiled,
@@ -1225,7 +1251,10 @@ impl State {
             .rev()
             .find(|r| r.anchor.is_some() && r.matches(app_id, title))
             .and_then(|r| r.anchor)
-            .or_else(|| is_top_right_popup(app_id).then_some(WindowAnchor::TopRight));
+            .or_else(|| {
+                (is_top_right_popup(app_id) || matches!(app_id, "soopr-clock" | "org.soopr.Clock"))
+                    .then_some(WindowAnchor::TopRight)
+            });
         // Fixed-size GTK popups supply their own natural size at map.
         let rect = rule
             .size
@@ -1384,7 +1413,7 @@ impl State {
                         .core
                         .outputs
                         .get(out_id)
-                        .map_or(mon.logical_rect, |rt| popup_area(&rt.output));
+                        .map_or(mon.logical_rect, |rt| bar_popup_area(&rt.output));
                     let mut size = (item.render_rect.width, item.render_rect.height);
                     if (win.app_id == "soopr-minimized-dock" || is_top_right_popup(&win.app_id))
                         && let Some(natural) = read_size_constraints(&win.toplevel).min_size
@@ -1394,6 +1423,11 @@ impl State {
                         size = natural;
                     }
                     item.render_rect = top_popup_rect(area, size, anchor, x);
+                    // Without a bar there is no seam to attach to.
+                    if area.y == mon.logical_rect.y {
+                        item.render_rect.y +=
+                            8_f64.min((area.height - item.render_rect.height).max(0.));
+                    }
                     anchored = true;
                 }
                 if anchored {
@@ -1569,7 +1603,7 @@ impl State {
         last_mode: WindowMode,
         last_ws: Option<WorkspaceId>,
     ) {
-        self.core.blur_regions.remove(win_id);
+        let regions = self.core.blur_regions.remove(win_id);
         let removed_track = self.core.anim_tracks.remove(win_id);
         let removed_visual = self.core.window_visuals.remove(win_id);
 
@@ -1607,8 +1641,10 @@ impl State {
                 },
                 BarMotion::Retract.track(start_rect, bar.compact, start_opacity, now, close_dur),
                 Some(BarEffects {
-                    blur: bar.blur,
-                    mask: None,
+                    fillets: vis.fillets,
+                    blur: vis.popup_blur.unwrap_or(soopr_core::rules::BlurMode::None),
+                    regions: if bar.overlay { None } else { regions },
+                    mask: vis.popup_mask,
                     shadow: bar.shadow.then_some((vis.shadow, bar.focused)),
                     blur_ids: vis.blur_ids,
                 }),
@@ -1620,7 +1656,14 @@ impl State {
             (
                 ClosingLayer::Workspace(ws),
                 ClosingAnimTrack::new(start_rect, start_opacity, now, close_dur, curve, style),
-                None,
+                vis.popup_blur.map(|blur| BarEffects {
+                    fillets: None,
+                    blur,
+                    regions,
+                    mask: vis.popup_mask,
+                    shadow: None,
+                    blur_ids: vis.blur_ids,
+                }),
             )
         };
         self.core
@@ -1635,6 +1678,7 @@ impl State {
             return;
         };
 
+        let mut waybar = None;
         let resolved_bounds: Option<(LogicalRect, (i32, i32))> =
             if let Some(&win_id) = self.core.surface_to_window.get(&root.id()) {
                 let Some(win) = self.core.windows.get(win_id) else {
@@ -1690,6 +1734,11 @@ impl State {
                 });
                 let layer_rect =
                     main_layer_surface_logical_rect(&tracked.output, &tracked.desktop_layer);
+                if tracked.desktop_layer.namespace() == "waybar"
+                    && popup.get_parent_surface().as_ref() == Some(&root)
+                {
+                    waybar = Some(layer_rect);
+                }
                 out_rect.map(|r| {
                     (
                         r,
@@ -1716,6 +1765,13 @@ impl State {
 
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
+            if let Some(bar) = waybar {
+                let geo = &mut state.geometry;
+                geo.loc.y = bar.height.round() as i32;
+                let extra = (bar.width.round() as i32 - geo.size.w).max(0);
+                let margin = 26.min(extra / 2);
+                geo.loc.x = geo.loc.x.clamp(margin, extra - margin);
+            }
         });
     }
 }
@@ -1856,6 +1912,41 @@ mod placement_tests {
     use super::{LogicalRect, WindowAnchor, top_popup_rect};
 
     #[test]
+    fn client_side_request_keeps_ssd_through_placement_switches() {
+        use super::{
+            DecorationMode, WindowPlacement, apply_xdg_placement_states, negotiated_decoration,
+            xdg_toplevel,
+        };
+        let mode = negotiated_decoration(Some(DecorationMode::ClientSide));
+        assert_eq!(mode, Some(DecorationMode::ServerSide));
+        assert_eq!(negotiated_decoration(None), None);
+        use soopr_config::schema::WindowTier;
+        assert_eq!(crate::state::frame_mode(WindowTier::Workspace, None), mode);
+        assert_eq!(crate::state::frame_mode(WindowTier::Popup, None), None);
+        let mut pending = smithay::wayland::shell::xdg::ToplevelState::default();
+        for (placement, height) in [
+            (WindowPlacement::Tiled, 0),
+            (WindowPlacement::Floating, crate::state::HEADER_HEIGHT),
+            (WindowPlacement::Fullscreen { was_floating: true }, 0),
+            (WindowPlacement::Tiled, 0),
+        ] {
+            apply_xdg_placement_states(&mut pending, placement, true, false, false);
+            assert_eq!(crate::state::header_height(mode, placement), height);
+            for edge in [
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+                xdg_toplevel::State::TiledRight,
+            ] {
+                assert_eq!(
+                    pending.states.contains(edge),
+                    placement == WindowPlacement::Tiled
+                );
+            }
+        }
+    }
+
+    #[test]
     fn search_expands_upward_above_dock_or_centers_lower() {
         let area = LogicalRect::new(100., 40., 1000., 700.);
         for height in [120., 400.] {
@@ -1954,19 +2045,21 @@ mod placement_tests {
         ] {
             let area = LogicalRect::new(x, y + bar, width, height - bar);
             let monitor = top_popup_rect(area, (860., 580.), WindowAnchor::TopLeft, x + width);
-            assert_eq!((monitor.x, monitor.y), (x + 10., y + bar + 10.));
-            let rect = top_popup_rect(area, (356., 396.), WindowAnchor::TopRight, x);
-            assert_eq!(rect.x + rect.width, x + width - 10.);
-            assert_eq!(rect.y, y + bar + 8.);
+            assert_eq!((monitor.x, monitor.y), (x + 26., y + bar));
+            for size in [(356., 396.), (268., 248.), (418., 512.)] {
+                let rect = top_popup_rect(area, size, WindowAnchor::TopRight, x);
+                assert_eq!(rect.x + rect.width, x + width - 26.);
+                assert_eq!(rect.y, y + bar);
+                assert!(rect.y + rect.height <= y + height);
+            }
             for (pointer, expected) in [
-                (x, x + 10.),
+                (x, x + 26.),
                 (x + 300., x + 250.),
-                (x + width, x + width - 110.),
+                (x + width, x + width - 126.),
             ] {
                 let dock = top_popup_rect(area, (100., 48.), WindowAnchor::TopCursor, pointer);
-                assert_eq!((dock.x, dock.y), (expected, y + bar + 8.));
+                assert_eq!((dock.x, dock.y), (expected, y + bar));
             }
-            assert!(rect.y + rect.height <= y + height);
         }
     }
 }

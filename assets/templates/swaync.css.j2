@@ -23,6 +23,10 @@
 @define-color error_text {{ colors.error_text.hex }};
 @define-color status_info {{ colors.status_info.hex }};
 
+@define-color cc_bar_bg {{ bar_bg_base | alpha(surface_opacity) }};
+@define-color cc_button_bg {{ colors.bg_surface0 | alpha(surface_opacity) }};
+@define-color cc_button_hover {{ colors.bg_surface1 | alpha(surface_opacity) }};
+@define-color cc_button_active {{ colors.accent_primary | alpha(surface_opacity) }};
 @define-color cc_panel_bg {{ cc_bg }};
 @define-color cc_card_bg {{ cc_card_bg }};
 @define-color cc_panel_border {{ cc_border | alpha(cc_border_alpha) }};
@@ -37,6 +41,11 @@
 @define-color cc_accent {{ colors.accent_primary.hex }};
 @define-color cc_accent_hover {{ (colors.accent_primary | lighten(0.05)).hex }};
 @define-color cc_accent_fg {{ colors.on_accent.hex }};
+{% if surface_opacity >= 0.65 %}
+@define-color cc_button_ink @cc_accent_fg;
+{% else %}
+@define-color cc_button_ink @cc_fg;
+{% endif %}
 @define-color cc_urgent {{ colors.border_urgent.hex }};
 @define-color cc_error_text {{ colors.error_text.hex }};
 @define-color cc_shadow {{ colors.shadow | alpha(0.36) }};
@@ -47,10 +56,9 @@
 }
 
 .control-center .widgets > * {
-    background-color: @cc_panel_bg;
+    background-color: @cc_bar_bg;
 }
 
-.widget-buttons-grid > flowbox,
 .widget-backlight > box,
 .widget-volume > box,
 .widget-mpris > box,
@@ -70,8 +78,8 @@
 
 .widget-buttons-grid > flowbox > flowboxchild > button.toggle:checked,
 .widget-buttons-grid > flowbox > flowboxchild > button.active {
-    background-color: @cc_accent;
-    color: @cc_accent_fg;
+    background-color: @cc_button_active;
+    color: @cc_button_ink;
     border-color: @cc_accent;
 }
 

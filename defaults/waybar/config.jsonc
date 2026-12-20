@@ -24,7 +24,6 @@
         "custom/control-center",
         "clock",
         "custom/network",
-        "custom/caffeine",
         "custom/battery",
         "custom/power"
     ],
@@ -108,22 +107,14 @@
         "return-type": "json",
         "restart-interval": 30,
         "exec-on-event": false,
-        "on-click": "soopr-quick-settings --expand wifi",
-        "on-click-right": "soopr-quick-settings"
-    },
-    "custom/caffeine": {
-        "exec": "sooprctl caffeine status --waybar",
-        "return-type": "json",
-        "interval": "once",
-        "signal": 10,
-        "exec-on-event": false,
-        "on-click": "sooprctl caffeine toggle"
+        "on-click": "soopr-quick-settings --mode connectivity --expand wifi",
+        "on-click-right": "soopr-quick-settings --mode connectivity"
     },
     "custom/battery": {
         "exec": "exec sooprctl battery --waybar",
         "return-type": "json",
         "restart-interval": 45,
         "exec-on-event": false,
-        "on-click": "soopr-quick-settings"
+        "on-click": "soopr-quick-settings --mode battery"
     }
 }

@@ -1,0 +1,88 @@
+#!/usr/bin/python3 -I
+"""Minimal root helper for Soopy package operations. Invoked exclusively via pkexec."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+PACMAN_BIN = "/usr/bin/pacman"
+LOCK_FILE = Path("/var/lib/pacman/db.lck")
+PACKAGE_RE = re.compile(r"^[a-z0-9@._+-]+$")
+MAX_PACKAGES = 64
+PROTECTED_PACKAGES = frozenset({
+    "bash", "coreutils", "filesystem", "glibc", "linux",
+    "pacman", "polkit", "sudo", "systemd",
+})
+
+
+def validate_package_name(name):
+    if not isinstance(name, str) or not (1 <= len(name) <= 128):
+        raise ValueError(f"Invalid package name: {name!r}")
+    if name.startswith(("-", ".")) or ".." in name or not PACKAGE_RE.fullmatch(name):
+        raise ValueError(f"Rejected unsafe package identifier: {name!r}")
+    return name
+
+
+def validate(args):
+    if not isinstance(args, (list, tuple)) or not args:
+        raise ValueError("Missing package action (expected install, remove, or upgrade).")
+    action = args[0]
+    if action not in ("install", "remove", "upgrade"):
+        raise ValueError(f"Unsupported action: {action!r}")
+    raw_packages = list(args[1:])
+    if len(raw_packages) > MAX_PACKAGES:
+        raise ValueError(f"Too many package names (maximum {MAX_PACKAGES}).")
+    if action in ("install", "remove") and not raw_packages:
+        raise ValueError(f"Action '{action}' requires at least one package name.")
+    packages = []
+    seen = set()
+    for item in raw_packages:
+        pkg = validate_package_name(item)
+        if action == "remove" and pkg in PROTECTED_PACKAGES:
+            raise ValueError(f"Refusing to remove protected base system package '{pkg}'.")
+        if pkg not in seen:
+            seen.add(pkg)
+            packages.append(pkg)
+    return action, packages
+
+
+def pacman_argv(action, packages):
+    if action == "install":
+        return [PACMAN_BIN, "-S", "--needed", "--noconfirm", "--", *packages]
+    if action == "remove":
+        return [PACMAN_BIN, "-Rs", "--noconfirm", "--", *packages]
+    if action == "upgrade":
+        if packages:
+            return [PACMAN_BIN, "-S", "--noconfirm", "--", *packages]
+        return [PACMAN_BIN, "-Syu", "--noconfirm"]
+    raise ValueError(f"Unsupported action: {action!r}")
+
+
+def main(args):
+    action, packages = validate(args)
+    if os.geteuid() != 0 or not os.environ.get("PKEXEC_UID", "").isdecimal():
+        raise ValueError("Use Soopy to request administrator authorization via pkexec.")
+    os.environ.clear()
+    os.environ.update(PATH="/usr/bin", LC_ALL="C")
+    os.umask(0o022)
+    if not Path(PACMAN_BIN).is_file():
+        raise ValueError("pacman is not installed on this system.")
+    if LOCK_FILE.exists():
+        raise ValueError(
+            "Pacman database is locked (/var/lib/pacman/db.lck). "
+            "Wait for other package operations to finish."
+        )
+    cmd = pacman_argv(action, packages)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"pacman exited with status {proc.returncode}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+        print(f"soopy-helper: {err}", file=sys.stderr)
+        sys.exit(1)

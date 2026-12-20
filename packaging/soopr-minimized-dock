@@ -8,11 +8,11 @@ APP_ID = "soopr-minimized-dock"
 CSS = """
 window.dock { color: @window_fg_color; background: transparent; box-shadow: none; border: none; }
 .dock .glass {
-    background: @soopr_panel_bg;
-    border: 1px solid alpha(@window_fg_color, .18);
-    border-radius: 16px;
+    background: @soopr_bar_bg;
+    border: none;
+    border-radius: 0 0 16px 16px;
     box-shadow: none;
-    padding: 6px;
+    padding: 7px;
 }
 .dock button {
     color: @window_fg_color;

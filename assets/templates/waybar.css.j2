@@ -25,7 +25,7 @@
 
 /* Wallpaper-aware color and the selected surface opacity. */
 @define-color bar_bg_base {{ bar_bg_base.hex }};
-@define-color bar_bg {{ bar_bg_base | alpha(waybar_opacity) }};
+@define-color bar_bg {{ bar_bg_base | alpha(surface_opacity) }};
 @define-color bar_fg {{ bar_fg.hex }};
 {% if is_light %}
 @define-color bar_fg_dim {{ bar_fg | alpha(0.72) }};
@@ -50,6 +50,9 @@ tooltip.background {
     border-radius: 12px;
     box-shadow: none;
 }
+
+/* The compositor draws the two outer fillets against the top edge. */
+tooltip, tooltip.background { margin: 0; border-radius: 0 0 12px 12px; }
 
 tooltip > box,
 tooltip box,

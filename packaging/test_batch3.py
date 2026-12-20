@@ -201,6 +201,29 @@ class ClipboardTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_appearance_watermark_and_kelvin(self):
+        settings = runpy.run_path(str(HERE / "soopr-settings"), run_name="appearance_test")
+        cls = settings["Settings"]
+        with patch.object(cls, "switch") as switch, patch.object(cls, "slider", autospec=True,
+                side_effect=cls.slider) as slider:
+            window = cls(None)
+            self.addCleanup(window.shutdown)
+            switch.assert_any_call("Night Light", "night_light.enabled", False)
+            slider.assert_any_call(window, "Color Temperature", "night_light.temperature_k",
+                                   2500, 6500, 4500, " K")
+            key = "appearance.activate_linux_watermark"
+            self.assertIn(("Activate Linux Watermark", key, False),
+                          [c.args[:3] for c in switch.call_args_list])
+        persist = settings["persist"]
+        run = Mock()
+        with patch.dict(persist.__globals__, run=run):
+            for enabled in (True, False):
+                persist(key, enabled)
+                self.assertEqual([c.args for c in run.call_args_list], [
+                    ("sooprctl", "set-config", key, str(enabled).lower(), "--persist"),
+                    ("sooprctl", "reload")])
+                run.reset_mock()
+
     def test_apply_only_after_safe_precheck_and_persist_only_after_success(self):
         settings = runpy.run_path(str(HERE / "soopr-settings"), run_name="swap_page_test")
         cls = settings["Settings"]

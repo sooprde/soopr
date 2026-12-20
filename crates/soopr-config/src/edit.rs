@@ -145,7 +145,15 @@ fn edit_key(
         *enabled.decor_mut() = decor;
     }
     // TOML has no null literal. Resetting the override restores style-dependent opacity.
-    if dotted_key == "theme.glass_opacity" && parsed_value.as_str() == Some("auto") {
+    let opacity = matches!(dotted_key, "theme.glass_opacity" | "theme.surface_opacity");
+    let leaf_key = if opacity && current_table.contains_key("surface_opacity") {
+        "surface_opacity"
+    } else if opacity && current_table.contains_key("glass_opacity") {
+        "glass_opacity"
+    } else {
+        leaf_key
+    };
+    if opacity && parsed_value.as_str() == Some("auto") {
         current_table.remove(leaf_key);
     } else if let Some(existing_val) = current_table.get_mut(leaf_key).and_then(Item::as_value_mut)
     {
@@ -241,6 +249,40 @@ pub fn persist_dotted_keys_atomic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watermark_round_trips_through_atomic_settings_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path =
+            std::env::temp_dir().join(format!("soopr-watermark-{}.toml", std::process::id()));
+        fs::write(
+            &path,
+            "[appearance]\nactivate_linux_watermark = false # keep\n",
+        )?;
+        for enabled in [true, false] {
+            let result = persist_dotted_key_atomic(
+                &path,
+                "appearance.activate_linux_watermark",
+                &enabled.to_string(),
+            )?;
+            assert_eq!(result.config.appearance.activate_linux_watermark, enabled);
+            assert!(fs::read_to_string(&path)?.contains(&format!("= {enabled} # keep")));
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn surface_override_edits_keep_the_existing_key_and_comment() -> Result<(), ConfigError> {
+        let source = "[theme]\nsurface_opacity = '48%' # keep\n";
+        let updated = set_dotted_key_preserving_format(source, "theme.glass_opacity", "0.62")?;
+        assert!(updated.contains("surface_opacity = 0.62 # keep"));
+        assert!(!updated.contains("glass_opacity"));
+        let cleared =
+            set_dotted_key_preserving_format(&updated, "theme.surface_opacity", "'auto'")?;
+        assert!(!cleared.contains("surface_opacity"));
+        Ok(())
+    }
 
     #[test]
     fn idle_edit_updates_login_override() -> Result<(), ConfigError> {

@@ -48,6 +48,9 @@ search_pill = true
 liquid_fluid_level = "full" # off | subtle | full, capped by performance profile
 pinned_apps = ["kitty", "firefox", "soopr-files", "soopr-settings", "soopy"]
 
+[appearance]
+activate_linux_watermark = false
+
 [osd]
 enabled = true
 duration_ms = 1500
@@ -137,7 +140,7 @@ preset = "dark" # Initial selection before the first saved theme
 presets = ["dark", "light", "catppuccin-mocha", "catppuccin-latte"]
 bar_polarity = "theme"
 surface_style = "glass" # glass, frosted, solid
-# glass_opacity = 0.50 # Optional 0.25–1.0 override, omit to follow style and polarity
+# surface_opacity = 0.48 # 0.25–1.0 or "48%". Legacy glass_opacity is also supported.
 # cursor_size = 24 # Optional compositor and GTK cursor size in pixels
 
 [clock]
@@ -152,7 +155,7 @@ lock_timeout_secs = 300 # 0 = Never
 
 [autostart]
 commands = [
-    ["sooprtheme", "daemon", "--no-initial-sync"],
+    ["sooprtheme", "daemon", "--defer-wallpaper"],
     ["sh", "-c", '''
 : "${WAYLAND_DISPLAY:?missing Wayland display}" "${XDG_RUNTIME_DIR:?missing runtime directory}"
 start_wallpaper() {
@@ -198,8 +201,9 @@ match_app_id = "^soopr-power$"
 tier = "popup"
 anchor = "top-right"
 float = true
-blur = true
-rounding = 20.0
+blur = "live"
+no_shadow = true
+rounding = 0.0
 border_color = [0.0, 0.0, 0.0, 0.0]
 
 [[window_rule]]
@@ -207,8 +211,9 @@ match_app_id = "^soopr-quick-settings$"
 tier = "popup"
 anchor = "top-right"
 float = true
-blur = true
-rounding = 20.0
+blur = "live"
+no_shadow = true
+rounding = 0.0
 border_color = [0.0, 0.0, 0.0, 0.0]
 
 [[window_rule]]
@@ -223,7 +228,7 @@ border_color = [0.0, 0.0, 0.0, 0.0]
 match_app_id = "^soopr-launcher$"
 tier = "popup"
 float = true
-blur = false
+blur = "live"
 no_shadow = true
 rounding = 0.0
 border_color = [0.0, 0.0, 0.0, 0.0]
@@ -235,7 +240,8 @@ float = true
 anchor = "top-left"
 blur = "live"
 size = [860, 580]
-rounding = 18.0
+no_shadow = true
+rounding = 0.0
 border_color = [0.0, 0.0, 0.0, 0.0]
 
 [[window_rule]]
@@ -243,8 +249,9 @@ match_app_id = "^soopr-minimized-dock$"
 tier = "popup"
 float = true
 anchor = "top-cursor"
-blur = true
-rounding = 16.0
+blur = "live"
+no_shadow = true
+rounding = 0.0
 border_color = [0.0, 0.0, 0.0, 0.0]
 
 [[window_rule]]
@@ -261,9 +268,11 @@ match_app_id = '^(soopr-clock|org\.soopr\.Clock)$'
 tier = "popup"
 float = true
 anchor = "top-right"
-blur = true
+blur = "live"
 size = [356, 396]
-rounding = 20.0
+border_color = [0.0, 0.0, 0.0, 0.0]
+no_shadow = true
+rounding = 0.0
 
 [[window_rule]]
 match_app_id = "^soopr-settings$"
@@ -272,6 +281,15 @@ float = true
 center = true
 blur = true
 size = [840, 560]
+rounding = 18.0
+
+[[window_rule]]
+match_app_id = "^soopy$"
+tier = "popup"
+float = true
+center = true
+blur = true
+size = [920, 620]
 rounding = 18.0
 
 [[window_rule]]
@@ -303,7 +321,13 @@ rounding = 12.0
 # SwayNC Control Center + floating notifications: transparent surface regions are masked out
 # by `ignore_alpha`, so only the rounded glassmorphic cards receive live blur.
 [[layer_rule]]
-match_namespace = "^(swaync-control-center|swaync-notification-window)$"
+match_namespace = "^swaync-control-center$"
+blur = "live"
+ignore_alpha = 0.02
+geometry_corner_radius = 0.0
+
+[[layer_rule]]
+match_namespace = "^swaync-notification-window$"
 blur = true
 ignore_alpha = 0.20
 geometry_corner_radius = 18.0
@@ -472,12 +496,22 @@ action = { spawn = ["soopr-clipboard"] }
 [[bind]]
 mods = ["SUPER"]
 key = "p"
-action = { spawn = ["sh", "-c", "dir=\"${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots\"; mkdir -p \"$dir\"; file=\"$dir/snap-$(date +%Y%m%d-%H%M%S).png\"; grim -g \"$(slurp)\" \"$file\" && wl-copy < \"$file\" && notify-send 'Screenshot saved' \"$file\""] }
+action = { spawn = ["soopr-screenshot", "region"] }
+
+[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "s"
+action = { spawn = ["soopr-screenshot", "region"] }
 
 [[bind]]
 mods = []
 key = "Print"
-action = { spawn = ["sh", "-c", "dir=\"${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots\"; mkdir -p \"$dir\"; file=\"$dir/full-$(date +%Y%m%d-%H%M%S).png\"; grim \"$file\" && wl-copy < \"$file\" && notify-send 'Fullscreen captured' \"$file\""] }
+action = { spawn = ["soopr-screenshot", "full"] }
+
+[[bind]]
+mods = ["ALT"]
+key = "Print"
+action = { spawn = ["soopr-screenshot", "window"] }
 
 [[bind]]
 mods = ["SUPER", "SHIFT"]
@@ -746,7 +780,7 @@ key = "s"
 action = { toggle_special = "scratch" }
 
 [[bind]]
-mods = ["SUPER", "SHIFT"]
+mods = ["SUPER", "CTRL"]
 key = "s"
 action = { move_to_special = "scratch" }
 

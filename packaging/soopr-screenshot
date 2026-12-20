@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""One-shot Wayland screenshots in global logical coordinates."""
+import argparse
+from datetime import datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+def query(*args):
+    try:
+        reply = subprocess.run(["sooprctl", *args, "--json"], capture_output=True,
+                               timeout=3, check=True)
+        data = json.loads(reply.stdout)
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return []
+
+
+def window_geometry(windows):
+    for item in windows:
+        if not (item.get("focused") or item.get("is_focused")) or item.get("minimized"):
+            continue
+        try:
+            x, y, w, h = (item["rect"][key] for key in ("x", "y", "width", "height"))
+            if w > 0 and h > 0:
+                left, top = math.floor(x), math.floor(y)
+                return f"{left},{top} {math.ceil(x + w) - left}x{math.ceil(y + h) - top}"
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return None
+
+
+def accent():
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    try:
+        css = (cache / "soopr/theme/gtk4.css").read_text()
+        match = re.search(r"@define-color\s+accent_bg_color\s+(#[0-9a-fA-F]{6});", css)
+        if match:
+            return match[1]
+    except (OSError, UnicodeError):
+        pass
+    return "#89b4fa"
+
+
+def target(mode):
+    if mode == "region":
+        color = accent()
+        result = subprocess.run(["slurp", "-d", "-w", "2", "-c", color + "ff",
+                                 "-s", color + "30", "-b", "#10101880"],
+                                capture_output=True, text=True)
+        geometry = result.stdout.strip()
+        if result.returncode == 1 and not geometry and (
+                not result.stderr.strip() or "cancel" in result.stderr.lower()):
+            return None
+        result.check_returncode()
+        if not geometry:
+            return None
+        if not re.fullmatch(r"-?\d+,-?\d+ [1-9]\d*x[1-9]\d*", geometry):
+            raise ValueError("Invalid selection")
+        return ["-g", geometry]
+    if mode == "window":
+        geometry = window_geometry(query("window", "list"))
+        if geometry:
+            return ["-g", geometry]
+    monitors = [m for m in query("monitors") if m.get("name") and m.get("dpms_on", True)]
+    if not monitors:
+        raise ValueError("Could not identify the active soopr output")
+    active = next((m for m in monitors if m.get("focused")), monitors[0])
+    return ["-o", active["name"]]
+
+
+def capture(options):
+    directory = Path.home() / "Pictures/Screenshots"
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = datetime.now().strftime("soopr-%Y%m%d-%H%M%S")
+    with tempfile.NamedTemporaryFile(dir=directory, suffix=".png") as tmp:
+        subprocess.run(["grim", *options, tmp.name], timeout=20, check=True)
+        if tmp.read(8) != b"\x89PNG\r\n\x1a\n":
+            raise ValueError("grim did not produce a PNG")
+        # Publish only a completed file. Never overwrite a second shot in the same second.
+        path = directory / f"{stem}.png"
+        index = 1
+        while True:
+            try:
+                os.link(tmp.name, path)
+                break
+            except FileExistsError:
+                path = directory / f"{stem}-{index}.png"
+                index += 1
+    with path.open("rb") as png:
+        subprocess.run(["wl-copy", "--type", "image/png"], stdin=png, check=True, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["sooprctl", "osd", "show", "custom", "--value", "Screenshot copied"],
+                   timeout=3, stdout=subprocess.DEVNULL)
+    return path
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("full", "region", "window"))
+    args = parser.parse_args(argv)
+    try:
+        options = target(args.mode)
+        if options:
+            capture(options)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"soopr-screenshot: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

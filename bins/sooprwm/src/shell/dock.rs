@@ -14,8 +14,16 @@ use crate::state::Reveal;
 pub fn key(id: &str) -> String {
     let lower = id.trim().to_lowercase();
     let id = lower.strip_suffix(".desktop").unwrap_or(&lower);
-    id.strip_prefix("org.soopr.")
-        .map_or_else(|| id.to_owned(), |name| format!("soopr-{name}"))
+    id.strip_prefix("org.soopr.").map_or_else(
+        || id.to_owned(),
+        |name| {
+            if name == "soopy" {
+                String::from("soopy")
+            } else {
+                format!("soopr-{name}")
+            }
+        },
+    )
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -237,40 +245,39 @@ pub enum Hit {
 }
 
 impl Frame {
-    /// Smooth upward liquid-glass bulge height (`>= 0.0`) above `body.y - lift` at logical `x`.
-    /// Vanishes with zero slope at the capsule's rounded endcaps (`body.x + r` and
-    /// `body.x + body.width - r`) so the curved top meniscus joins both endcap arcs tangentially.
+    /// The zero set of a smooth union of vertical distance fields. The
+    /// capsule and every dome share the same rounded shoulder, so a dome can
+    /// lift the entire cap. The cubic correction and its first two derivatives
+    /// vanish at the edge of the blending band.
     #[must_use]
     pub fn bulge_at(&self, x: f64) -> f64 {
-        if self.domes.is_empty() {
-            return 0.;
+        let mut distance = 0_f64;
+        for &(cx, zoom) in &self.domes {
+            let height = zoom * 0.80;
+            if height <= 0. {
+                continue;
+            }
+            let dome = height * (((x - cx) / 88.).powi(2) - 1.);
+            let k = height * 0.9;
+            let h = (1. - (distance - dome).abs() / k).max(0.);
+            distance = distance.min(dome) - k * h.powi(3) / 6.;
         }
-        let r = CAPSULE_RADIUS
-            .min(self.body.width / 2.)
-            .min((self.body.height + self.lift) / 2.);
-        let inner_left = self.body.x + r;
-        let inner_right = self.body.x + self.body.width - r;
-        if inner_right <= inner_left || x <= inner_left || x >= inner_right {
-            return 0.;
-        }
-        let edge_dist = (x - inner_left).min(inner_right - x);
-        let t = (edge_dist / 14.).clamp(0., 1.);
-        let taper = t * t * (3. - 2. * t);
-        let blended = self
-            .domes
-            .iter()
-            .map(|&(cx, zoom)| {
-                let dx = x - cx;
-                (zoom * 0.80) * (-dx * dx / 2900.).exp()
-            })
-            .fold(0.0_f64, |acc, v| (acc * acc + v * v).sqrt());
-        blended * taper
+        -distance
     }
 
-    /// Logical Y coordinate of the top frosted-glass contour at `x`.
+    /// Superelliptic quarter caps have zero curvature where they join the
+    /// straight base. Apply the same profile to the fill, mask and rims.
+    pub fn contour_at(&self, x: f64, inset: f64) -> f64 {
+        let radius = (CAPSULE_RADIUS.min(self.body.width * 0.5) - inset).max(0.001);
+        let edge = (x - self.body.x).min(self.body.x + self.body.width - x) - inset;
+        let u = (1. - edge / radius).clamp(0., 1.);
+        let drop = radius * (1. - (1. - u.powi(3)).cbrt());
+        self.body.y - self.lift + inset + drop - self.bulge_at(x)
+    }
+
     #[must_use]
     pub fn contour_y(&self, x: f64) -> f64 {
-        self.body.y - self.lift - self.bulge_at(x)
+        self.contour_at(x, 0.)
     }
 
     /// Padded logical raster bounds enclosing the breathing capsule, fluid hover dome, and drop shadow.
@@ -818,6 +825,55 @@ mod tests {
     }
 
     #[test]
+    fn shoulders_join_both_endcaps_and_bell_tangentially() {
+        for width in [104., 360.] {
+            let f = Frame {
+                body: Rect::new(0., 100., width, HEIGHT),
+                domes: vec![(46., 23.), (width - 46., 23.)],
+                ..Default::default()
+            };
+            let h = 0.01;
+            for x in [
+                CAPSULE_RADIUS,
+                CAPSULE_RADIUS + 46.,
+                width / 2.,
+                width - CAPSULE_RADIUS - 46.,
+                width - CAPSULE_RADIUS,
+            ] {
+                let left = (f.contour_y(x) - f.contour_y(x - h)) / h;
+                let right = (f.contour_y(x + h) - f.contour_y(x)) / h;
+                assert!((right - left).abs() < 0.002);
+            }
+            for x in [CAPSULE_RADIUS, width - CAPSULE_RADIUS] {
+                assert!(f.bulge_at(x) > 12.);
+                let curvature =
+                    |x| (f.contour_y(x + h) - 2. * f.contour_y(x) + f.contour_y(x - h)) / (h * h);
+                assert!((curvature(x + h) - curvature(x - h)).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_icons_raise_the_cap_without_a_dent() {
+        for direction in [-1., 1.] {
+            let center = 180. + direction * (180. - 49.);
+            let frame = Frame {
+                body: Rect::new(0., 100., 360., HEIGHT),
+                domes: vec![(center, 23.)],
+                ..Default::default()
+            };
+            let mut previous = frame.contour_y(center);
+            for i in 1..=196 {
+                let x = center + direction * f64::from(i) * 0.25;
+                let y = frame.contour_y(x);
+                assert!(y >= previous && y.is_finite());
+                previous = y;
+            }
+            assert!(frame.bulge_at(center + direction * 40.) > 12.);
+        }
+    }
+
+    #[test]
     fn fluid_capsule_contour_wraps_magnified_icons_and_degrades_in_power_saver()
     -> Result<(), String> {
         let cfg = DockConfig::default();
@@ -884,6 +940,57 @@ mod tests {
         assert_eq!((saver_frame.lift, saver_frame.swell), (0., 0.));
         assert!(saver_frame.domes.is_empty());
         assert!(saver_frame.highlight.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn soopy_shopping_bag_dock_slot_resolves_launch_and_deduplicates() -> Result<(), String> {
+        use crate::shell::icons::{Icons, utility};
+
+        let cfg = DockConfig::default();
+        assert!(cfg.pinned_apps.iter().any(|p| p == "soopy"));
+        for alias in [
+            "soopy",
+            "soopy.desktop",
+            "org.soopr.soopy",
+            "org.soopr.Soopy.desktop",
+        ] {
+            assert_eq!(key(alias), "soopy");
+            assert!(utility(alias));
+            assert_eq!(
+                Icons::default().launch(alias),
+                Some(vec![String::from("soopy")])
+            );
+        }
+
+        let mut dock = Dock::default();
+        dock.update(
+            scene(&cfg),
+            apps(&cfg, std::iter::empty()),
+            std::iter::empty(),
+        );
+        let frame = dock.frame.as_ref().ok_or("missing dock frame")?;
+        let soopy_icon = frame
+            .icons
+            .iter()
+            .find(|i| i.app.name == "soopy")
+            .ok_or("soopy icon missing from default dock")?;
+        assert!(soopy_icon.app.pinned && soopy_icon.app.window.is_none());
+        assert_eq!(soopy_icon.app.click(), Action::Launch);
+        let (cx, cy) = soopy_icon.rect.center();
+        assert_eq!(frame.hit(cx, cy), Some(Hit::App(soopy_icon.app.clone())));
+
+        let win = Target {
+            focused: true,
+            ..target()
+        };
+        let running = apps(&cfg, [("org.soopr.soopy", win)].into_iter());
+        assert_eq!(running.len(), cfg.pinned_apps.len());
+        let bound = running
+            .iter()
+            .find(|a| a.name == "soopy")
+            .ok_or("soopy entry missing")?;
+        assert_eq!(bound.click(), Action::Minimize);
         Ok(())
     }
 }

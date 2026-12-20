@@ -28,6 +28,18 @@ class ShellTests(unittest.TestCase):
         self.addCleanup(window.destroy)
         return window
 
+    @staticmethod
+    def present(window):
+        import time
+        window.present()
+        ctx = ui.GLib.MainContext.default()
+        deadline = time.monotonic() + 0.5
+        while window.get_width() <= 0 and time.monotonic() < deadline:
+            ctx.iteration(False)
+            time.sleep(0.002)
+        while ctx.pending():
+            ctx.iteration(False)
+
     def test_native_dock_suppresses_only_waybar(self):
         windows = [{"id": 1, "app_id": "kitty"}]
         with patch.object(subprocess, "check_output") as status:
@@ -187,6 +199,36 @@ class ShellTests(unittest.TestCase):
         self.addCleanup(namespace.stop)
         return cls(self.window()), directory
 
+    def test_launcher_overlay_owns_the_entire_output(self):
+        layer = Mock()
+        window = self.window()
+        with patch.dict(launcher["overlay"].__globals__, Launcher=Mock()):
+            launcher["overlay"](window, layer)
+        layer.set_layer.assert_called_once_with(window, layer.Layer.OVERLAY)
+        layer.set_exclusive_zone.assert_called_once_with(window, -1)
+        layer.set_keyboard_mode.assert_called_once_with(window, layer.KeyboardMode.EXCLUSIVE)
+        layer.set_respect_close.assert_called_once_with(window, True)
+        for edge in (layer.Edge.LEFT, layer.Edge.RIGHT, layer.Edge.TOP, layer.Edge.BOTTOM):
+            layer.set_margin.assert_any_call(window, edge, 0)
+            layer.set_anchor.assert_any_call(window, edge, True)
+
+    def test_launcher_yields_to_picker_and_returns_after_cancel_or_selection(self):
+        view, root = self.launcher_view([])
+        self.present(view.window)
+        for folder in (True, False):
+            picker = Mock()
+            with patch.object(Gtk, "FileDialog", return_value=picker):
+                view.choose(Mock(), folder)
+                self.assertFalse(view.window.get_visible())
+                request = picker.select_folder if folder else picker.open
+                parent, _, selected = request.call_args.args
+                self.assertIsNone(parent)
+                picker.select_folder_finish.return_value = None
+                picker.open_finish.return_value.get_path.return_value = str(root / "file")
+                selected(picker, Mock())
+                self.assertTrue(view.window.get_visible())
+                self.assertEqual(len(view.shortcuts), 0 if folder else 1)
+
     def test_launcher_catalog(self):
         entries = []
         for name in (*ui.SYSTEM, "soopr-minimized-dock", "example"):
@@ -295,7 +337,7 @@ class ShellTests(unittest.TestCase):
         self.assertFalse(add.get_always_show_arrow())
         self.assertIsInstance(add.get_child(), Gtk.DrawingArea)
         self.assertEqual(add.get_prev_sibling(), view.pill)
-        view.window.present()
+        self.present(view.window)
 
         def context(item):
             tile = view.stack.get_visible_child().get_child_at(view.matches.index(item), 0)
@@ -355,7 +397,7 @@ class ShellTests(unittest.TestCase):
     def test_shortcut_context(self):
         view, root = self.launcher_view([])
         view.update(root, "Docs")
-        view.window.present()
+        self.present(view.window)
 
         def menu():
             tile = view.stack.get_visible_child().get_child_at(0, 0)

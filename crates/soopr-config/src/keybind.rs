@@ -619,7 +619,7 @@ pub fn default_keybinds() -> Vec<KeybindConfigEntry> {
             submap: default_submap_name(),
         },
         KeybindConfigEntry {
-            mods: sup_shift(),
+            mods: vec!["SUPER".into(), "CTRL".into()],
             key: String::from("s"),
             action: BindAction::MoveToSpecial {
                 name: String::from("scratch"),

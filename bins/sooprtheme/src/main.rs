@@ -110,6 +110,10 @@ struct DaemonArgs {
     /// Skip initial live sync on daemon startup.
     #[arg(long = "no-initial-sync")]
     no_initial_sync: bool,
+
+    /// Publish the saved desktop palette immediately, leaving wallpaper to the session launcher.
+    #[arg(long, conflicts_with = "no_initial_sync")]
+    defer_wallpaper: bool,
 }
 
 #[derive(Debug, Args)]
@@ -424,17 +428,18 @@ fn execute_theme_application(
     )?;
 
     // Palette cache hits only save extraction work. Every live Set must reach img.
-    let (compositor_updated, wallpaper_applied) = if sync != SyncMode::CacheOnly {
+    let (compositor_updated, qt_updated, wallpaper_applied) = if sync != SyncMode::CacheOnly {
         let image = effective_wallpaper
             .as_deref()
             .filter(|_| sync == SyncMode::Apply);
         let report = orchestrate_live_sync(&palette, image, paths.compositor_socket.as_deref());
         (
             report.compositor_updated,
+            report.qt_updated,
             image.map(|_| report.wallpaper_applied),
         )
     } else {
-        (false, None)
+        (false, false, None)
     };
 
     // A failed daemon transition must not mark the requested image as active.
@@ -468,6 +473,7 @@ fn execute_theme_application(
         elapsed_us,
         rendered_files: rendered.len(),
         compositor_updated,
+        qt_updated,
         wallpaper_applied,
         uniforms: palette.to_gpu_uniforms(),
     };
@@ -649,13 +655,18 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
     }
 
     let mut active_state = load_persisted_state(&paths.state_file_path());
+    let initial_sync = if args.defer_wallpaper {
+        SyncMode::Refresh
+    } else {
+        SyncMode::for_set(!args.no_initial_sync)
+    };
     let mut last_summary = match execute_theme_application(
         &paths,
         &active_state.preset,
         active_state.wallpaper.as_deref(),
         active_state.mode,
         active_state.bar_polarity,
-        SyncMode::for_set(!args.no_initial_sync),
+        initial_sync,
     ) {
         Ok((_, summary)) => summary,
         Err(err) => {
@@ -670,7 +681,7 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
                 None,
                 active_state.mode,
                 active_state.bar_polarity,
-                SyncMode::for_set(!args.no_initial_sync),
+                initial_sync,
             )
             .map_err(|e| format!("built-in fallback failed: {e}"))?;
             summary
@@ -1468,6 +1479,7 @@ mod tests {
                 palette_cache_dir: Some(daemon_cache),
                 output_dir: Some(daemon_out),
                 no_initial_sync: true,
+                defer_wallpaper: false,
             })
         });
 

@@ -1,3 +1,4 @@
+pub mod decorations;
 pub mod dock;
 pub mod icons;
 pub mod osd;

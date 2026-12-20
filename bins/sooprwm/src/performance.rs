@@ -232,6 +232,10 @@ impl Performance {
         }
     }
 
+    pub fn power_saver(&self) -> bool {
+        self.effective == Tier::PowerSaver
+    }
+
     pub fn liquid_level(&self, cfg: &SooprConfig) -> soopr_config::schema::LiquidLevel {
         use soopr_config::schema::LiquidLevel;
         let cap = match self.effective {

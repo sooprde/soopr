@@ -12,6 +12,15 @@ export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
 export MOZ_ENABLE_WAYLAND=1
 export QT_QPA_PLATFORM="wayland;xcb"
 export QT_AUTO_SCREEN_SCALE_FACTOR=1
+# Arch's qtct platform plugins accept both version names. Respect explicit
+# user choices and leave Qt defaults intact when neither plugin is installed.
+if [ -z "${QT_QPA_PLATFORMTHEME:-}" ]; then
+    if [ -f /usr/lib/qt6/plugins/platformthemes/libqt6ct.so ] || command -v qt6ct >/dev/null 2>&1; then
+        export QT_QPA_PLATFORMTHEME=qt6ct
+    elif [ -f /usr/lib/qt/plugins/platformthemes/libqt5ct.so ] || command -v qt5ct >/dev/null 2>&1; then
+        export QT_QPA_PLATFORMTHEME=qt5ct
+    fi
+fi
 export SDL_VIDEODRIVER=wayland
 export CLUTTER_BACKEND=wayland
 export ELECTRON_OZONE_PLATFORM_HINT=auto
@@ -62,6 +71,7 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
         XDG_SESSION_TYPE \
         MOZ_ENABLE_WAYLAND \
         QT_QPA_PLATFORM \
+        ${QT_QPA_PLATFORMTHEME:+QT_QPA_PLATFORMTHEME} \
         SDL_VIDEODRIVER \
         ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true
 elif command -v systemctl >/dev/null 2>&1; then
@@ -71,6 +81,7 @@ elif command -v systemctl >/dev/null 2>&1; then
         XDG_SESSION_TYPE \
         MOZ_ENABLE_WAYLAND \
         QT_QPA_PLATFORM \
+        ${QT_QPA_PLATFORMTHEME:+QT_QPA_PLATFORMTHEME} \
         SDL_VIDEODRIVER \
         ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true
 fi

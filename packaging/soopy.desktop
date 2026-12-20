@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Soopy
+GenericName=App Shop
+Comment=Adaptive glass storefront for Soopr ecosystem and official Arch packages
+Exec=soopy
+Icon=soopy
+Terminal=false
+Categories=System;PackageManager;GTK;
+Keywords=store;shop;packages;pacman;soopr;apps;install;
+StartupWMClass=soopy

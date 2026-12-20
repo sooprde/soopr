@@ -19,7 +19,6 @@ use crate::{
     ThemeError, ThemePolarity,
     contrast::{RgbColor, shift_oklch_lightness},
     default_user_config_root,
-    extract::{BAR_BG_ALPHA_LIGHT_MAX, BAR_BG_ALPHA_LIGHT_MIN, BAR_BG_ALPHA_MAX, BAR_BG_ALPHA_MIN},
     palette::{GlassTokens, SemanticPalette},
 };
 
@@ -225,24 +224,8 @@ pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path
         cursor_size => palette.gtk.cursor_size,
     };
 
-    let (alpha_min, alpha_max) = match eff_bar_pol {
-        ThemePolarity::Dark => (BAR_BG_ALPHA_MIN, BAR_BG_ALPHA_MAX),
-        ThemePolarity::Light => (BAR_BG_ALPHA_LIGHT_MIN, BAR_BG_ALPHA_LIGHT_MAX),
-    };
-    let raw_bar_alpha = if palette.bar_bg_alpha.is_finite() && palette.bar_bg_alpha > 0.0 {
-        palette.bar_bg_alpha.clamp(alpha_min, alpha_max)
-    } else {
-        SemanticPalette::default_bar_bg_alpha_for_polarity(eff_bar_pol)
-    };
-    let bar_alpha_rounded = (f64::from(raw_bar_alpha) * 10_000.0).round() / 10_000.0;
-    let bar_alpha_str = format_alpha_clean(bar_alpha_rounded);
     let bar_bg_rgb = palette.effective_bar_bg_rgb();
     let bar_fg_rgb = palette.effective_bar_fg_rgb();
-    let bar_bg_rgba = format!(
-        "rgba({}, {}, {}, {})",
-        bar_bg_rgb.r, bar_bg_rgb.g, bar_bg_rgb.b, bar_alpha_str
-    );
-
     let cc_alpha_raw = if palette.glass.cc_bg_alpha.is_finite() && palette.glass.cc_bg_alpha > 0.0 {
         palette.glass.cc_bg_alpha.clamp(0.0, 1.0)
     } else {
@@ -250,6 +233,11 @@ pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path
     };
     let cc_alpha_rounded = (f64::from(cc_alpha_raw) * 10_000.0).round() / 10_000.0;
     let cc_alpha_str = format_alpha_clean(cc_alpha_rounded);
+    let bar_bg_rgba = format!(
+        "rgba({}, {}, {}, {})",
+        bar_bg_rgb.r, bar_bg_rgb.g, bar_bg_rgb.b, cc_alpha_str
+    );
+
     let cc_bg_rgb = palette.glass.cc_bg;
     let cc_bg_rgba = format!(
         "rgba({}, {}, {}, {})",
@@ -306,7 +294,7 @@ pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path
         bar_is_dark => bar_is_dark,
         wallpaper => wallpaper_str,
         top_luminance_y => palette.top_luminance_y,
-        bar_bg_alpha => bar_alpha_rounded,
+        bar_bg_alpha => cc_alpha_rounded,
         bar_bg_base => Value::from_object(TemplateColor(bar_bg_rgb)),
         bar_bg => bar_bg_rgba,
         bar_fg => Value::from_object(TemplateColor(bar_fg_rgb)),
@@ -530,6 +518,27 @@ mod tests {
     }
 
     #[test]
+    fn surface_token_overrides_wallpaper_alpha_in_every_template() -> Result<(), ThemeError> {
+        for &preset in SemanticPalette::curated_cycle_preset_names() {
+            let mut pal = SemanticPalette::load_preset(preset, &[], PolarityPolicy::Auto)?;
+            pal.bar_bg_alpha = 0.89;
+            pal.set_surface_style("frosted", Some(0.48));
+            let values = render_template_str(
+                "{{ surface_opacity }} {{ bar_bg_alpha }} {{ waybar_opacity }} {{ cc_bg_alpha }}",
+                &pal,
+                None,
+            )?;
+            assert_eq!(values, "0.48 0.48 0.48 0.48");
+            let rgba = format!("rgba({}, 0.48)", pal.effective_bar_bg_rgb().rgb_csv());
+            for source in [BUILTIN_WAYBAR_J2, BUILTIN_GTK4_J2, BUILTIN_SWAYNC_J2] {
+                let css = render_template_str(source, &pal, None)?;
+                assert!(css.contains(&rgba));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn surfaces_follow_style_polarity_and_override() -> Result<(), ThemeError> {
         for (preset, glass, frost, card, border) in [
             ("dark", "0.48", "0.74", "0.08", "0.16"),
@@ -595,6 +604,9 @@ mod tests {
                 assert!(!waybar.contains("bar_tooltip"));
                 for (source, prefix) in [(BUILTIN_GTK4_J2, "soopr"), (BUILTIN_SWAYNC_J2, "cc")] {
                     let css = render_template_str(source, &palette, None)?;
+                    assert!(css.contains(&format!(
+                        "@define-color {prefix}_bar_bg rgba({bar}, {expected});"
+                    )));
                     for (key, value) in [
                         ("panel_bg", bg.clone()),
                         ("card_bg", format!("rgba(255, 255, 255, {card})")),
@@ -605,6 +617,17 @@ mod tests {
                     ] {
                         assert!(css.contains(&format!("@define-color {prefix}_{key} {value};")));
                     }
+                }
+                let center = render_template_str(BUILTIN_SWAYNC_J2, &palette, None)?;
+                for (name, color) in [
+                    ("bg", palette.colors.bg_surface0),
+                    ("hover", palette.colors.bg_surface1),
+                    ("active", palette.colors.accent_primary),
+                ] {
+                    assert!(center.contains(&format!(
+                        "@define-color cc_button_{name} rgba({}, {expected});",
+                        color.rgb_csv()
+                    )));
                 }
                 let fuzzel = render_template_str(BUILTIN_FUZZEL_J2, &palette, None)?;
                 let hex = palette.glass.cc_bg.hex_rgba(palette.glass.cc_bg_alpha);

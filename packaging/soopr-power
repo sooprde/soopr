@@ -11,11 +11,7 @@ COMMANDS = {"Lock": ("hyprlock",), "Hibernate": ("systemctl", "hibernate"),
 POPUP_WIDTH, POPUP_HEIGHT = 268, 248
 UNAVAILABLE = "Hibernate requires disk swap with resume configured"
 CSS = """
-window.power { background: transparent; border-radius: 20px; }
-.power .panel {
-    padding: 12px; border-radius: 20px;
-    background: @soopr_panel_bg; border: 1px solid @soopr_panel_border;
-}
+.power .panel { padding: 12px; }
 .power button.card {
     background: @soopr_card_bg; border: 1px solid @soopr_panel_border;
     border-radius: 17px; padding: 7px; min-width: 100px; min-height: 90px;
@@ -109,7 +105,8 @@ def build(window, locked=False):
     window.set_resizable(False)
     window.set_default_size(POPUP_WIDTH, POPUP_HEIGHT)
     window.add_css_class("power")
-    ui.style(window, CSS)
+    window.add_css_class("bar-popup")
+    ui.style(window, ui.BAR_CSS + CSS)
     center = Gtk.Align.CENTER
     panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
                     css_classes=["panel"])

@@ -36,6 +36,13 @@ const COMPANION_DEFAULTS: &[(&str, &str)] = &[
     ("waybar/style.css", DEFAULT_WAYBAR_STYLE),
     ("swaync/config.json", DEFAULT_SWAYNC_CONFIG),
     ("swaync/style.css", DEFAULT_SWAYNC_STYLE),
+    // Only seed the soopr session. Respect existing portal/backend preferences.
+    (
+        "xdg-desktop-portal/soopr-portals.conf",
+        "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Settings=gtk\n",
+    ),
+    // The compositor fills this import only for the lifetime of the session.
+    ("soopr/gtk-frame.css", ""),
     ("gtk-3.0/gtk.css", DEFAULT_GTK3_CSS),
     ("gtk-4.0/gtk.css", DEFAULT_GTK4_CSS),
     ("kitty/kitty.conf", DEFAULT_KITTY_CONF),
@@ -542,6 +549,46 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_shortcuts_resolve_in_both_default_keymaps()
+    -> Result<(), crate::schema::ConfigError> {
+        use crate::keybind::{BindAction, KeyLookupQuery, ModifiersMask};
+        use xkbcommon::xkb::keysyms::{KEY_Print, KEY_S, KEY_Sys_Req, KEY_s};
+        for source in ["", DEFAULT_SOOPR_TOML] {
+            let cfg =
+                crate::schema::parse_and_validate_str(source, std::path::Path::new("soopr.toml"))?;
+            for (raw_keysym, modified_keysym, mode) in [
+                (KEY_Print, KEY_Print, "full"),
+                (KEY_s, KEY_S, "region"),
+                (KEY_Print, KEY_Sys_Req, "window"),
+            ] {
+                let action = cfg.keymap.match_key(KeyLookupQuery {
+                    submap: "default",
+                    mods: ModifiersMask {
+                        logo: mode == "region",
+                        shift: mode == "region",
+                        alt: mode == "window",
+                        ctrl: false,
+                    },
+                    raw_keysym,
+                    modified_keysym,
+                    raw_keycode: 0,
+                    on_release: false,
+                    is_repeat: false,
+                    session_locked: false,
+                });
+                assert_eq!(
+                    action,
+                    Some(Some(BindAction::Spawn(vec![
+                        "soopr-screenshot".into(),
+                        mode.into()
+                    ])))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn settings_defaults_compile() -> Result<(), crate::schema::ConfigError> {
         let validated = crate::schema::parse_and_validate_str(
             DEFAULT_SOOPR_TOML,
@@ -569,6 +616,7 @@ mod tests {
             "soopr-quick-settings",
             "soopr-spotlight",
             "soopr-clipboard",
+            "soopy",
         ] {
             assert!(validated.placement_rules.iter().any(|r| {
                 r.tier == Some(crate::schema::WindowTier::Popup) && r.matches(app, "")
@@ -663,7 +711,7 @@ action = { spawn = ["soopr-monitor"] }"#
         assert!(cfg.window_rule.iter().any(|rule| {
             rule.anchors_top_right("soopr-clock", "Clock")
                 && rule.anchors_top_right("org.soopr.Clock", "Clock")
-                && rule.rounding == Some(20.0)
+                && rule.rounding == Some(0.0)
                 && !rule.anchors_top_right("other", "Clock")
                 && rule.float == Some(true)
                 && rule.size == Some([356.0, 396.0])
@@ -747,9 +795,12 @@ action = { spawn = ["soopr-monitor"] }"#
             cursor += found.unwrap_or(0) + needle.len();
         }
         for cmd in [
-            "nmcli radio wifi",
-            "bluetoothctl power",
-            "hotspot",
+            "soopr-quick-settings --mode connectivity --expand wifi",
+            "sooprctl caffeine status --json",
+            "sooprctl caffeine toggle",
+            "soopr-quick-settings --mode nightlight",
+            "sooprctl night-light status --json",
+            "sooprctl night-light set toggle --persist",
             "swaync-client -d",
             "soopr-wallpaper-picker",
             "soopr-settings",
@@ -896,7 +947,7 @@ action = { spawn = ["soopr-monitor"] }"#
 
         let updated_waybar = fs::read_to_string(root.join("waybar/config.jsonc"))?;
         assert!(updated_waybar.contains("custom/network"));
-        assert!(updated_waybar.contains("custom/caffeine"));
+        assert!(!updated_waybar.contains("custom/caffeine"));
         assert!(updated_waybar.contains("custom/battery"));
         assert_eq!(
             fs::read_to_string(root.join("kitty/kitty.conf"))?,
@@ -923,7 +974,9 @@ action = { spawn = ["soopr-monitor"] }"#
         assert!(DEFAULT_SWAYNC_CONFIG.contains("\"positionX\": \"right\""));
         assert!(DEFAULT_SWAYNC_CONFIG.contains("\"positionY\": \"top\""));
         assert!(DEFAULT_SWAYNC_CONFIG.contains("\"notification-grouping\": false"));
-        assert!(DEFAULT_SWAYNC_CONFIG.contains("\"layer-shell-cover-screen\": false"));
+        // Let SwayNC catch outside clicks below Waybar, while keeping the bar clickable.
+        assert!(DEFAULT_SWAYNC_CONFIG.contains("\"layer-shell-cover-screen\": true"));
+        assert!(DEFAULT_SWAYNC_CONFIG.contains("\"control-center-exclusive-zone\": true"));
         assert!(DEFAULT_SWAYNC_CONFIG.contains("\"notification-window-height\": -1"));
         assert!(
             DEFAULT_SWAYNC_STYLE.contains(".floating-notifications .notification-row,\n.floating-notifications.background .notification-row")

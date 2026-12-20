@@ -134,6 +134,8 @@ pub struct ThemeApplySummary {
     pub rendered_files: usize,
     pub compositor_updated: bool,
     #[serde(default)]
+    pub qt_updated: bool,
+    #[serde(default)]
     pub wallpaper_applied: Option<bool>,
     pub uniforms: ThemeGpuUniforms,
 }

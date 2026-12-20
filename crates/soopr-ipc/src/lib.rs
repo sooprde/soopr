@@ -21,6 +21,22 @@ pub use response::{
 /// Environment variable pointing to `sooprwm`'s active Unix domain control socket.
 pub const SOOPR_SOCKET_ENV: &str = "SOOPR_SOCKET";
 
+/// Shared by the native renderer and the theme template producer. The
+/// configured alpha applies to the tint once, independently of blur strength.
+#[must_use]
+pub fn surface_opacity(style: &str, dark: bool, opacity: Option<f32>) -> f32 {
+    opacity.filter(|v| v.is_finite()).map_or_else(
+        || match (style, dark) {
+            ("solid", _) => 1.,
+            ("frosted", true) => 0.74,
+            ("frosted", false) => 0.80,
+            (_, true) => 0.48,
+            (_, false) => 0.62,
+        },
+        |v| v.clamp(0.25, 1.),
+    )
+}
+
 /// Pre-validated sRGB uniform colors pushed from `sooprtheme` to `sooprwm` GPU shaders.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThemeGpuUniforms {

@@ -557,8 +557,8 @@ CSS = """
 window.monitor { background: transparent; border: none; box-shadow: none;
     color: @window_fg_color; font-family: Inter, "Noto Sans", sans-serif;
     font-size: 13px; font-variant-numeric: tabular-nums; }
-.monitor .panel { background: @soopr_panel_bg; border-radius: 18px;
-    border: 1px solid @soopr_panel_border; }
+.monitor .panel { background: @soopr_bar_bg; border-radius: 0 0 18px 18px;
+    border: none; }
 .monitor .header { padding: 0 16px 0 20px; min-height: 52px;
     border-bottom: 1px solid @soopr_panel_border; }
 .monitor .sidebar { background: @soopr_card_bg; padding: 16px 10px;
@@ -605,6 +605,7 @@ FALLBACK = """
 @define-color destructive_bg_color #f38ba8;
 @define-color destructive_fg_color #11111b;
 @define-color soopr_panel_bg alpha(@window_bg_color, .48);
+@define-color soopr_bar_bg @soopr_panel_bg;
 @define-color soopr_card_bg rgba(255,255,255,.08);
 @define-color soopr_panel_border rgba(255,255,255,.16);
 """

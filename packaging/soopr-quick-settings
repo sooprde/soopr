@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Transient battery, phone-style connectivity, performance and Night Light controls."""
+import argparse
 import json
 import math
+import os
 import secrets
 import shutil
 import socket
@@ -10,11 +12,10 @@ import subprocess
 import sys
 import threading
 
-import gi
-gi.require_version("Pango", "1.0")
-from gi.repository import Pango
-
 import soopr_ui as ui
+from soopr_network import (empty_snapshot, parse_bt_devices, parse_bt_info,
+                           query_connectivity_snapshot, run_cmd, set_wifi_power)
+from soopr_wifi import WifiPanel, ellipsized
 from soopr_ui import Gdk, Gio, GLib, Gtk
 
 PROFILES = {"power_saver": "Power Saver", "balanced": "Balanced",
@@ -22,11 +23,7 @@ PROFILES = {"power_saver": "Power Saver", "balanced": "Balanced",
 PANES = ("wifi", "bluetooth", "hotspot")
 WIDTH = 418
 CSS = """
-window.quick { background: transparent; border-radius: 20px; }
-.quick .panel {
-    padding: 12px; border-radius: 20px;
-    background: @soopr_panel_bg; border: 1px solid @soopr_panel_border;
-}
+.quick .panel { padding: 12px; }
 .quick .quick-card {
     color: @window_fg_color;
     background: @soopr_card_bg; border: 1px solid @soopr_panel_border;
@@ -133,7 +130,6 @@ window.quick { background: transparent; border-radius: 20px; }
 .quick .segments button.selected {
     border-color: @accent_bg_color; background: alpha(@accent_bg_color, .25);
 }
-.quick switch { background: alpha(@window_fg_color, .18); border: none; }
 .quick switch:checked, .quick scale highlight { background: @accent_bg_color; }
 .quick switch slider, .quick scale slider { background: @window_fg_color; box-shadow: none; }
 .quick scale { padding: 6px 8px; }
@@ -151,321 +147,16 @@ def ctl(*args):
         return {}
 
 
-def run_cmd(argv, timeout=5):
-    try:
-        res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
-        return res.returncode, res.stdout or "", res.stderr or ""
-    except (OSError, subprocess.SubprocessError) as err:
-        return -1, "", str(err)
-
-
 def parse_cli_args(argv):
-    expand = None
-    i = 1
-    while i < len(argv):
-        arg = argv[i]
-        if arg == "--expand" and i + 1 < len(argv):
-            cand = argv[i + 1].strip().lower()
-            if cand in PANES:
-                expand = cand
-            i += 2
-            continue
-        if arg.startswith("--expand="):
-            cand = arg.split("=", 1)[1].strip().lower()
-            if cand in PANES:
-                expand = cand
-        i += 1
-    return expand
-
-
-def split_nmcli_terse(line):
-    """Splits a `nmcli -t` line on unescaped `:`, unescaping `\\:` and `\\\\`."""
-    fields, buf, escaped = [], [], False
-    for ch in line:
-        if escaped:
-            buf.append(ch)
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == ":":
-            fields.append("".join(buf))
-            buf.clear()
-        else:
-            buf.append(ch)
-    if escaped:
-        buf.append("\\")
-    fields.append("".join(buf))
-    return fields
-
-
-def signal_bars(signal):
-    try:
-        val = max(0, min(100, int(signal)))
-    except (TypeError, ValueError):
-        return 0
-    if val >= 75:
-        return 4
-    if val >= 50:
-        return 3
-    if val >= 25:
-        return 2
-    return 1 if val > 0 else 0
-
-
-def signal_glyph(bars):
-    levels = ("▂   ", "▂▄  ", "▂▄▆ ", "▂▄▆█")
-    return levels[max(0, min(4, int(bars))) - 1] if bars > 0 else "·   "
-
-
-def parse_wifi_radio(text):
-    token = (text or "").strip().splitlines()
-    if not token:
-        return None
-    first = token[0].strip().lower()
-    if first == "enabled":
-        return True
-    if first == "disabled":
-        return False
-    return None
-
-
-def parse_wifi_list(text):
-    """Parses `nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY,DEVICE device wifi list`."""
-    by_ssid = {}
-    for raw in (text or "").splitlines():
-        if not raw.strip():
-            continue
-        parts = split_nmcli_terse(raw)
-        if len(parts) < 4:
-            continue
-        in_use = parts[0].strip() == "*"
-        ssid = parts[1].strip()
-        if not ssid:
-            continue
-        try:
-            sig = max(0, min(100, int(parts[2].strip())))
-        except ValueError:
-            sig = 0
-        security = parts[3].strip()
-        device = parts[4].strip() if len(parts) > 4 else ""
-        secured = bool(security and security != "--")
-        entry = {
-            "ssid": ssid,
-            "signal": sig,
-            "bars": signal_bars(sig),
-            "security": security if secured else "Open",
-            "secured": secured,
-            "in_use": in_use,
-            "device": device,
-        }
-        prev = by_ssid.get(ssid)
-        if prev is None or (in_use and not prev["in_use"]) or (
-                in_use == prev["in_use"] and sig > prev["signal"]):
-            by_ssid[ssid] = entry
-    return sorted(by_ssid.values(), key=lambda e: (not e["in_use"], -e["signal"], e["ssid"].casefold()))
-
-
-def parse_active_connections(text, ap_profiles=None):
-    """Parses `nmcli -t -f NAME,TYPE,DEVICE connection show --active`."""
-    ap_map = dict(ap_profiles or {})
-    info = {
-        "wifi_ssid": None,
-        "wifi_conn": None,
-        "wifi_dev": None,
-        "ethernet": None,
-        "hotspot_active": False,
-        "hotspot_conn": None,
-        "hotspot_ssid": None,
-    }
-    for raw in (text or "").splitlines():
-        if not raw.strip():
-            continue
-        parts = split_nmcli_terse(raw)
-        if len(parts) < 3:
-            continue
-        name, ctype, dev = parts[0].strip(), parts[1].strip(), parts[2].strip()
-        if ctype == "802-3-ethernet" and not info["ethernet"]:
-            info["ethernet"] = name
-        elif ctype == "802-11-wireless":
-            is_ap = name in ap_map or name.casefold() == "hotspot"
-            if is_ap:
-                info["hotspot_active"] = True
-                info["hotspot_conn"] = name
-                info["hotspot_ssid"] = ap_map.get(name) or name
-            elif not info["wifi_conn"]:
-                info["wifi_conn"] = name
-                info["wifi_ssid"] = name
-                info["wifi_dev"] = dev
-    return info
-
-
-def wifi_connect_argv(ssid, password=None, saved_profile=None):
-    """Builds a shell-free `nmcli` argv for connecting to `ssid`."""
-    if saved_profile and not password:
-        return ["nmcli", "connection", "up", "id", saved_profile]
-    argv = ["nmcli", "device", "wifi", "connect", ssid]
-    if password:
-        argv.extend(["password", password])
-    return argv
-
-
-def parse_bt_show(text):
-    raw = text or ""
-    if not raw.strip() or "No default controller available" in raw:
-        return {"available": False, "powered": False, "discovering": False}
-    powered = False
-    discovering = False
-    found_controller = False
-    for line in raw.splitlines():
-        s = line.strip()
-        if s.startswith("Controller "):
-            found_controller = True
-        elif s.startswith("Powered:"):
-            powered = s.split(":", 1)[1].strip().lower() == "yes"
-            found_controller = True
-        elif s.startswith("Discovering:"):
-            discovering = s.split(":", 1)[1].strip().lower() == "yes"
-    return {"available": found_controller, "powered": powered, "discovering": discovering}
-
-
-def parse_bt_devices(text):
-    devices = []
-    seen = set()
-    for line in (text or "").splitlines():
-        s = line.strip()
-        if not s.startswith("Device "):
-            continue
-        parts = s.split(None, 2)
-        if len(parts) < 2:
-            continue
-        mac = parts[1].strip()
-        if len(mac) != 17 or mac.count(":") != 5 or mac in seen:
-            continue
-        seen.add(mac)
-        name = parts[2].strip() if len(parts) > 2 and parts[2].strip() else mac
-        devices.append((mac, name))
-    return devices
-
-
-def parse_bt_info(text):
-    info = {"connected": False, "paired": False, "trusted": False, "name": ""}
-    for line in (text or "").splitlines():
-        s = line.strip()
-        if s.startswith("Connected:"):
-            info["connected"] = s.split(":", 1)[1].strip().lower() == "yes"
-        elif s.startswith("Paired:"):
-            info["paired"] = s.split(":", 1)[1].strip().lower() == "yes"
-        elif s.startswith("Trusted:"):
-            info["trusted"] = s.split(":", 1)[1].strip().lower() == "yes"
-        elif s.startswith("Alias:") and s.split(":", 1)[1].strip():
-            info["name"] = s.split(":", 1)[1].strip()
-        elif s.startswith("Name:") and not info["name"]:
-            info["name"] = s.split(":", 1)[1].strip()
-    return info
-
-
-def query_connectivity_snapshot(runner=run_cmd, which=shutil.which):
-    """Collects Wi-Fi, Bluetooth, and Hotspot summary state off the UI thread."""
-    has_nm = bool(which("nmcli"))
-    has_bt = bool(which("bluetoothctl"))
-    snap = {
-        "nm_available": has_nm,
-        "wifi_enabled": False,
-        "wifi_ssid": None,
-        "wifi_conn": None,
-        "wifi_dev": None,
-        "saved_wifi": set(),
-        "hotspot_active": False,
-        "hotspot_conn": None,
-        "hotspot_ssid": None,
-        "hotspot_psk": "",
-        "ap_profiles": {},
-        "bt_available": False,
-        "bt_powered": False,
-        "bt_connected": [],
-    }
-    if has_nm:
-        code, out, _ = runner(["nmcli", "-t", "-f", "WIFI", "radio"], timeout=3)
-        radio = parse_wifi_radio(out) if code == 0 else None
-        if radio is None:
-            snap["nm_available"] = False
-        else:
-            snap["wifi_enabled"] = radio
-            c_all, out_all, _ = runner(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"], timeout=3)
-            wifi_profiles = []
-            if c_all == 0:
-                for line in out_all.splitlines():
-                    parts = split_nmcli_terse(line)
-                    if len(parts) >= 2 and parts[1].strip() == "802-11-wireless":
-                        wifi_profiles.append(parts[0].strip())
-            snap["saved_wifi"] = set(wifi_profiles)
-            ap_profiles = {}
-            for prof in wifi_profiles:
-                cm, mode_out, _ = runner(
-                    ["nmcli", "-t", "-f", "802-11-wireless.mode,802-11-wireless.ssid",
-                     "connection", "show", prof], timeout=2)
-                if cm == 0:
-                    mode_val, ssid_val = "", prof
-                    for ml in mode_out.splitlines():
-                        kv = split_nmcli_terse(ml)
-                        if len(kv) >= 2:
-                            if kv[0] == "802-11-wireless.mode":
-                                mode_val = kv[1].strip().lower()
-                            elif kv[0] == "802-11-wireless.ssid" and kv[1].strip():
-                                ssid_val = kv[1].strip()
-                    if mode_val == "ap":
-                        ap_profiles[prof] = ssid_val
-            snap["ap_profiles"] = ap_profiles
-            ca, act_out, _ = runner(
-                ["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"], timeout=3)
-            if ca == 0:
-                act = parse_active_connections(act_out, ap_profiles)
-                snap["wifi_conn"] = act["wifi_conn"]
-                snap["wifi_dev"] = act["wifi_dev"]
-                snap["wifi_ssid"] = act["wifi_ssid"]
-                snap["hotspot_active"] = act["hotspot_active"]
-                snap["hotspot_conn"] = act["hotspot_conn"]
-                snap["hotspot_ssid"] = act["hotspot_ssid"]
-            if snap["wifi_enabled"] and snap["wifi_conn"]:
-                cw, w_out, _ = runner(
-                    ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,DEVICE",
-                     "device", "wifi", "list", "--rescan", "no"], timeout=3)
-                if cw == 0:
-                    for net in parse_wifi_list(w_out):
-                        if net["in_use"]:
-                            snap["wifi_ssid"] = net["ssid"]
-                            if net["device"]:
-                                snap["wifi_dev"] = net["device"]
-                            break
-            target_ap = snap["hotspot_conn"] or next(iter(ap_profiles), None)
-            if target_ap:
-                cp, psk_out, _ = runner(
-                    ["nmcli", "-s", "-g", "802-11-wireless-security.psk",
-                     "connection", "show", target_ap], timeout=2)
-                if cp == 0 and psk_out.strip():
-                    snap["hotspot_psk"] = psk_out.strip()
-                if not snap["hotspot_ssid"]:
-                    snap["hotspot_ssid"] = ap_profiles.get(target_ap, target_ap)
-    if has_bt:
-        cb, bt_out, _ = runner(["bluetoothctl", "show"], timeout=3)
-        bt = parse_bt_show(bt_out) if cb == 0 else {"available": False, "powered": False}
-        snap["bt_available"] = bt["available"]
-        snap["bt_powered"] = bt["powered"]
-        if bt["available"] and bt["powered"]:
-            cc, conn_out, _ = runner(["bluetoothctl", "devices", "Connected"], timeout=3)
-            if cc == 0 and "Invalid" not in conn_out:
-                snap["bt_connected"] = [name for _, name in parse_bt_devices(conn_out)]
-            else:
-                cp, p_out, _ = runner(["bluetoothctl", "devices", "Paired"], timeout=3)
-                if cp != 0 or "Invalid" in p_out:
-                    _, p_out, _ = runner(["bluetoothctl", "paired-devices"], timeout=3)
-                connected = []
-                for mac, name in parse_bt_devices(p_out):
-                    ci, i_out, _ = runner(["bluetoothctl", "info", mac], timeout=2)
-                    if ci == 0 and parse_bt_info(i_out)["connected"]:
-                        connected.append(name)
-                snap["bt_connected"] = connected
-    return snap
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("battery", "connectivity", "nightlight"))
+    parser.add_argument("--expand", choices=PANES, type=str.lower)
+    args = parser.parse_args(argv[1:])
+    if args.expand and args.mode not in (None, "connectivity"):
+        parser.error("--expand requires connectivity mode")
+    if args.expand:
+        args.mode = "connectivity"
+    return args
 
 
 def number(value):
@@ -499,13 +190,6 @@ def heading(symbol, title, end):
     row.append(Gtk.Label(label=title, xalign=0, hexpand=True, css_classes=["heading"]))
     row.append(end)
     return row
-
-
-def ellipsized(text, classes, max_chars=18):
-    lbl = Gtk.Label(label=text, xalign=0, hexpand=True, css_classes=classes)
-    lbl.set_ellipsize(Pango.EllipsizeMode.END)
-    lbl.set_max_width_chars(max_chars)
-    return lbl
 
 
 class SplitTile:
@@ -543,16 +227,18 @@ class SplitTile:
         (self.box.add_css_class if expanded else self.box.remove_css_class)("expanded")
         self.chevron.set_child(ui.vector("ChevronUp" if expanded else "ChevronDown", 14))
         self.subtitle.set_text(subtitle)
-        self.box.set_sensitive(available and not busy)
+        self.toggle.set_sensitive(available and not busy)
 
 
-class QuickSettings:
-    def __init__(self, window, *, initial_expand=None):
+class QuickSettings(WifiPanel):
+    def __init__(self, window, *, mode=None, initial_expand=None):
         self.window = window
         self.alive = True
         self.pending = self.refresh = self.net_refresh = self.subscription = 0
         self.last_reading = None
-        self.expanded_pane = initial_expand if initial_expand in PANES else None
+        self.mode = mode
+        self.expanded_pane = initial_expand
+        self.polling = False
         self.busy_tiles = set()
         self.wifi_networks = []
         self.bt_devices = []
@@ -560,38 +246,29 @@ class QuickSettings:
         self.show_hotspot_psk = False
         self.generated_psk = "".join(
             secrets.choice(string.ascii_letters + string.digits) for _ in range(12))
-        self.conn_state = {
-            "nm_available": bool(shutil.which("nmcli")),
-            "wifi_enabled": False,
-            "wifi_ssid": None,
-            "wifi_conn": None,
-            "wifi_dev": None,
-            "saved_wifi": set(),
-            "hotspot_active": False,
-            "hotspot_conn": None,
-            "hotspot_ssid": None,
-            "hotspot_psk": "",
-            "ap_profiles": {},
-            "bt_available": bool(shutil.which("bluetoothctl")),
-            "bt_powered": False,
-            "bt_connected": [],
-        }
+        self.conn_state = empty_snapshot()
+        self.conn_state["loading"] = True
 
         window.set_resizable(False)
         window.add_css_class("quick")
-        ui.style(window, CSS)
+        window.add_css_class("bar-popup")
+        ui.style(window, ui.BAR_CSS + CSS)
         self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, css_classes=["panel"])
         window.set_child(self.panel)
-        self.battery = self.card()
-        self.connectivity(self.card())
-        self.performance(self.card(), ctl("perf", "status"))
-        self.night_light(self.card(), ctl("night-light", "status"))
-        self.error = Gtk.Label(visible=False, wrap=True, css_classes=["muted"])
+        if mode in (None, "battery"):
+            self.battery = self.card()
+            self.performance(self.card(), ctl("perf", "status"))
+        if mode in (None, "connectivity"):
+            self.connectivity(self.card())
+        if mode in (None, "nightlight"):
+            self.night_light(self.card(), ctl("night-light", "status"))
+        self.error = Gtk.Label(visible=False, wrap=True, max_width_chars=44, css_classes=["muted"])
         self.panel.append(self.error)
-        self.update_battery()
-        self.sync_tiles()
-        if self.expanded_pane:
-            self.rebuild_subpanel()
+        if mode in (None, "battery"):
+            self.update_battery()
+        if mode in (None, "connectivity"):
+            self.sync_tiles()
+        self.resize()
         window.connect("map", self.mapped)
         window.connect("unmap", self.closed)
         keys = Gtk.EventControllerKey()
@@ -613,13 +290,12 @@ class QuickSettings:
         threading.Thread(target=worker, daemon=True).start()
 
     def mapped(self, *_):
+        if self.mode in (None, "connectivity"):
+            self.net_refresh = GLib.timeout_add_seconds(5, self.poll_connectivity)
+            self.poll_connectivity()
+        if self.mode not in (None, "battery"):
+            return
         self.refresh = GLib.timeout_add_seconds(8, self.update_battery)
-        self.net_refresh = GLib.timeout_add_seconds(5, self.poll_connectivity)
-        self.poll_connectivity()
-        if self.expanded_pane == "wifi":
-            self.scan_wifi(rescan=True)
-        elif self.expanded_pane == "bluetooth":
-            self.load_bluetooth_devices(scan=False)
         try:
             self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
             self.subscription = self.bus.signal_subscribe(
@@ -645,10 +321,6 @@ class QuickSettings:
 
     def keypress(self, _, key, *_args):
         if key == Gdk.KEY_Escape:
-            if self.password_ssid is not None:
-                self.password_ssid = None
-                self.rebuild_subpanel()
-                return True
             self.window.close()
             return True
         return False
@@ -688,21 +360,41 @@ class QuickSettings:
         self.subpanel_revealer.set_child(self.subpanel_box)
         card.append(self.subpanel_revealer)
 
+    def snapshot(self):
+        return query_connectivity_snapshot(inspect_hotspot=self.expanded_pane == "hotspot")
+
     def poll_connectivity(self, *_):
-        self.run_async(query_connectivity_snapshot, self.apply_connectivity_snapshot)
+        if not self.polling and not self.busy_tiles:
+            self.polling = True
+            self.run_async(self.snapshot, self.apply_connectivity_snapshot)
         return GLib.SOURCE_CONTINUE
 
     def apply_connectivity_snapshot(self, snap):
+        self.polling = False
+        old = self.conn_state
         self.conn_state = snap
         self.sync_tiles()
-        if self.expanded_pane == "hotspot":
+        pane = self.expanded_pane
+        if pane == "wifi" and not self.password_ssid and any(
+                old.get(k) != snap.get(k) for k in ("wifi_backend", "wifi_enabled", "wifi_dev", "wifi_ssid", "wifi_hint")):
+            self.scan_wifi()
+        elif pane == "bluetooth" and snap["bt_powered"] and not old["bt_powered"]:
+            self.load_bluetooth_devices(scan=False)
+        elif pane and (pane == "hotspot" or not self.subpanel_revealer.get_visible()
+                       or (pane == "bluetooth" and not snap["bt_powered"])):
             self.rebuild_subpanel()
 
     def sync_tiles(self):
         s = self.conn_state
+        if s.get("loading"):
+            for key, tile in self.tiles.items():
+                tile.set_state(active=False, subtitle="Checking…", available=False,
+                               expanded=self.expanded_pane == key)
+            return
         nm = s["nm_available"]
-        if not nm:
-            wifi_sub, wifi_on = "Unavailable", False
+        wifi = nm or s.get("wifi_backend") == "iwd"
+        if not wifi:
+            wifi_sub, wifi_on = s["wifi_ssid"] or "Check service", s["wifi_enabled"]
         elif "wifi" in self.busy_tiles:
             wifi_sub, wifi_on = "Working…", s["wifi_enabled"]
         elif not s["wifi_enabled"]:
@@ -712,7 +404,7 @@ class QuickSettings:
         else:
             wifi_sub, wifi_on = s["wifi_ssid"] or "On", True
         self.tiles["wifi"].set_state(
-            active=wifi_on, subtitle=wifi_sub, available=nm,
+            active=wifi_on, subtitle=wifi_sub, available=wifi,
             expanded=self.expanded_pane == "wifi", busy="wifi" in self.busy_tiles)
 
         bt = s["bt_available"]
@@ -732,8 +424,8 @@ class QuickSettings:
             active=bt_on, subtitle=bt_sub, available=bt,
             expanded=self.expanded_pane == "bluetooth", busy="bluetooth" in self.busy_tiles)
 
-        if not nm:
-            hs_sub, hs_on = "Unavailable", False
+        if s.get("hotspot_hint") and not s["hotspot_active"]:
+            hs_sub, hs_on = "Check adapter" if nm else "Needs NetworkManager", False
         elif "hotspot" in self.busy_tiles:
             hs_sub, hs_on = "Working…", s["hotspot_active"]
         elif s["hotspot_active"]:
@@ -741,7 +433,8 @@ class QuickSettings:
         else:
             hs_sub, hs_on = "Off", False
         self.tiles["hotspot"].set_state(
-            active=hs_on, subtitle=hs_sub, available=nm,
+            active=hs_on, subtitle=hs_sub,
+            available=nm and (hs_on or not s.get("hotspot_hint")),
             expanded=self.expanded_pane == "hotspot", busy="hotspot" in self.busy_tiles)
         self.resize()
 
@@ -754,14 +447,14 @@ class QuickSettings:
         if key in self.busy_tiles:
             return
         s = self.conn_state
-        if key == "wifi" and s["nm_available"]:
-            target = "off" if s["wifi_enabled"] else "on"
+        if key == "wifi" and (s["nm_available"] or s.get("wifi_backend") == "iwd"):
             self.busy_tiles.add("wifi")
             self.sync_tiles()
-            self.run_async(
-                lambda: (run_cmd(["nmcli", "radio", "wifi", target], timeout=5),
-                         query_connectivity_snapshot()),
-                lambda res: self.finish_tile_action("wifi", res[0], res[1]))
+
+            def wifi_work():
+                return set_wifi_power(s, not s["wifi_enabled"]), self.snapshot()
+
+            self.run_async(wifi_work, lambda res: self.finish_tile_action("wifi", *res))
         elif key == "bluetooth" and s["bt_available"]:
             turning_on = not s["bt_powered"]
             self.busy_tiles.add("bluetooth")
@@ -771,7 +464,7 @@ class QuickSettings:
                 if turning_on and shutil.which("rfkill"):
                     run_cmd(["rfkill", "unblock", "bluetooth"], timeout=3)
                 rc = run_cmd(["bluetoothctl", "power", "on" if turning_on else "off"], timeout=5)
-                return rc, query_connectivity_snapshot()
+                return rc, self.snapshot()
 
             self.run_async(bt_work, lambda res: self.finish_tile_action("bluetooth", res[0], res[1]))
         elif key == "hotspot" and s["nm_available"]:
@@ -782,8 +475,9 @@ class QuickSettings:
             return
         s = self.conn_state
         stopping = s["hotspot_active"]
+        if not stopping and s.get("hotspot_hint"):
+            return
         active_conn = s["hotspot_conn"]
-        saved_ap = next(iter(s["ap_profiles"]), None)
         psk = s["hotspot_psk"] or self.generated_psk
         host = (socket.gethostname() or "arch").split(".")[0][:16]
         ssid = s["hotspot_ssid"] or f"soopr-{host}"
@@ -793,25 +487,32 @@ class QuickSettings:
         def hs_work():
             if stopping and active_conn:
                 rc = run_cmd(["nmcli", "connection", "down", "id", active_conn], timeout=8)
-            elif saved_ap:
-                run_cmd(["nmcli", "radio", "wifi", "on"], timeout=3)
-                rc = run_cmd(["nmcli", "connection", "up", "id", saved_ap], timeout=12)
             else:
+                # A direct tile click may not have loaded the saved AP profiles yet.
+                profiles = s["ap_profiles"]
+                if not profiles:
+                    current = empty_snapshot()
+                    query_nm(current, run_cmd, inspect_hotspot=True)
+                    profiles = current["ap_profiles"]
                 run_cmd(["nmcli", "radio", "wifi", "on"], timeout=3)
-                rc = run_cmd(["nmcli", "device", "wifi", "hotspot",
-                              "ssid", ssid, "password", psk], timeout=15)
-            return rc, query_connectivity_snapshot()
+                if profiles:
+                    rc = run_cmd(["nmcli", "connection", "up", "id", next(iter(profiles))], timeout=12)
+                else:
+                    rc = run_cmd(["nmcli", "device", "wifi", "hotspot",
+                                  "ssid", ssid, "password", psk], timeout=15)
+            return rc, self.snapshot()
 
         self.run_async(hs_work, lambda res: self.finish_tile_action("hotspot", res[0], res[1]))
 
     def finish_tile_action(self, key, cmd_result, snap):
         self.busy_tiles.discard(key)
-        code, _, err = cmd_result
+        code, out, err = cmd_result
         self.conn_state = snap
-        self.set_error("" if code == 0 else (err.strip().splitlines()[-1:] or ["Action failed"])[0])
+        diagnostic = (err or out).strip().splitlines()
+        self.set_error("" if code == 0 else (diagnostic[-1] if diagnostic else "Action failed"))
         self.sync_tiles()
         if self.expanded_pane == key:
-            if key == "wifi" and snap["wifi_enabled"]:
+            if key == "wifi" and snap["wifi_enabled"] and not self.password_ssid:
                 self.scan_wifi(rescan=False)
             elif key == "bluetooth" and snap["bt_powered"]:
                 self.load_bluetooth_devices(scan=False)
@@ -829,14 +530,12 @@ class QuickSettings:
         self.expanded_pane = key
         self.sync_tiles()
         self.rebuild_subpanel()
-        if key == "wifi" and self.conn_state["nm_available"]:
+        if key == "wifi":
             self.scan_wifi(rescan=True)
+        elif key == "hotspot":
+            self.poll_connectivity()
         elif key == "bluetooth" and self.conn_state["bt_available"]:
             self.load_bluetooth_devices(scan=False)
-
-    def clear_subpanel(self):
-        while child := self.subpanel_box.get_first_child():
-            self.subpanel_box.remove(child)
 
     def rebuild_subpanel(self, status_note=""):
         self.clear_subpanel()
@@ -847,148 +546,15 @@ class QuickSettings:
             return
         self.subpanel_revealer.set_visible(True)
         self.subpanel_revealer.set_reveal_child(True)
-        if self.expanded_pane == "wifi":
+        if self.conn_state.get("loading"):
+            self.subpanel_box.append(Gtk.Label(label="Checking…", xalign=0, css_classes=["muted"]))
+        elif self.expanded_pane == "wifi":
             self.build_wifi_subpanel(status_note)
         elif self.expanded_pane == "bluetooth":
             self.build_bt_subpanel(status_note)
         elif self.expanded_pane == "hotspot":
             self.build_hotspot_subpanel(status_note)
         self.resize()
-
-    # ------------------------------------------------------------ Wi-Fi panel
-    def build_wifi_subpanel(self, status_note=""):
-        hdr = Gtk.Box(spacing=8)
-        hdr.append(Gtk.Label(label="Wi-Fi Networks", xalign=0, hexpand=True, css_classes=["value"]))
-        if status_note:
-            hdr.append(Gtk.Label(label=status_note, css_classes=["subtle"]))
-        rescan = ui.button(label="Rescan", css_classes=["action-btn"])
-        rescan.set_sensitive(self.conn_state["nm_available"] and self.conn_state["wifi_enabled"])
-        rescan.connect("clicked", lambda *_: self.scan_wifi(rescan=True))
-        hdr.append(rescan)
-        self.subpanel_box.append(hdr)
-
-        if not self.conn_state["nm_available"]:
-            self.subpanel_box.append(Gtk.Label(label="NetworkManager (nmcli) unavailable.",
-                                               xalign=0, css_classes=["muted"]))
-            return
-        if not self.conn_state["wifi_enabled"]:
-            self.subpanel_box.append(Gtk.Label(label="Turn on Wi-Fi to browse nearby networks.",
-                                               xalign=0, css_classes=["muted"]))
-            return
-
-        scroll = Gtk.ScrolledWindow(
-            hscrollbar_policy=Gtk.PolicyType.NEVER,
-            propagate_natural_height=True,
-            max_content_height=180,
-        )
-        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        if not self.wifi_networks and not status_note:
-            rows.append(Gtk.Label(label="No nearby networks found.", xalign=0, css_classes=["muted"]))
-        for net in self.wifi_networks:
-            btn = ui.button(hexpand=True,
-                            css_classes=["net-row", *(["connected"] if net["in_use"] else [])])
-            line = Gtk.Box(spacing=8)
-            line.append(Gtk.Label(label=signal_glyph(net["bars"]), css_classes=["mono"]))
-            line.append(ellipsized(net["ssid"], ["value"], 22))
-            if net["secured"]:
-                line.append(ui.vector("Lock", 13))
-            if net["in_use"]:
-                line.append(Gtk.Label(label="Connected", css_classes=["badge"]))
-            btn.set_child(line)
-            btn.connect("clicked", self.on_wifi_row_clicked, net)
-            rows.append(btn)
-        scroll.set_child(rows)
-        self.subpanel_box.append(scroll)
-
-        if self.password_ssid:
-            prompt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            prompt.append(ellipsized(f"Password for {self.password_ssid}", ["subtle"], 34))
-            entry = Gtk.PasswordEntry(show_peek_icon=True, hexpand=True)
-            entry.connect("activate", lambda e: self.connect_wifi(self.password_ssid, e.get_text()))
-            actions = Gtk.Box(spacing=6)
-            connect_btn = ui.button(label="Connect", css_classes=["action-btn", "primary"])
-            connect_btn.connect("clicked",
-                                lambda *_: self.connect_wifi(self.password_ssid, entry.get_text()))
-            cancel_btn = ui.button(label="Cancel", css_classes=["action-btn"])
-            cancel_btn.connect("clicked", lambda *_: (
-                setattr(self, "password_ssid", None), self.rebuild_subpanel()))
-            actions.append(entry)
-            actions.append(connect_btn)
-            actions.append(cancel_btn)
-            prompt.append(actions)
-            self.subpanel_box.append(prompt)
-
-    def scan_wifi(self, *, rescan=True):
-        if not self.conn_state["nm_available"]:
-            return
-        self.rebuild_subpanel("Scanning…")
-
-        def work():
-            flag = "yes" if rescan else "auto"
-            code, out, _ = run_cmd(
-                ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,DEVICE",
-                 "device", "wifi", "list", "--rescan", flag], timeout=10)
-            if code != 0 and rescan:
-                code, out, _ = run_cmd(
-                    ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,DEVICE",
-                     "device", "wifi", "list", "--rescan", "no"], timeout=5)
-            nets = parse_wifi_list(out) if code == 0 else []
-            return nets, query_connectivity_snapshot()
-
-        def done(res):
-            self.wifi_networks, self.conn_state = res
-            self.sync_tiles()
-            if self.expanded_pane == "wifi":
-                self.rebuild_subpanel()
-
-        self.run_async(work, done)
-
-    def on_wifi_row_clicked(self, _, net):
-        ssid = net["ssid"]
-        if net["in_use"]:
-            dev = net.get("device") or self.conn_state.get("wifi_dev")
-            conn = self.conn_state.get("wifi_conn") or ssid
-            self.rebuild_subpanel("Disconnecting…")
-
-            def work():
-                if dev:
-                    rc = run_cmd(["nmcli", "device", "disconnect", dev], timeout=6)
-                else:
-                    rc = run_cmd(["nmcli", "connection", "down", "id", conn], timeout=6)
-                return rc, query_connectivity_snapshot()
-
-            self.run_async(work, lambda res: (
-                self.finish_tile_action("wifi", res[0], res[1]), self.scan_wifi(rescan=False)))
-            return
-
-        saved = ssid if ssid in self.conn_state["saved_wifi"] else None
-        if net["secured"] and not saved:
-            self.password_ssid = ssid
-            self.rebuild_subpanel()
-            return
-        self.connect_wifi(ssid, password=None, saved_profile=saved)
-
-    def connect_wifi(self, ssid, password=None, saved_profile=None):
-        if not ssid:
-            return
-        if password is not None and not password:
-            self.set_error("Enter the Wi-Fi password to connect.")
-            return
-        self.password_ssid = None
-        argv = wifi_connect_argv(ssid, password=password, saved_profile=saved_profile)
-        self.rebuild_subpanel(f"Connecting to {ssid}…")
-
-        def work():
-            rc = run_cmd(argv, timeout=18)
-            return rc, query_connectivity_snapshot()
-
-        def done(res):
-            rc, snap = res
-            if rc[0] != 0 and saved_profile is None and password is None:
-                self.password_ssid = ssid
-            self.finish_tile_action("wifi", rc, snap)
-
-        self.run_async(work, done)
 
     # ------------------------------------------------------------ Bluetooth panel
     def build_bt_subpanel(self, status_note=""):
@@ -1064,7 +630,7 @@ class QuickSettings:
                     "paired": meta["paired"] or (mac in paired_macs),
                 })
             items.sort(key=lambda d: (not d["connected"], not d["paired"], d["name"].casefold()))
-            return items, query_connectivity_snapshot()
+            return items, self.snapshot()
 
         def done(res):
             self.bt_devices, self.conn_state = res
@@ -1087,7 +653,7 @@ class QuickSettings:
                 run_cmd(["bluetoothctl", "--timeout", "10", "pair", mac], timeout=12)
                 run_cmd(["bluetoothctl", "trust", mac], timeout=4)
                 rc = run_cmd(["bluetoothctl", "connect", mac], timeout=12)
-            return rc, query_connectivity_snapshot()
+            return rc, self.snapshot()
 
         def done(res):
             self.finish_tile_action("bluetooth", res[0], res[1])
@@ -1106,14 +672,15 @@ class QuickSettings:
             hdr.append(Gtk.Label(label=status_note, css_classes=["subtle"]))
         action = ui.button(label="Stop" if s["hotspot_active"] else "Start",
                            css_classes=["action-btn", "primary"])
-        action.set_sensitive(s["nm_available"] and "hotspot" not in self.busy_tiles)
+        action.set_sensitive(s["nm_available"] and "hotspot" not in self.busy_tiles
+                             and (s["hotspot_active"] or not s.get("hotspot_hint")))
         action.connect("clicked", lambda *_: self.toggle_hotspot())
         hdr.append(action)
         self.subpanel_box.append(hdr)
 
-        if not s["nm_available"]:
-            self.subpanel_box.append(Gtk.Label(label="NetworkManager (nmcli) unavailable.",
-                                               xalign=0, css_classes=["muted"]))
+        if s.get("hotspot_hint") and not s["hotspot_active"]:
+            self.subpanel_box.append(Gtk.Label(label=s["hotspot_hint"], wrap=True,
+                                               max_width_chars=40, xalign=0, css_classes=["muted"]))
             return
 
         host = (socket.gethostname() or "arch").split(".")[0][:16]
@@ -1124,6 +691,10 @@ class QuickSettings:
                        else f"Inactive · SSID: {ssid} (pauses client Wi-Fi while active)")
         self.subpanel_box.append(ellipsized(status_text, ["subtle"], 46))
 
+        if (s["hotspot_active"] or s["ap_profiles"]) and not s["hotspot_psk"]:
+            self.subpanel_box.append(Gtk.Label(label="Unlock the saved hotspot key in NetworkManager.",
+                                               wrap=True, xalign=0, css_classes=["muted"]))
+            return
         pw_row = Gtk.Box(spacing=6)
         shown = psk if self.show_hotspot_psk else "•" * max(8, len(psk))
         pw_row.append(ellipsized(f"Key: {shown}", ["mono"], 26))
@@ -1257,7 +828,9 @@ class QuickSettings:
 
 
 if __name__ == "__main__":
-    initial = parse_cli_args(sys.argv)
+    os.environ["PATH"] = os.pathsep.join(filter(None, (
+        os.environ.get("PATH"), "/usr/local/bin", "/usr/bin", "/bin")))
+    args = parse_cli_args(sys.argv)
     sys.exit(ui.run("soopr-quick-settings",
-                    lambda w: QuickSettings(w, initial_expand=initial),
-                    fullscreen=False))
+                    lambda w: QuickSettings(w, mode=args.mode, initial_expand=args.expand),
+                    fullscreen=False, instance=args.mode))

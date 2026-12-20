@@ -41,6 +41,7 @@ pub struct SyncReport {
     pub ptys_updated: usize,
     pub notification_reloaded: bool,
     pub gtk_dconf_loaded: bool,
+    pub qt_updated: bool,
 }
 
 /// Generic bounded retry helper (`max_attempts` tries with `delay` sleep between failures).
@@ -588,7 +589,39 @@ fn signal_mature_waybar(pids: &[i32]) -> usize {
 /// atomic `dconf load /org/gnome/desktop/interface/` pipe transaction.
 #[must_use]
 pub fn sync_gtk_dconf_atomic(palette: &SemanticPalette) -> bool {
+    load_interface(&desktop_payload(palette))
+}
+
+fn desktop_payload(palette: &SemanticPalette) -> String {
     let payload = build_dconf_interface_payload(palette);
+    // adw-gtk3 is optional. GTK falls back to light Adwaita if the
+    // requested dark theme does not exist. Keep custom theme names intact.
+    let (theme, fallback) = match palette.polarity {
+        ThemePolarity::Dark => ("adw-gtk3-dark", "Adwaita-dark"),
+        ThemePolarity::Light => ("adw-gtk3", "Adwaita"),
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+    let dirs =
+        std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let installed = std::env::split_paths(&dirs)
+        .chain(data)
+        .map(|d| d.join("themes"))
+        .chain(home.map(|h| h.join(".themes")))
+        .any(|dir| dir.join(theme).join("gtk-3.0/gtk.css").is_file());
+    if installed {
+        payload
+    } else {
+        payload.replace(
+            &format!("gtk-theme='{theme}'"),
+            &format!("gtk-theme='{fallback}'"),
+        )
+    }
+}
+
+fn load_interface(payload: &str) -> bool {
     let mut child = match Command::new("dconf")
         .args(["load", "/org/gnome/desktop/interface/"])
         .stdin(Stdio::piped())
@@ -612,42 +645,197 @@ pub fn sync_gtk_dconf_atomic(palette: &SemanticPalette) -> bool {
     child.wait().is_ok_and(|st| st.success())
 }
 
-fn update_gtk_settings(input: &str, polarity: ThemePolarity) -> String {
-    const KEY: &str = "gtk-application-prefer-dark-theme";
+/// Replace just the managed keys of a section, retaining other desktop
+/// preferences, comments, and the original line ending convention.
+fn update_ini(input: &str, section: &str, entries: &[(&str, String)]) -> String {
+    let header = format!("[{section}]");
     let newline = if input.contains("\r\n") { "\r\n" } else { "\n" };
-    let value = u8::from(polarity == ThemePolarity::Dark);
-    let setting = format!("{KEY}={value}{newline}");
+    let mut settings = String::new();
+    for (key, value) in entries {
+        settings.push_str(&format!("{key}={value}{newline}"));
+    }
     let mut result = String::new();
-    let mut in_settings = false;
+    let mut inside = false;
     let mut written = false;
     for line in input.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_settings = trimmed == "[Settings]";
+            inside = trimmed == header;
         }
-        if in_settings
+        if inside
             && trimmed
                 .split_once('=')
-                .is_some_and(|(k, _)| k.trim() == KEY)
+                .is_some_and(|(key, _)| entries.iter().any(|(managed, _)| key.trim() == *managed))
         {
             continue;
         }
         result.push_str(line);
         result.push_str(newline);
-        if trimmed == "[Settings]" && !written {
-            result.push_str(&setting);
+        if trimmed == header && !written {
+            result.push_str(&settings);
             written = true;
         }
     }
     if !written {
-        result.push_str("[Settings]");
+        result.push_str(&header);
         result.push_str(newline);
-        result.push_str(&setting);
+        result.push_str(&settings);
     }
     result
 }
 
+fn update_gtk_settings(input: &str, polarity: ThemePolarity) -> String {
+    update_ini(
+        input,
+        "Settings",
+        &[(
+            "gtk-application-prefer-dark-theme",
+            u8::from(polarity == ThemePolarity::Dark).to_string(),
+        )],
+    )
+}
+
 fn sync_gtk_settings(path: &Path, polarity: ThemePolarity) -> Result<(), ThemeError> {
+    update_settings_file(path, |input| update_gtk_settings(input, polarity))
+}
+
+fn qt_scheme(palette: &SemanticPalette, qt6: bool) -> String {
+    let c = &palette.colors;
+    let colors = |disabled| {
+        let text = if disabled { c.fg_muted } else { c.fg_primary };
+        // QPalette::ColorRole order, including the unused NoRole slot.
+        let mut roles = vec![
+            text,
+            c.bg_surface0,
+            c.bg_surface2,
+            c.bg_surface1,
+            c.bg_crust,
+            c.bg_mantle,
+            text,
+            c.error_text,
+            text,
+            c.bg_mantle,
+            c.bg_base,
+            c.shadow,
+            c.accent_primary,
+            c.on_accent,
+            c.accent_primary,
+            c.accent_secondary,
+            c.bg_surface0,
+            c.bg_base,
+            c.bg_surface0,
+            text,
+            c.fg_muted,
+        ];
+        if qt6 {
+            roles.push(c.accent_primary);
+        }
+        roles
+            .into_iter()
+            .map(|rgb| format!("#ff{}", rgb.hex_strip()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let active = colors(false);
+    let disabled = colors(true);
+    format!(
+        "[ColorScheme]\nactive_colors={active}\ninactive_colors={active}\ndisabled_colors={disabled}\n"
+    )
+}
+
+fn kde_scheme_name(palette: &SemanticPalette) -> &'static str {
+    if palette.polarity == ThemePolarity::Dark {
+        "SooprDark"
+    } else {
+        "SooprLight"
+    }
+}
+
+fn kde_palette(input: &str, palette: &SemanticPalette) -> String {
+    let c = &palette.colors;
+    let scheme = kde_scheme_name(palette);
+    let mut output = update_ini(input, "General", &[("ColorScheme", scheme.into())]);
+    let csv = |rgb: crate::RgbColor| format!("{},{},{}", rgb.r, rgb.g, rgb.b);
+    for (group, bg, fg) in [
+        ("Window", c.bg_base, c.fg_primary),
+        ("Header", c.bg_mantle, c.fg_primary),
+        ("View", c.bg_mantle, c.fg_primary),
+        ("Button", c.bg_surface0, c.fg_primary),
+        ("Selection", c.accent_primary, c.on_accent),
+        ("Tooltip", c.bg_surface0, c.fg_primary),
+        ("Complementary", c.bg_crust, c.fg_primary),
+    ] {
+        output = update_ini(
+            &output,
+            &format!("Colors:{group}"),
+            &[
+                ("BackgroundNormal", csv(bg)),
+                ("BackgroundAlternate", csv(c.bg_surface0)),
+                ("ForegroundNormal", csv(fg)),
+                ("ForegroundInactive", csv(c.fg_muted)),
+                ("ForegroundLink", csv(c.accent_primary)),
+                ("ForegroundVisited", csv(c.accent_secondary)),
+                ("ForegroundNegative", csv(c.status_error)),
+                ("ForegroundNeutral", csv(c.status_warn)),
+                ("ForegroundPositive", csv(c.status_ok)),
+                ("DecorationFocus", csv(c.accent_primary)),
+                ("DecorationHover", csv(c.accent_secondary)),
+            ],
+        );
+    }
+    output
+}
+
+fn sync_qt_settings(root: &Path, data: &Path, palette: &SemanticPalette) -> Result<(), ThemeError> {
+    // Use separate filenames on polarity changes so qtct's watcher sees
+    // the new selection even when the rest of [Appearance] is unchanged.
+    let name = match palette.name.as_str() {
+        "catppuccin-mocha" => "mocha",
+        "catppuccin-latte" => "latte",
+        _ if palette.polarity == ThemePolarity::Dark => "dark",
+        _ => "light",
+    };
+    for tool in ["qt6ct", "qt5ct"] {
+        let dir = root.join(tool);
+        let path = dir.join("colors").join(format!("soopr-{name}.conf"));
+        let value = path
+            .to_str()
+            .filter(|p| !p.contains(['\n', '\r']))
+            .ok_or_else(|| ThemeError::Io("invalid qtct color scheme path".into()))?;
+        let scheme = qt_scheme(palette, tool == "qt6ct");
+        update_settings_file(&path, |_| scheme)?;
+        let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+        let value = if value.contains([',', ';', '#', '"']) {
+            format!("\"{value}\"")
+        } else {
+            value
+        };
+        update_settings_file(&dir.join(format!("{tool}.conf")), |input| {
+            update_ini(
+                input,
+                "Appearance",
+                &[
+                    ("custom_palette", "true".into()),
+                    ("color_scheme_path", value),
+                ],
+            )
+        })?;
+    }
+    // KDE also resolves ColorScheme by filename when loading a named
+    // palette. Install it before publishing the reference in kdeglobals.
+    let scheme = kde_scheme_name(palette);
+    let file = data.join("color-schemes").join(format!("{scheme}.colors"));
+    let body = kde_palette(&format!("[General]\nName={scheme}\n"), palette);
+    update_settings_file(&file, |_| body)?;
+    update_settings_file(&root.join("kdeglobals"), |input| {
+        kde_palette(input, palette)
+    })
+}
+
+fn update_settings_file(
+    path: &Path,
+    update: impl FnOnce(&str) -> String,
+) -> Result<(), ThemeError> {
     // Follow managed dotfile links instead of replacing the link on atomic rename.
     let resolved = if path.is_symlink() {
         path.canonicalize()
@@ -660,14 +848,68 @@ fn sync_gtk_settings(path: &Path, polarity: ThemePolarity) -> Result<(), ThemeEr
         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(ThemeError::Io(err.to_string())),
     };
-    let updated = update_gtk_settings(&input, polarity);
+    let updated = update(&input);
     if input != updated {
         crate::template::atomic_write_file(&resolved, updated.as_bytes())?;
     }
     Ok(())
 }
 
-/// Executes all 6 live sync targets after atomic template writes (`gtk3.css`, `gtk4.css`,
+fn gsettings_entries(payload: &str, loaded: bool) -> impl Iterator<Item = (&str, &str)> {
+    payload
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(move |(key, _)| !loaded || matches!(*key, "color-scheme" | "gtk-theme"))
+}
+
+// The GTK portal backend watches GSettings and owns SettingChanged.
+// Read through the public service to activate it and check propagation.
+// Never forge a signal or restart the portal (which would drop screencasts).
+fn check_portal_preference(polarity: ThemePolarity) {
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        return;
+    }
+    let expected = match polarity {
+        ThemePolarity::Dark => "uint32 1",
+        ThemePolarity::Light => "uint32 2",
+    };
+    for attempt in 0..2 {
+        let Ok(out) = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--timeout",
+                "1",
+                "--dest",
+                "org.freedesktop.portal.Desktop",
+                "--object-path",
+                "/org/freedesktop/portal/desktop",
+                "--method",
+                "org.freedesktop.portal.Settings.Read",
+                "org.freedesktop.appearance",
+                "color-scheme",
+            ])
+            .output()
+        else {
+            return;
+        };
+        if !out.status.success() {
+            tracing::warn!("Desktop Settings portal unavailable");
+            return;
+        }
+        let actual = String::from_utf8_lossy(&out.stdout);
+        if actual.contains(expected) {
+            return;
+        }
+        if attempt == 0 {
+            thread::sleep(Duration::from_millis(50));
+        } else {
+            tracing::warn!(expected, actual = %actual.trim(), "Desktop Settings portal has a different color scheme");
+        }
+    }
+}
+
+/// Executes live sync targets after atomic template writes (`gtk3.css`, `gtk4.css`,
 /// `waybar.css`, `swaync.css`, `kitty.conf`, `fuzzel.ini`, `mako.conf`) complete
 /// (`03_THEME_SPEC.md` §3.2).
 ///
@@ -688,6 +930,40 @@ pub fn orchestrate_live_sync(
 
         let wall_handle = scope.spawn(|| wallpaper.is_some_and(sync_wallpaper_awww));
 
+        let qt_handle = scope.spawn(|| {
+            let Some(root) = crate::default_user_config_root() else {
+                return false;
+            };
+            let Some(data) = std::env::var_os("XDG_DATA_HOME")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|p| !p.is_empty())
+                        .map(|p| PathBuf::from(p).join(".local/share"))
+                })
+            else {
+                return false;
+            };
+            if let Err(error) = sync_qt_settings(&root, &data, palette) {
+                tracing::warn!(?error, "Could not sync Qt appearance");
+                return false;
+            }
+            // KGlobalSettings::PaletteChanged, for already running KDE clients.
+            if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+                let _ = Command::new("dbus-send")
+                    .args([
+                        "--session",
+                        "--type=signal",
+                        "/KGlobalSettings",
+                        "org.kde.KGlobalSettings.notifyChange",
+                        "int32:0",
+                        "int32:0",
+                    ])
+                    .output();
+            }
+            true
+        });
         let dconf_handle = scope.spawn(|| {
             let (name, size) = cursor_settings(palette);
             let size = size.to_string();
@@ -699,25 +975,34 @@ pub fn orchestrate_live_sync(
                     }
                 }
             }
-            let loaded = sync_gtk_dconf_atomic(palette);
-            // Always publish the portal preference, even when dconf load succeeded.
-            let payload = build_dconf_interface_payload(palette);
-            for (key, value) in payload.lines().filter_map(|line| line.split_once('=')) {
-                if !loaded || key == "color-scheme" {
-                    let _ = Command::new("gsettings")
-                        .args(["set", "org.gnome.desktop.interface", key, value])
-                        .output();
-                }
-            }
             // Publish to future D-Bus/systemd clients without unsafe process-wide setenv.
-            let published = Command::new("dbus-update-activation-environment")
-                .args(["--systemd", "XCURSOR_THEME", "XCURSOR_SIZE"])
+            let mut activation = Command::new("dbus-update-activation-environment");
+            activation.args(["--systemd", "XCURSOR_THEME", "XCURSOR_SIZE"]);
+            // start-soopr runs before the compositor creates its Wayland socket.
+            if std::env::var("XDG_CURRENT_DESKTOP").as_deref() == Ok("soopr")
+                && std::env::var_os("WAYLAND_DISPLAY").is_some()
+            {
+                activation.args(["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"]);
+            }
+            let published = activation
                 .env("XCURSOR_THEME", name)
                 .env("XCURSOR_SIZE", size)
                 .output();
             if !published.is_ok_and(|out| out.status.success()) {
                 tracing::warn!("Could not publish XCursor settings to the session bus");
             }
+            let payload = desktop_payload(palette);
+            let loaded = load_interface(&payload);
+            for (key, value) in gsettings_entries(&payload, loaded) {
+                if !Command::new("gsettings")
+                    .args(["set", "org.gnome.desktop.interface", key, value])
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+                {
+                    tracing::warn!(key, "Could not publish GNOME interface setting");
+                }
+            }
+            check_portal_preference(palette.polarity);
             loaded
         });
 
@@ -740,6 +1025,7 @@ pub fn orchestrate_live_sync(
             ptys_updated,
             notification_reloaded,
             gtk_dconf_loaded,
+            qt_updated: qt_handle.join().unwrap_or(false),
         }
     })
 }
@@ -747,6 +1033,102 @@ pub fn orchestrate_live_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qt_and_kde_follow_all_presets_and_preserve_user_settings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("soopr-qt-{}", std::process::id()));
+        fs::create_dir_all(root.join("qt6ct"))?;
+        fs::write(
+            root.join("qt6ct/qt6ct.conf"),
+            "[Appearance]\nstyle=Fusion\ncustom_palette=false\n[Fonts]\nfixed=Mono\n",
+        )?;
+        fs::write(
+            root.join("kdeglobals"),
+            "[General]\nfont=Inter\n[Colors:Window]\nBackgroundNormal=255,255,255\n",
+        )?;
+        for &preset in SemanticPalette::curated_cycle_preset_names() {
+            let palette = SemanticPalette::load_preset(preset, &[], crate::PolarityPolicy::Auto)?;
+            sync_qt_settings(&root, &root.join("data"), &palette)?;
+            let name = kde_scheme_name(&palette);
+            let scheme =
+                fs::read_to_string(root.join(format!("data/color-schemes/{name}.colors")))?;
+            assert!(scheme.contains(&format!("Name={name}")) && scheme.contains("[Colors:Window]"));
+            let c = &palette.colors;
+            for (tool, count) in [("qt5ct", 21), ("qt6ct", 22)] {
+                let text = fs::read_to_string(root.join(tool).join(format!("{tool}.conf")))?;
+                assert!(
+                    text.contains("custom_palette=true") && !text.contains("custom_palette=false")
+                );
+                if tool == "qt6ct" {
+                    assert!(text.contains("style=Fusion") && text.contains("fixed=Mono"));
+                }
+                let path = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("color_scheme_path="))
+                    .ok_or("missing scheme")?;
+                let scheme = fs::read_to_string(path)?;
+                assert_eq!(scheme.lines().count(), 4);
+                for line in scheme.lines().skip(1) {
+                    let (_, body) = line.split_once('=').ok_or("bad palette")?;
+                    assert_eq!(body.split(", ").count(), count);
+                    assert_eq!(
+                        body.split(", ").nth(10),
+                        Some(format!("#ff{}", c.bg_base.hex_strip()).as_str())
+                    );
+                }
+            }
+            let kde = fs::read_to_string(root.join("kdeglobals"))?;
+            assert!(kde.contains("font=Inter") && kde.contains("[Colors:View]"));
+            assert!(kde.contains(&format!(
+                "[Colors:Window]\nBackgroundNormal={}",
+                c.bg_base.rgb_csv().replace(' ', "")
+            )));
+            assert!(kde.contains(if palette.polarity == ThemePolarity::Dark {
+                "ColorScheme=SooprDark"
+            } else {
+                "ColorScheme=SooprLight"
+            }));
+            assert_eq!(kde_palette(&kde, &palette), kde);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn official_presets_publish_both_interface_keys_even_after_dconf() -> Result<(), ThemeError> {
+        for (preset, dark) in [
+            ("dark", true),
+            ("light", false),
+            ("catppuccin-mocha", true),
+            ("catppuccin-latte", false),
+        ] {
+            let palette = SemanticPalette::load_preset(preset, &[], crate::PolarityPolicy::Auto)?;
+            let payload = desktop_payload(&palette);
+            let entries: Vec<_> = gsettings_entries(&payload, true).collect();
+            let scheme = if dark {
+                "'prefer-dark'"
+            } else {
+                "'prefer-light'"
+            };
+            assert_eq!(entries.len(), 2);
+            assert!(entries.contains(&("color-scheme", scheme)));
+            assert!(
+                entries
+                    .iter()
+                    .any(|(k, v)| *k == "gtk-theme" && v.ends_with("-dark'") == dark)
+            );
+            assert_eq!(gsettings_entries(&payload, false).count(), 5);
+            assert_eq!(
+                update_gtk_settings("", palette.polarity),
+                format!(
+                    "[Settings]\ngtk-application-prefer-dark-theme={}\n",
+                    u8::from(dark)
+                )
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn gtk_settings_keep_user_keys_and_other_sections() -> Result<(), Box<dyn std::error::Error>> {

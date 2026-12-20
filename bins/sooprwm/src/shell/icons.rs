@@ -14,7 +14,8 @@ use ahash::AHashMap;
 use calloop::{LoopHandle, channel};
 
 pub fn utility(name: &str) -> bool {
-    name.starts_with("soopr-") || name == "soopy" || name.starts_with("org.soopr.")
+    let id = key(name);
+    id.starts_with("soopr-") || id == "soopy"
 }
 
 #[derive(Default)]

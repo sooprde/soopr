@@ -523,11 +523,21 @@ passes = -10
         let first = bootstrap_user_config_dir(&tmp, BootstrapOptions::default());
         assert!(first.is_ok(), "first bootstrap failed: {first:?}");
         if let Ok(rep) = first {
-            assert_eq!(rep.created_files.len(), 11);
+            assert_eq!(rep.created_files.len(), 13);
             assert!(rep.skipped_existing.is_empty());
         }
 
         let soopr_toml = tmp.join("soopr").join("soopr.toml");
+        assert_eq!(
+            fs::read(tmp.join("soopr/gtk-frame.css")).ok(),
+            Some(Vec::new())
+        );
+        let portal = tmp.join("xdg-desktop-portal/soopr-portals.conf");
+        assert!(
+            fs::read_to_string(&portal)
+                .is_ok_and(|text| text.contains("org.freedesktop.impl.portal.Settings=gtk"))
+        );
+        assert!(fs::write(&portal, "[preferred]\ndefault=custom\n").is_ok());
         let waybar_css = tmp.join("waybar").join("style.css");
         assert!(soopr_toml.is_file());
         assert!(waybar_css.is_file());
@@ -544,10 +554,14 @@ passes = -10
         assert!(fs::write(&waybar_css, custom_marker).is_ok());
 
         let second = bootstrap_user_config_dir(&tmp, BootstrapOptions::default());
+        assert_eq!(
+            fs::read_to_string(&portal).ok().as_deref(),
+            Some("[preferred]\ndefault=custom\n")
+        );
         assert!(second.is_ok());
         if let Ok(rep2) = second {
             assert!(rep2.created_files.is_empty());
-            assert_eq!(rep2.skipped_existing.len(), 11);
+            assert_eq!(rep2.skipped_existing.len(), 13);
         }
         assert_eq!(
             fs::read_to_string(&waybar_css).ok().as_deref(),

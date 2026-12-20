@@ -137,18 +137,8 @@ pub struct GlassTokens {
 }
 
 impl GlassTokens {
-    pub(crate) const fn glass_alpha(polarity: ThemePolarity) -> f32 {
-        match polarity {
-            ThemePolarity::Dark => 0.48,
-            ThemePolarity::Light => 0.62,
-        }
-    }
-
-    const fn frosted_alpha(polarity: ThemePolarity) -> f32 {
-        match polarity {
-            ThemePolarity::Dark => 0.74,
-            ThemePolarity::Light => 0.80,
-        }
+    pub(crate) fn glass_alpha(polarity: ThemePolarity) -> f32 {
+        soopr_ipc::surface_opacity("glass", polarity == ThemePolarity::Dark, None)
     }
 
     #[must_use]
@@ -785,14 +775,10 @@ impl SemanticPalette {
     /// Wallpaper contrast estimates never override the user's surface choice.
     pub fn set_surface_style(&mut self, style: &str, opacity: Option<f32>) {
         let light = self.polarity == ThemePolarity::Light;
-        let default_alpha = match style {
-            "solid" => 1.0,
-            "frosted" => GlassTokens::frosted_alpha(self.polarity),
-            _ => GlassTokens::glass_alpha(self.polarity),
-        };
-        self.glass.cc_bg_alpha = opacity
-            .filter(|a| a.is_finite())
-            .map_or(default_alpha, |a| a.clamp(0.25, 1.0));
+        self.glass.cc_bg_alpha = soopr_ipc::surface_opacity(style, !light, opacity);
+        if self.effective_bar_polarity() == self.polarity {
+            self.glass.cc_bg = self.effective_bar_bg_rgb();
+        }
         self.glass.cc_card_bg = RgbColor::new(255, 255, 255);
         self.glass.cc_card_bg_alpha = if light { 0.45 } else { 0.08 };
     }

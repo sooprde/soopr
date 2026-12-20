@@ -1,5 +1,5 @@
 /* Default soopr minimalist Waybar stylesheet — imports adaptive bar tokens from sooprtheme */
-@define-color bar_bg rgba(17, 17, 27, 0.56);
+@define-color bar_bg rgba(17, 17, 27, 0.48);
 @define-color bar_fg #f5f6fa;
 @define-color bar_fg_dim rgba(245, 246, 250, 0.68);
 @define-color bar_hover rgba(245, 246, 250, 0.12);
@@ -30,6 +30,9 @@ tooltip.background {
     color: @bar_fg;
     border: none;
     border-radius: 12px;
+    margin: 0;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
     padding: 7px 12px;
     box-shadow: none;
 }
@@ -146,7 +149,6 @@ window#waybar > box {
 }
 
 #custom-network,
-#custom-caffeine,
 #custom-battery,
 #custom-power,
 #custom-minimized,
@@ -184,7 +186,6 @@ window#waybar > box {
 }
 
 #custom-network:hover,
-#custom-caffeine:hover,
 #custom-battery:hover,
 #custom-power:hover,
 #custom-minimized:hover,
@@ -201,8 +202,7 @@ window#waybar > box {
 }
 
 #custom-network,
-#custom-battery,
-#custom-caffeine {
+#custom-battery {
     font-family: "JetBrainsMono Nerd Font";
     font-size: 15px;
     margin: 2px 0 2px 4px;
@@ -219,16 +219,6 @@ window#waybar > box {
 
 #custom-network.hotspot {
     color: @accent_primary;
-}
-
-#custom-caffeine {
-    margin-left: 4px;
-    color: @bar_fg_dim;
-}
-
-#custom-caffeine.active {
-    color: @on_accent;
-    background-color: @accent_primary;
 }
 
 #custom-battery.warning {

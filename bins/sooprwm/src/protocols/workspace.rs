@@ -372,6 +372,7 @@ impl State {
         }
 
         if mutated {
+            self.core.dismiss_launcher();
             self.sync_layout_and_focus();
         }
     }

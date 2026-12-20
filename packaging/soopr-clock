@@ -2,7 +2,6 @@
 """Transient Waybar calendar and local clock."""
 import calendar
 from datetime import date, datetime, timedelta
-import json
 import math
 import os
 from pathlib import Path
@@ -12,6 +11,7 @@ from threading import Thread
 import tomllib
 
 import cairo
+import soopr_ui as ui
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -20,14 +20,12 @@ gi.require_version("GdkWayland", "4.0")
 from gi.repository import Gdk, GdkWayland, Gio, GLib, Gtk, Pango
 
 APP_ID = "soopr-clock"
-THEME = Path(GLib.get_user_cache_dir()) / "soopr/theme"
 CONFIG = Path(GLib.get_user_config_dir()) / "soopr/soopr.toml"
 CSS = """
-window.clock { background: transparent; box-shadow: none; border: none; margin: 0; border-radius: 20px; color: @window_fg_color;
+window.clock { color: @window_fg_color;
     font-family: Inter, "Noto Sans", sans-serif; font-size: 13px;
     font-variant-numeric: tabular-nums; }
-.clock .panel { background: @soopr_panel_bg; border-radius: 20px;
-    border: none; margin: 0; box-shadow: none; padding: 15px 16px 7px; }
+.clock .panel { padding: 15px 16px 7px; }
 .clock .title { font-size: 16px; font-weight: 700; }
 .clock .muted { color: alpha(@window_fg_color, .74); font-size: 12px; }
 .clock .weekday { font-size: 11px; font-weight: 600; color: alpha(@window_fg_color, .68); }
@@ -61,29 +59,10 @@ window.clock { background: transparent; box-shadow: none; border: none; margin: 
 
 
 def style():
-    try:
-        theme = (THEME / "gtk4.css").read_text()
-    except OSError:
-        theme = ""
-    if "@define-color soopr_panel_bg " not in theme:
-        try:
-            light = json.loads((THEME / "state.json").read_text()).get("preset") == "catppuccin-latte"
-        except (OSError, ValueError):
-            light = False
-        theme += f"""
-@define-color window_bg_color {"#eff1f5" if light else "#181825"};
-@define-color window_fg_color {"#4c4f69" if light else "#cdd6f4"};
-@define-color accent {"#1e66f5" if light else "#89b4fa"};
-@define-color on_accent @window_bg_color;
-@define-color soopr_panel_bg alpha(@window_bg_color, {0.62 if light else 0.48});
-@define-color soopr_panel_border alpha(white, {0.72 if light else 0.16});
-@define-color soopr_card_bg alpha(white, {0.45 if light else 0.08});
-"""
-    if "@define-color accent " not in theme:
-        theme += "\n@define-color accent @accent_bg_color;"
-    if "@define-color on_accent " not in theme:
-        theme += "\n@define-color on_accent @accent_fg_color;"
-    return theme + "\n" + CSS
+    return ui.theme_css() + ui.BAR_CSS + """
+@define-color accent @accent_bg_color;
+@define-color on_accent @accent_fg_color;
+""" + CSS
 
 
 def column(spacing=0, **kwargs):
@@ -131,7 +110,7 @@ def time_status(callback):
 class Clock(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Clock", decorated=False, resizable=False,
-                         default_width=356, default_height=396, css_classes=["clock"])
+                         default_width=356, default_height=396, css_classes=["clock", "bar-popup"])
         self.connect("realize", self.set_app_id)
         self.connect("close-request", self.cleanup)
         self.connect("notify::is-active", self.focus_changed)
@@ -142,7 +121,7 @@ class Clock(Gtk.ApplicationWindow):
         Gtk.StyleContext.add_provider_for_display(
             self.get_display(), self.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
         self.load_style()
-        self.monitor = Gio.File.new_for_path(str(THEME / "gtk4.css")).monitor_file(
+        self.monitor = Gio.File.new_for_path(str(ui.THEME)).monitor_file(
             Gio.FileMonitorFlags.NONE, None)
         self.monitor.connect("changed", self.load_style)
         try:
@@ -425,7 +404,7 @@ def activate(app):
     if window:
         window.close()
     else:
-        launch("swaync-client", "-cp")
+        launch("swaync-client", "-cp", "-sw")
         Clock(app).present()
 
 

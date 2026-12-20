@@ -1122,6 +1122,7 @@ impl State {
                 self.sync_layout_and_focus();
                 Ok(())
             }
+            Action::MinimizeFocused | Action::CloseActive if self.core.dismiss_launcher() => Ok(()),
             Action::MinimizeFocused => {
                 let id = self.core.focused_window.ok_or("no focused window")?;
                 self.minimize_window(id)
@@ -2718,6 +2719,9 @@ mod tests {
         );
         assert!(scene.popups.is_empty());
         let shell = state.core.windows.get_mut(id).ok_or("missing shell")?;
+        shell.is_modal_dialog = true;
+        assert!(!shell.is_overlay(), "a GTK file chooser is not a launcher");
+        shell.is_modal_dialog = false;
         shell.is_mapped = false;
         let scene =
             crate::workspace::prepare_scene(&state.core.layout, &state.core.windows, &mut visible);

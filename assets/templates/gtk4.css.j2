@@ -1,4 +1,5 @@
 /* Generated atomically by sooprtheme for GTK 4 and libadwaita 1.6+ */
+@define-color soopr_bar_bg {{ bar_bg_base | alpha(surface_opacity) }};
 @define-color soopr_panel_bg {{ cc_bg }};
 @define-color soopr_card_bg {{ cc_card_bg }};
 @define-color soopr_panel_border {{ cc_border | alpha(cc_border_alpha) }};
@@ -68,7 +69,7 @@ dropdown popover listview, dropdown popover listview row {
     color: @window_fg_color;
 }
 popover > contents, popover arrow {
-    background: mix(@window_bg_color, @soopr_panel_bg, .34);
+    background: @soopr_panel_bg;
     color: @window_fg_color;
     border: 1px solid @soopr_panel_border;
 }
@@ -111,3 +112,14 @@ popover entry, popover search, popover searchentry, .settings passwordentry {
 popover entry:focus-within, popover search:focus-within,
 .settings passwordentry:focus-within { border-color: @accent; }
 popover text, popover search > text { background: transparent; color: @window_fg_color; }
+
+switch:not(:checked) {
+    background: alpha(@window_fg_color, .14);
+    border: 1px solid @soopr_panel_border;
+    box-shadow: none;
+}
+switch:not(:checked):hover { background: alpha(@window_fg_color, .20); }
+switch:not(:checked) > slider {
+    background: alpha(@window_fg_color, .84);
+    border: none; box-shadow: none;
+}

@@ -90,7 +90,11 @@ impl Pill {
         }
         let edge = entering.min(remaining).min(self.ramp);
         let t = edge.as_secs_f64() / self.ramp.as_secs_f64();
-        Some((t * t * (3. - 2. * t), true))
+        // Finite damped spring, sampled in reverse on exit. The quartic
+        // envelope makes position and velocity settle exactly at the deadline.
+        let phase = t * std::f64::consts::TAU * 0.82;
+        let envelope = (1. - t).powi(4) * (1. + 4. * t);
+        Some((1. - envelope * phase.cos(), true))
     }
 }
 
@@ -186,7 +190,7 @@ impl State {
         self.core.clock.sync_live();
         let now = self.core.clock.now();
         let animations = &self.core.config.animations;
-        let fade = if animations.enabled {
+        let fade = if animations.enabled && !self.core.performance.power_saver() {
             Duration::from_millis(u64::from(animations.fade.duration_ms))
         } else {
             Duration::ZERO
@@ -492,14 +496,14 @@ mod tests {
         let pill = Pill::new(msg, ms(50), ms(1500), ms(180));
         for (t, p, moving) in [
             (50, 0., true),
-            (140, 0.5, true),
             (240, 1., false),
             (1360, 1., false),
             (1370, 1., true),
-            (1460, 0.5, true),
         ] {
             assert_eq!(pill.sample(ms(t)), Some((p, moving)));
         }
+        assert_eq!(pill.sample(ms(140)), pill.sample(ms(1460)));
+        assert!(matches!(pill.sample(ms(140)), Some((p, true)) if p > 1. && p < 1.25));
         assert_eq!(pill.sample(ms(1550)), None);
         let mut next = Pill::new(pill.message.clone(), ms(1460), ms(1500), ms(180));
         next.advance = pill.openness(ms(1460));

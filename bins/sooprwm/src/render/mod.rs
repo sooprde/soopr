@@ -403,7 +403,7 @@ struct HeaderStyle {
     radius: f64,
     hover: Option<HeaderAction>,
     maximized: bool,
-    dark: bool,
+    surface: native::Surface,
 }
 
 #[derive(Debug)]
@@ -434,17 +434,16 @@ impl HeaderBuffer {
 
 /// Right half is clipped by the output, giving a rounded tab flush with the edge.
 pub struct EdgePaint {
-    dark: bool,
-    opacity: f32,
+    surface: native::Surface,
     buffer: MemoryRenderBuffer,
 }
 
 impl EdgePaint {
-    fn new(dark: bool, opacity: f32) -> Self {
+    fn new(surface: native::Surface) -> Self {
         // Supersample the capsule and two round-ended chevron strokes.
         let mut pixels = Vec::with_capacity(48 * 128 * 4);
-        let base = if dark { 0.09 } else { 0.97 };
-        let ink = if dark { 1. } else { 0.06 };
+        let [r, g, b] = surface.bg;
+        let [ir, ig, ib] = surface.ink;
         for y in 0..128 {
             for x in 0..48 {
                 let x = (f64::from(x) + 0.5) / 2.;
@@ -453,14 +452,19 @@ impl EdgePaint {
                 let mask = (0.5 + 2. * (24. - distance)).clamp(0., 1.);
                 let t = ((x - 9. + y) * 0.5).clamp(0., 5.);
                 let stroke = (0.5 + 2. * (0.9 - (x - 9. - t).hypot(y - t))).clamp(0., 1.);
-                let alpha = f64::from(opacity) * mask * (1. - stroke);
-                let c = ((ink * stroke + base * alpha) * 255.).round() as u8;
-                pixels.extend_from_slice(&[c, c, c, ((stroke + alpha) * 255.).round() as u8]);
+                let alpha = surface.alpha * mask * (1. - stroke);
+                let channel =
+                    |bg: f64, ink: f64| ((ink * stroke + bg * alpha) * 255.).round() as u8;
+                pixels.extend_from_slice(&[
+                    channel(b, ib),
+                    channel(g, ig),
+                    channel(r, ir),
+                    ((stroke + alpha) * 255.).round() as u8,
+                ]);
             }
         }
         Self {
-            dark,
-            opacity,
+            surface,
             buffer: MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Argb8888,
@@ -543,7 +547,7 @@ mod header_paint {
         let stride = width * 4;
         let mut pixels = vec![0_u8; usize::try_from(stride * height).ok()?];
         let r = style.radius.min(w / 2.).clamp(0., h);
-        let fg = if style.dark { 1. } else { 0.05 };
+        let [fr, fg, fb] = style.surface.ink;
         let text_len = title
             .char_indices()
             .nth(128)
@@ -564,17 +568,14 @@ mod header_paint {
             );
             let cr = cairo_create(surface);
             cairo_scale(cr, f64::from(width) / w, f64::from(height) / h);
-            if style.dark {
-                cairo_set_source_rgba(cr, 0.09, 0.11, 0.16, 0.78);
-            } else {
-                cairo_set_source_rgba(cr, 0.96, 0.97, 1., 0.78);
-            }
+            let [br, bg, bb] = style.surface.bg;
+            cairo_set_source_rgba(cr, br, bg, bb, style.surface.alpha);
             cairo_move_to(cr, 0., h);
             cairo_arc(cr, r, r, r, PI, 1.5 * PI);
             cairo_arc(cr, w - r, r, r, 1.5 * PI, TAU);
             cairo_line_to(cr, w, h);
             cairo_fill(cr);
-            cairo_set_source_rgba(cr, fg, fg, fg, 0.16);
+            cairo_set_source_rgba(cr, fr, fg, fb, 0.16);
             cairo_rectangle(cr, 0., h - 1., w, 1.);
             cairo_fill(cr);
 
@@ -594,7 +595,7 @@ mod header_paint {
                 let mut text_height = 0;
                 pango_layout_get_pixel_size(layout, std::ptr::null_mut(), &mut text_height);
                 cairo_move_to(cr, margin, (h - f64::from(text_height)) * 0.5);
-                cairo_set_source_rgba(cr, fg, fg, fg, 0.94);
+                cairo_set_source_rgba(cr, fr, fg, fb, 0.94);
                 pango_cairo_show_layout(cr, layout);
                 g_object_unref(layout);
             }
@@ -605,13 +606,13 @@ mod header_paint {
                 if close {
                     cairo_set_source_rgba(cr, 0.91, 0.25, 0.32, 0.95);
                 } else {
-                    cairo_set_source_rgba(cr, fg, fg, fg, if hover { 0.28 } else { 0.11 });
+                    cairo_set_source_rgba(cr, fr, fg, fb, if hover { 0.28 } else { 0.11 });
                 }
                 cairo_move_to(cr, x, y);
                 cairo_arc(cr, x, y, (w / 6.).min(9.5), 0., TAU);
                 cairo_fill(cr);
-                let ink = if close { 1. } else { fg };
-                cairo_set_source_rgba(cr, ink, ink, ink, 0.96);
+                let [r, g, b] = if close { [1.; 3] } else { style.surface.ink };
+                cairo_set_source_rgba(cr, r, g, b, 0.96);
                 cairo_set_line_width(cr, 1.65);
                 cairo_set_line_cap(cr, 1); // CAIRO_LINE_CAP_ROUND
                 cairo_set_line_join(cr, 1); // CAIRO_LINE_JOIN_ROUND
@@ -726,12 +727,13 @@ impl PreviewVisual {
 }
 
 struct SceneRenderCtx {
+    desktop_alpha: f32,
     output_id: OutputId,
     bar_open: Duration,
     bar_rect: LogicalRect,
+    surface: native::Surface,
     pointer: Point<f64, Logical>,
     bar_retract: bool,
-    dark: bool,
     header_hover: Option<(WindowId, HeaderAction)>,
     ctx_id: ErasedContextId,
     now: Duration,
@@ -823,7 +825,7 @@ where
 
     // Snapshot mapped `(DesktopLayerSurface, local_origin)` pairs per layer and immediately drop
     // `LayerMap` guard (`Architectural Invariant #3`).
-    let (overlay_layers, top_layers, bottom_layers, background_layers, bar_rect) = {
+    let (mut overlay_layers, top_layers, bottom_layers, background_layers, bar_rect) = {
         let map = layer_map_for_output(&output_handle);
         let collect_level = |lvl: WlrLayer| -> Vec<(DesktopLayerSurface, Point<i32, Logical>)> {
             map.layers_on(lvl)
@@ -843,12 +845,27 @@ where
         let bg = collect_level(WlrLayer::Background);
         let zone = map.non_exclusive_zone();
         let loc = output_handle.current_location().to_f64();
-        let bar = LogicalRect::new(
-            loc.x + f64::from(zone.loc.x),
-            loc.y,
-            f64::from(zone.size.w),
-            f64::from(zone.loc.y.max(1)),
-        );
+        let bar = tp
+            .iter()
+            .find(|(layer, _)| layer.namespace() == "waybar")
+            .and_then(|(layer, _)| map.layer_geometry(layer))
+            .filter(|g| g.size.w > 0 && g.size.h > 0)
+            .map(|g| {
+                LogicalRect::new(
+                    loc.x + f64::from(g.loc.x),
+                    loc.y + f64::from(g.loc.y),
+                    f64::from(g.size.w),
+                    f64::from(g.size.h),
+                )
+            })
+            .unwrap_or_else(|| {
+                LogicalRect::new(
+                    loc.x + f64::from(zone.loc.x),
+                    loc.y,
+                    f64::from(zone.size.w),
+                    f64::from(zone.loc.y.max(0)),
+                )
+            });
         drop(map);
         (ov, tp, bt, bg, bar)
     };
@@ -1084,7 +1101,8 @@ where
     let xray_available = out_rt.blur_state.xray_has_valid_cache && pyramid.is_some();
     let xray_commit = out_rt.blur_state.xray_commit;
 
-    let ctx = SceneRenderCtx {
+    let mut ctx = SceneRenderCtx {
+        desktop_alpha: 1.,
         output_id,
         bar_rect,
         pointer: pointer_loc,
@@ -1092,7 +1110,11 @@ where
         bar_retract: !BarMotion::Retract
             .duration(&core.config.animations)
             .is_zero(),
-        dark: core.active_theme.is_dark,
+        surface: native::Surface::new(
+            &core.active_theme,
+            &core.config.theme,
+            core.performance.liquid_level(&core.config),
+        ),
         header_hover: core.header_hover,
         ctx_id,
         now,
@@ -1176,6 +1198,71 @@ where
         };
     }
 
+    // Elements are emitted front to back. A launcher is output-local and
+    // outlives a workspace switch for the duration of its closing snapshot.
+    let mut coverage = 0_f32;
+    if let Some(index) = overlay_layers.iter().position(|(layer, _)| {
+        layer.namespace() == "soopr-launcher"
+            && layer.alive()
+            && surface_has_standard_or_fast_buffer(layer.wl_surface())
+    }) {
+        let (layer, origin) = overlay_layers.remove(index);
+        let surface = layer.wl_surface();
+        for (popup, loc) in PopupManager::popups_for_surface(surface)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            if popup.alive() {
+                push_popup(
+                    renderer,
+                    popup.wl_surface(),
+                    (origin + loc - popup.geometry().loc).to_f64(),
+                    1.,
+                    &mut core.popup_blur_ids,
+                    &ctx,
+                    sink,
+                );
+            }
+        }
+        if let Some((active, alpha)) = push_bar_surface(
+            renderer,
+            surface,
+            origin.to_f64(),
+            &mut core.bar_surfaces,
+            BarStyle {
+                is_layer: true,
+                launcher: true,
+                blur: BlurMode::Live,
+                radius: 0.,
+                ignore_alpha: 0.,
+            },
+            &ctx,
+            sink,
+        ) {
+            any_anim_active |= active;
+            coverage = alpha;
+        }
+        non_cursor_occluder_above = true;
+    }
+    let launcher = ClosingLayer::Launcher(output_id);
+    for closing in &core.closing_windows {
+        if closing.frame.layer == launcher && closing.frame.context_id == ctx.ctx_id {
+            coverage = coverage.max(closing.track.opacity.value_at(now));
+        }
+    }
+    push_closing_windows(
+        renderer,
+        &mut core.closing_windows,
+        launcher,
+        (0., 0.),
+        &mut any_anim_active,
+        &ctx,
+        sink,
+    );
+    non_cursor_occluder_above |= coverage > 0.;
+    ctx.desktop_alpha = 1. - coverage.clamp(0., 1.);
+
     if shell_active && let Some(monitor) = core.layout.monitors.get(&output_id) {
         use crate::shell::dock::{self, Target};
         let area = monitor.logical_rect;
@@ -1208,11 +1295,12 @@ where
                     ))
                 }),
             );
-            let pointer = if core.pointer.is_grabbed() || core.keyboard.is_grabbed() {
-                (f64::NEG_INFINITY, f64::NEG_INFINITY)
-            } else {
-                (pointer_loc.x, pointer_loc.y)
-            };
+            let pointer =
+                if coverage > 0. || core.pointer.is_grabbed() || core.keyboard.is_grabbed() {
+                    (f64::NEG_INFINITY, f64::NEG_INFINITY)
+                } else {
+                    (pointer_loc.x, pointer_loc.y)
+                };
             let scene = dock::Scene {
                 area,
                 cfg,
@@ -1235,19 +1323,23 @@ where
                 core.icons.sync(&frame.icons, &core.loop_handle);
             }
         }
-        let pill = core.osd.pill.as_ref().and_then(|p| {
-            p.sample(now).map(|(progress, moving)| {
-                any_anim_active |= moving;
-                (&p.message, progress)
-            })
-        });
-        let surface = native::Surface::new(&core.active_theme, &core.config.theme, level);
+        // Keep transient feedback out of subsequent screenshots.
+        let pill = core
+            .osd
+            .pill
+            .as_ref()
+            .filter(|_| !for_capture)
+            .and_then(|p| {
+                p.sample(now).map(|(progress, moving)| {
+                    any_anim_active |= moving;
+                    (&p.message, progress)
+                })
+            });
         let before = sink.len();
         core.native.draw(
             renderer,
             native::Content {
-                surface,
-                area,
+                surface: ctx.surface,
                 frame: core.dock.frame.as_ref(),
                 icons: &core.icons,
                 pill,
@@ -1260,7 +1352,7 @@ where
 
     if core.edge.output == Some(output_id) {
         let edge = &mut core.edge;
-        edge.shown &= tiers.overlays.is_empty();
+        edge.shown &= tiers.overlays.is_empty() && coverage == 0.;
         let duration = if core.config.animations.enabled {
             Duration::from_millis(180)
         } else {
@@ -1273,14 +1365,8 @@ where
             edge.output = None;
             edge.paint = None;
         } else if progress > 0. {
-            let theme = &core.config.theme;
-            let opacity = native::opacity(theme, ctx.dark);
-            if !edge
-                .paint
-                .as_ref()
-                .is_some_and(|p| p.dark == ctx.dark && p.opacity == opacity)
-            {
-                edge.paint = Some(EdgePaint::new(ctx.dark, opacity));
+            if edge.paint.as_ref().is_none_or(|p| p.surface != ctx.surface) {
+                edge.paint = Some(EdgePaint::new(ctx.surface));
             }
             let origin = Point::<f64, Logical>::from((
                 f64::from(output_phys_size.w) / frac_scale - edge.width,
@@ -1291,7 +1377,7 @@ where
                     renderer,
                     origin.to_physical(scale),
                     &paint.buffer,
-                    Some(1.),
+                    Some(ctx.desktop_alpha),
                     None,
                     None,
                     Kind::Unspecified,
@@ -1299,7 +1385,7 @@ where
             {
                 non_cursor_occluder_above = true;
                 sink.push(SooprRenderElement::from(element));
-                if opacity < 1. && ctx.blur_cfg.enabled {
+                if ctx.surface.alpha < 1. && ctx.blur_cfg.enabled {
                     let rect = Rectangle::new(
                         origin.to_physical_precise_round(scale),
                         Size::<f64, Logical>::from((48., 64.)).to_physical_precise_round(scale),
@@ -1309,7 +1395,7 @@ where
                         &mut edge.blur,
                         rect,
                         (24. * frac_scale) as f32,
-                        1.,
+                        ctx.desktop_alpha,
                         None,
                         &ctx,
                         sink,
@@ -1319,51 +1405,21 @@ where
         }
     }
 
-    // Reconcile against the visible, committed scene on every frame. Destruction,
-    // null-buffer commits and workspace removal all reverse the same fade.
-    let launcher = tiers.overlays.iter().any(|item| {
-        core.windows.get(item.window).is_some_and(|w| {
-            w.app_id == "soopr-launcher"
-                && w.is_overlay()
-                && w.toplevel.alive()
-                && surface_has_committed_buffer(w.toplevel.wl_surface())
-        })
-    });
-    let duration = if launcher {
-        ctx.bar_open
-    } else {
-        BarMotion::Retract.duration(&core.config.animations)
-    };
-    let (cover, moving) = out_rt.blur_state.launcher.sample(launcher, now, duration);
-    any_anim_active |= moving;
+    // Legacy XDG overlays also keep their full geometry during fades.
     render_popups!(tiers.overlays);
     for ws in [active_special_ws, active_regular_ws].into_iter().flatten() {
         push_closing_windows(
+            renderer,
             &mut core.closing_windows,
             ClosingLayer::Overlay(ws),
             (0., 0.),
-            1.,
             &mut any_anim_active,
             &ctx,
             sink,
         );
     }
-    // Compositing the cached wallpaper over the whole desktop fades even
-    // shadows, Waybar and client menus uniformly. Skip covered passes at rest.
-    if cover > 0. {
-        push_full_box_blur(
-            BlurMode::Xray,
-            &mut out_rt.blur_state.launcher_ids,
-            output_phys_geo,
-            0.,
-            cover,
-            None,
-            &ctx,
-            sink,
-        );
-    }
-    let mut scanout_state = DirectScanoutSceneState::default();
-    if cover < 1. {
+    let mut scanout_state;
+    {
         // 3. `Layer::Overlay` surfaces & popups (always above fullscreen, e.g., Fuzzel/OSD).
         let count_before_top_layers = sink.len();
         push_layer_list_elements(
@@ -1382,10 +1438,10 @@ where
 
         // Overlay snapshots stay above fullscreen during retract, just like the live panel.
         push_closing_windows(
+            renderer,
             &mut core.closing_windows,
             ClosingLayer::ControlCenter(output_id),
             (0., 0.),
-            1.,
             &mut any_anim_active,
             &ctx,
             sink,
@@ -1408,10 +1464,10 @@ where
         );
         if !has_fullscreen {
             push_closing_windows(
+                renderer,
                 &mut core.closing_windows,
                 ClosingLayer::Waybar(output_id),
                 (0., 0.),
-                1.,
                 &mut any_anim_active,
                 &ctx,
                 sink,
@@ -1426,35 +1482,37 @@ where
         let in_alpha = 1.;
 
         render_popups!(tiers.popups);
-        if let Some(preview) = core.snap_preview.filter(|p| p.output == output_id) {
+        if coverage == 0.
+            && let Some(preview) = core.snap_preview.filter(|p| p.output == output_id)
+        {
             core.preview_visual.draw(preview.rect, &ctx, sink);
+            non_cursor_occluder_above = true;
+        }
+        // Render-only element, deliberately absent from input hit testing.
+        if core.config.appearance.activate_linux_watermark {
+            core.native.watermark(renderer, &ctx, sink);
             non_cursor_occluder_above = true;
         }
         let windows = tiers.workspace;
         // An unmapped bar window still belongs above ordinary workspace windows.
-        for (ws, offset, alpha) in [
-            (active_special_ws, (0., 0.), 1.),
-            (active_regular_ws, (0., 0.), 1.),
-        ] {
-            if let Some(ws) = ws {
-                push_closing_windows(
-                    &mut core.closing_windows,
-                    ClosingLayer::Anchored(ws),
-                    offset,
-                    alpha,
-                    &mut any_anim_active,
-                    &ctx,
-                    sink,
-                );
-            }
+        for ws in [active_special_ws, active_regular_ws].into_iter().flatten() {
+            push_closing_windows(
+                renderer,
+                &mut core.closing_windows,
+                ClosingLayer::Anchored(ws),
+                (0., 0.),
+                &mut any_anim_active,
+                &ctx,
+                sink,
+            );
         }
 
         for &(outgoing_ws, _) in &slide.outgoing {
             push_closing_windows(
+                renderer,
                 &mut core.closing_windows,
                 ClosingLayer::Anchored(outgoing_ws),
                 (0., 0.),
-                1.,
                 &mut any_anim_active,
                 &ctx,
                 sink,
@@ -1465,7 +1523,7 @@ where
         let current_dim_alpha = if has_fullscreen {
             0.0
         } else {
-            current_dim_alpha
+            current_dim_alpha * ctx.desktop_alpha
         };
         let is_special_open = is_special_open && !has_fullscreen;
         // 5. Special / Scratchpad overlay workspace (when open or fading out) + `dim_special` backdrop!
@@ -1503,10 +1561,10 @@ where
             );
             if let Some(spec_ws) = active_special_ws {
                 push_closing_windows(
+                    renderer,
                     &mut core.closing_windows,
                     ClosingLayer::Workspace(spec_ws),
                     (0.0, 0.0),
-                    1.0,
                     &mut any_anim_active,
                     &ctx,
                     sink,
@@ -1569,10 +1627,10 @@ where
 
         if let Some(reg_ws) = active_regular_ws {
             push_closing_windows(
+                renderer,
                 &mut core.closing_windows,
                 ClosingLayer::Workspace(reg_ws),
                 in_offset,
-                in_alpha,
                 &mut any_anim_active,
                 &ctx,
                 sink,
@@ -1621,10 +1679,10 @@ where
                 sink,
             );
             push_closing_windows(
+                renderer,
                 &mut core.closing_windows,
                 ClosingLayer::Workspace(outgoing_ws),
                 out_offset,
-                1.,
                 &mut any_anim_active,
                 &ctx,
                 sink,
@@ -1637,21 +1695,19 @@ where
 
     // 7. `Layer::Bottom` & `Layer::Background` (skipped when occluded by settled Fullscreen scanout).
     if !(has_fullscreen && scanout_state.scanout_eligible) {
-        if cover < 1. {
-            push_layer_list_elements(
-                renderer,
-                &bottom_layers,
-                &core.rules,
-                &mut core.tracked_layers,
-                &mut core.bar_surfaces,
-                &mut any_anim_active,
-                &mut core.popup_blur_ids,
-                &ctx,
-                false,
-                false,
-                sink,
-            );
-        }
+        push_layer_list_elements(
+            renderer,
+            &bottom_layers,
+            &core.rules,
+            &mut core.tracked_layers,
+            &mut core.bar_surfaces,
+            &mut any_anim_active,
+            &mut core.popup_blur_ids,
+            &ctx,
+            false,
+            false,
+            sink,
+        );
         push_layer_list_elements(
             renderer,
             &background_layers,
@@ -1687,16 +1743,51 @@ fn window_radii(
     (surface, logical, (logical * output_scale) as f32)
 }
 
+fn glass_bounds(
+    rect: LogicalRect,
+    radius: f64,
+    output: Scale<f64>,
+) -> (Rectangle<i32, Physical>, f32) {
+    let bounds =
+        Rectangle::<f64, Logical>::new((rect.x, rect.y).into(), (rect.width, rect.height).into())
+            .to_physical_precise_round::<_, i32>(output);
+    (
+        bounds,
+        blur::layer_radius_phys(radius, output.x, bounds.size),
+    )
+}
+
+fn surface_mask<R: GlesRenderBackend>(
+    renderer: &R,
+    root: &WaylandSurfaceRenderElement<R>,
+    dst: Rectangle<i32, Physical>,
+    ignore_alpha: f32,
+) -> Option<BlurMaskSurfaceInfo> {
+    let WaylandSurfaceTexture::Texture(texture) = root.texture() else {
+        return None;
+    };
+    let texture = renderer.extract_gles_texture(texture)?;
+    texture.format()?;
+    Some(BlurMaskSurfaceInfo {
+        texture,
+        src: root.src(),
+        dst,
+        transform: root.transform(),
+        ignore_alpha,
+    })
+}
+
 /// PopupManager enumerates the whole popup tree under a root. GTK input regions
 /// describe hit testing only and may be empty, full, or unset.
 fn bar_style(rules: &RuleEngine, namespace: &str, is_layer: bool) -> Option<BarStyle> {
     let fallback = match (namespace, is_layer) {
         ("waybar", false) => 12.,
-        ("swaync-control-center", true) => 18.,
+        ("swaync-control-center", true) => 0.,
         _ => return None,
     };
     let rule = rules.evaluate_layer(namespace);
     Some(BarStyle {
+        launcher: false,
         is_layer,
         blur: rule.blur.unwrap_or(BlurMode::Live),
         radius: rule.geometry_corner_radius.unwrap_or(fallback).max(0.),
@@ -1705,6 +1796,7 @@ fn bar_style(rules: &RuleEngine, namespace: &str, is_layer: bool) -> Option<BarS
 }
 
 struct BarStyle {
+    launcher: bool,
     is_layer: bool,
     blur: BlurMode,
     radius: f64,
@@ -1719,7 +1811,7 @@ fn push_bar_surface<R>(
     style: BarStyle,
     ctx: &SceneRenderCtx,
     out: &mut impl ElementSink<SooprRenderElement<R>>,
-) -> Option<bool>
+) -> Option<(bool, f32)>
 where
     R: GlesRenderBackend,
     R::TextureId: Texture + Clone + Send + 'static,
@@ -1749,30 +1841,46 @@ where
                 soopr_config::schema::WindowAnchor::TopCursor
             },
         ),
-        is_layer: style.is_layer,
+        layer: if style.launcher {
+            ClosingLayer::Launcher(ctx.output_id)
+        } else if style.is_layer {
+            ClosingLayer::ControlCenter(ctx.output_id)
+        } else {
+            ClosingLayer::Waybar(ctx.output_id)
+        },
         surface: surface.clone(),
         output: ctx.output_id,
         opened: Some(ctx.now),
         last_frame: None,
         effects: BarEffects {
+            fillets: None,
             blur: BlurMode::None,
             mask: None,
+            regions: None,
             shadow: None,
             blur_ids: CachedBlurElementIds::default(),
         },
     });
     visual.output = ctx.output_id;
     visual.target = target;
-    let (rect, alpha) = BarMotion::sample_open(
-        &mut visual.opened,
-        target,
-        visual.pivot,
-        ctx.now,
-        ctx.bar_open,
-    );
+    let (rect, opacity) = if style.launcher {
+        (
+            target,
+            crate::state::launcher_opacity(&mut visual.opened, ctx.now, ctx.bar_open),
+        )
+    } else {
+        BarMotion::sample_open(
+            &mut visual.opened,
+            target,
+            visual.pivot,
+            ctx.now,
+            ctx.bar_open,
+        )
+    };
+    let alpha = opacity * ctx.desktop_alpha;
     let active = visual.opened.is_some();
     if alpha <= 0.001 {
-        return Some(active);
+        return Some((active, 0.));
     }
 
     let scale = (rect.width / target.width, rect.height / target.height);
@@ -1789,25 +1897,26 @@ where
     let id = Id::from_wayland_resource(surface);
     let Some(root) = elems.iter().find(|el| el.id() == &id) else {
         // A failed import must not fall through to a full-size first frame.
-        return Some(active);
+        return Some((active, 0.));
     };
     let bounds = RescaleRenderElement::from_element(root, pos, scale).geometry(ctx.scale);
-    let radius = style.radius;
+    let attached = !style.launcher
+        && ctx.bar_rect.height > 0.
+        && (rect.y - ctx.bar_rect.y - ctx.bar_rect.height).abs() < 0.5;
+    let radius = if attached { 0. } else { style.radius };
+    if attached {
+        visual
+            .effects
+            .fillets
+            .get_or_insert_with(Default::default)
+            .draw(renderer, rect, alpha, ctx, out);
+    } else {
+        visual.effects.fillets = None;
+    }
     visual.effects.mask = None;
     visual.effects.blur = style.blur;
-    if ctx.blur_cfg.enabled
-        && style.blur != BlurMode::None
-        && let WaylandSurfaceTexture::Texture(texture) = root.texture()
-        && let Some(texture) = renderer.extract_gles_texture(texture)
-        && texture.format().is_some()
-    {
-        visual.effects.mask = Some(BlurMaskSurfaceInfo {
-            texture,
-            src: root.src(),
-            dst: bounds,
-            transform: root.transform(),
-            ignore_alpha: style.ignore_alpha,
-        });
+    if !style.launcher && ctx.blur_cfg.enabled && style.blur != BlurMode::None {
+        visual.effects.mask = surface_mask(renderer, root, bounds, style.ignore_alpha);
     }
     visual.last_frame = if ctx.bar_retract {
         capture_surface_snapshot(
@@ -1817,7 +1926,7 @@ where
             (0, 0).into(),
             radius,
         )
-        .map(|snapshot| (rect, alpha, ctx.ctx_id.clone(), snapshot))
+        .map(|snapshot| (rect, opacity, ctx.ctx_id.clone(), snapshot))
     } else {
         None
     };
@@ -1861,14 +1970,21 @@ where
             out.push(SooprRenderElement::from(el));
         }
     }
-    if ctx.blur_cfg.enabled && style.blur != BlurMode::None {
-        let mask = visual
-            .effects
-            .mask
-            .clone()
-            .map_or(MaskInput::CommitOnly(commit), |m| {
-                MaskInput::WithSurface(m, commit)
-            });
+    if style.launcher && ctx.blur_cfg.enabled {
+        // The grid is transparent between icons. Its alpha must never mask
+        // the wallpaper blur, including at the four corners of the output.
+        push_full_box_blur(
+            style.blur,
+            &mut visual.effects.blur_ids,
+            ctx.output_phys_geo,
+            0.,
+            alpha,
+            None,
+            ctx,
+            out,
+        );
+    } else if let Some(info) = visual.effects.mask.clone() {
+        let mask = MaskInput::WithSurface(info, commit);
         push_full_box_blur(
             style.blur,
             &mut visual.effects.blur_ids,
@@ -1880,7 +1996,7 @@ where
             out,
         );
     }
-    Some(active)
+    Some((active, alpha))
 }
 
 #[expect(
@@ -1903,6 +2019,14 @@ fn push_layer_list_elements<R>(
     R: GlesRenderBackend,
     R::TextureId: Texture + Clone + Send + 'static,
 {
+    let alpha = if is_background_layer {
+        1.
+    } else {
+        ctx.desktop_alpha
+    };
+    if alpha <= 0.001 {
+        return;
+    }
     for (layer, local_loc) in layers {
         if !layer.alive() || !surface_has_standard_or_fast_buffer(layer.wl_surface()) {
             continue;
@@ -1927,7 +2051,7 @@ fn push_layer_list_elements<R>(
                 && let Some(style) = bar_style(rules, layer.namespace(), false)
                 && smithay::desktop::find_popup_root_surface(&popup)
                     .is_ok_and(|root| &root == layer.wl_surface())
-                && let Some(active) = push_bar_surface(
+                && let Some((active, _)) = push_bar_surface(
                     renderer,
                     popup.wl_surface(),
                     popup_logical,
@@ -1940,41 +2064,15 @@ fn push_layer_list_elements<R>(
                 *any_anim_active |= active;
                 continue;
             }
-            let popup_phys: Point<i32, Physical> =
-                popup_logical.to_physical_precise_round(ctx.scale);
-            let popup_elems: Vec<WaylandSurfaceRenderElement<R>> =
-                render_elements_from_surface_tree(
-                    renderer,
-                    popup.wl_surface(),
-                    popup_phys,
-                    ctx.scale,
-                    1.0,
-                    Kind::Unspecified,
-                );
-            let bounds = Rectangle::new((0, 0).into(), (8192, 8192).into());
-            let blur_rects = resolve_surface_blur_region(popup.wl_surface(), bounds);
-            let blur_origin_logical = Point::<f64, Logical>::from((
-                layer_loc.x + f64::from(popup_rel_loc.x),
-                layer_loc.y + f64::from(popup_rel_loc.y),
-            ));
-            let blur_ids = popup_blur_ids.entry(popup.wl_surface().id()).or_default();
-            for el in popup_elems {
-                out.push(SooprRenderElement::from(el));
-            }
-            if let Some(rects) = blur_rects {
-                push_blur_regions_for_rects(
-                    &rects,
-                    blur_ids,
-                    blur_origin_logical,
-                    (1.0, 1.0),
-                    Rectangle::new(popup_phys, Size::from((8192, 8192))),
-                    0.0,
-                    1.0,
-                    None,
-                    ctx,
-                    out,
-                );
-            }
+            push_popup(
+                renderer,
+                popup.wl_surface(),
+                popup_logical,
+                alpha,
+                popup_blur_ids,
+                ctx,
+                out,
+            );
         }
     }
 
@@ -1990,7 +2088,7 @@ fn push_layer_list_elements<R>(
         let layer_loc = local_loc.to_f64();
         let layer_phys: Point<i32, Physical> = layer_loc.to_physical_precise_round(ctx.scale);
         if let Some(style) = bar_style(rules, layer.namespace(), true)
-            && let Some(active) = push_bar_surface(
+            && let Some((active, _)) = push_bar_surface(
                 renderer,
                 layer.wl_surface(),
                 layer_loc,
@@ -2021,7 +2119,7 @@ fn push_layer_list_elements<R>(
             layer.wl_surface(),
             layer_phys,
             ctx.scale,
-            1.0,
+            alpha,
             Kind::Unspecified,
         );
         if elems.is_empty() {
@@ -2031,26 +2129,15 @@ fn push_layer_list_elements<R>(
         let layer_geo = layer.geometry();
         let corner_radius = dyn_layer.geometry_corner_radius.unwrap_or(0.0).max(0.0);
         let root_id = Id::from_wayland_resource(layer.wl_surface());
-        let mask_info = dyn_layer.ignore_alpha.and_then(|ignore_alpha| {
-            let root_el = elems
-                .iter()
-                .find(|e| e.id() == &root_id)
-                .or_else(|| elems.last())?;
-            let WaylandSurfaceTexture::Texture(ref tex_id) = *root_el.texture() else {
-                return None;
-            };
-            let gles_tex = renderer.extract_gles_texture(tex_id)?;
-            Some((
-                BlurMaskSurfaceInfo {
-                    texture: gles_tex,
-                    src: root_el.src(),
-                    dst: root_el.geometry(ctx.scale),
-                    transform: root_el.transform(),
-                    ignore_alpha,
-                },
-                root_el.current_commit(),
-            ))
-        });
+        let mask_info = (!is_background_layer && ctx.blur_cfg.enabled)
+            .then(|| dyn_layer.ignore_alpha.unwrap_or(0.02))
+            .and_then(|ignore_alpha| {
+                let root = elems.iter().find(|el| el.id() == &root_id)?;
+                Some((
+                    surface_mask(renderer, root, root.geometry(ctx.scale), ignore_alpha)?,
+                    root.current_commit(),
+                ))
+            });
 
         let root_geo_size = elems
             .iter()
@@ -2117,7 +2204,7 @@ fn push_layer_list_elements<R>(
             }
         }
 
-        if is_background_layer || !ctx.blur_cfg.enabled {
+        if is_background_layer || !ctx.blur_cfg.enabled || mask_info.is_none() {
             continue;
         }
 
@@ -2147,7 +2234,7 @@ fn push_layer_list_elements<R>(
                 (1.0, 1.0),
                 layer_phys_bounds,
                 corner_radius_phys,
-                1.0,
+                alpha,
                 mask_info.as_ref(),
                 ctx,
                 out,
@@ -2158,7 +2245,7 @@ fn push_layer_list_elements<R>(
                 &mut tracked.blur_ids,
                 layer_phys_bounds,
                 corner_radius_phys,
-                1.0,
+                alpha,
                 mask_info.map(MaskInput::from),
                 ctx,
                 out,
@@ -2185,6 +2272,7 @@ fn push_group_popups<R>(
     R: GlesRenderBackend,
     R::TextureId: Texture + Clone + Send + 'static,
 {
+    let ws_alpha = ws_alpha * ctx.desktop_alpha;
     if ws_alpha <= 0.001 {
         return;
     }
@@ -2213,43 +2301,15 @@ fn push_group_popups<R>(
                     + ws_offset.1
                     + f64::from(popup_rel_loc.y - popup_geo.loc.y),
             ));
-            let popup_phys: Point<i32, Physical> =
-                (popup_logical - ctx.output_loc).to_physical_precise_round(ctx.scale);
-            let popup_elems: Vec<WaylandSurfaceRenderElement<R>> =
-                render_elements_from_surface_tree(
-                    renderer,
-                    popup.wl_surface(),
-                    popup_phys,
-                    ctx.scale,
-                    ws_alpha,
-                    Kind::Unspecified,
-                );
-            let bounds = Rectangle::new((0, 0).into(), (8192, 8192).into());
-            let blur_rects = resolve_surface_blur_region(popup.wl_surface(), bounds);
-            let blur_origin_local = Point::<f64, Logical>::from((
-                item.render_rect.x + ws_offset.0 - ctx.output_loc.x + f64::from(popup_rel_loc.x),
-                item.render_rect.y + f64::from(win.header_height(item.placement)) + ws_offset.1
-                    - ctx.output_loc.y
-                    + f64::from(popup_rel_loc.y),
-            ));
-            for el in popup_elems {
-                out.push(SooprRenderElement::from(el));
-            }
-            if let Some(rects) = blur_rects {
-                let blur_ids = popup_blur_ids.entry(popup.wl_surface().id()).or_default();
-                push_blur_regions_for_rects(
-                    &rects,
-                    blur_ids,
-                    blur_origin_local,
-                    (1.0, 1.0),
-                    Rectangle::new(popup_phys, Size::from((8192, 8192))),
-                    0.0,
-                    ws_alpha,
-                    None,
-                    ctx,
-                    out,
-                );
-            }
+            push_popup(
+                renderer,
+                popup.wl_surface(),
+                popup_logical - ctx.output_loc,
+                ws_alpha,
+                popup_blur_ids,
+                ctx,
+                out,
+            );
         }
     }
 }
@@ -2423,7 +2483,10 @@ where
         track.border_end.snap_to(sampled.border_end);
     }
 
-    let final_alpha = (sampled.opacity * ws_alpha).clamp(0.0, 1.0);
+    let final_alpha = (sampled.opacity * ws_alpha * ctx.desktop_alpha).clamp(0.0, 1.0);
+    if final_alpha <= 0.001 {
+        return None;
+    }
     let wl_surface = win.toplevel.wl_surface();
     let root_id = Id::from_wayland_resource(wl_surface);
     let win_geo_rect = window_geometry_rect(wl_surface);
@@ -2488,10 +2551,6 @@ where
         return None;
     }
 
-    if final_alpha <= 0.001 {
-        return None;
-    }
-
     let header = win.header_height(item.placement);
     let content_h = (local_rect.height - f64::from(header)).max(1.);
     let comm_w = win_geo_rect
@@ -2517,8 +2576,27 @@ where
         1.0
     };
 
-    let (corner_radius, scaled_radius, corner_radius_phys) = window_radii(
-        dyn_rule.rounding,
+    let attached = win.top_anchor.is_some()
+        && !win.is_maximized
+        && ctx.bar_rect.height > 0.
+        && (sampled.rect.y - ctx.bar_rect.y - ctx.bar_rect.height).abs() < 0.5;
+    if attached {
+        vis.fillets.get_or_insert_with(Default::default).draw(
+            renderer,
+            sampled.rect,
+            final_alpha,
+            ctx,
+            out,
+        );
+    } else {
+        vis.fillets = None;
+    }
+    let (corner_radius, scaled_radius, _) = window_radii(
+        if attached {
+            Some(0.)
+        } else {
+            dyn_rule.rounding
+        },
         ctx.default_corner_radius,
         (eff_sx, eff_sy),
         ctx.frac_scale,
@@ -2544,24 +2622,45 @@ where
         win_geo_rect.is_some_and(|g| g.loc != (0, 0).into() || g.size != root_el.view().dst)
     });
     let root_mask_commit = root_el_opt.map(|e| e.current_commit());
+    let popup =
+        win.is_overlay() || (win.tier == soopr_config::schema::WindowTier::Popup && header == 0);
+    let mask = if popup && ctx.blur_cfg.enabled {
+        root_el_opt.and_then(|root| {
+            let dst = RescaleRenderElement::from_element(root, surf_phys, (eff_sx, eff_sy))
+                .geometry(ctx.scale);
+            Some((
+                surface_mask(renderer, root, dst, 0.12)?,
+                root.current_commit(),
+            ))
+        })
+    } else {
+        None
+    };
+    let blur_mode = dyn_rule.blur.unwrap_or(if win.is_overlay() {
+        BlurMode::Live
+    } else {
+        ctx.blur_cfg.default_window_mode
+    });
+    let regions = blur_regions
+        .get(win_id)
+        .filter(|_| !win.is_overlay() && dyn_rule.blur != Some(BlurMode::None));
+    let can_blur = !popup || mask.is_some();
 
     if !is_outgoing && let Some(root_el) = root_el_opt {
+        vis.popup_mask = mask.as_ref().map(|(m, _)| m.clone());
+        vis.popup_blur = (popup
+            && can_blur
+            && (!root_is_opaque || regions.is_some())
+            && blur_mode != BlurMode::None)
+            .then_some(blur_mode);
         vis.anchored = win
             .entrance(BarMotion::Retract, ctx.bar_rect, item.render_rect)
             .filter(|_| !win.is_maximized && item.placement == WindowPlacement::Floating)
-            .map(|compact| {
-                let blur = if root_is_opaque || blur_regions.contains_key(win_id) {
-                    BlurMode::None
-                } else {
-                    dyn_rule.blur.unwrap_or(ctx.blur_cfg.default_window_mode)
-                };
-                AnchoredEffects {
-                    overlay: win.is_overlay(),
-                    compact,
-                    blur,
-                    shadow: !dyn_rule.no_shadow,
-                    focused: item.is_focused,
-                }
+            .map(|compact| AnchoredEffects {
+                overlay: win.is_overlay(),
+                compact,
+                shadow: !attached && !win.is_overlay() && !dyn_rule.no_shadow,
+                focused: item.is_focused,
             });
         vis.last_snapshot = capture_surface_snapshot(
             renderer,
@@ -2574,7 +2673,9 @@ where
     }
 
     // 1. Hollow Oklab gradient border ring (`border.frag`).
-    if ctx.snapped_border > 0.0
+    if item.placement != WindowPlacement::Tiled
+        && !win.is_overlay()
+        && ctx.snapped_border > 0.0
         && let Some(ref sh) = ctx.shaders
     {
         let b_params = BorderParams::compute(
@@ -2610,7 +2711,7 @@ where
             radius: corner_radius,
             hover,
             maximized: win.is_maximized,
-            dark: ctx.dark,
+            surface: ctx.surface,
         };
         if vis
             .header
@@ -2626,7 +2727,10 @@ where
                 origin.to_physical(ctx.scale),
                 &cache.buffer,
                 Some(final_alpha),
-                None,
+                Some(Rectangle::from_size(Size::from((
+                    (f64::from(cache.style.width) * ctx.frac_scale).ceil(),
+                    (f64::from(header) * ctx.frac_scale).ceil(),
+                )))),
                 Some((local_rect.width.round().max(1.) as i32, header).into()),
                 Kind::Unspecified,
             )
@@ -2694,35 +2798,31 @@ where
     }
 
     // 3. Dual-tier blur (`ext-background-effect-v1` regions OR Cached Xray / Live Dual Kawase).
-    if ctx.blur_cfg.enabled {
-        let win_phys_rect = Rectangle::<f64, Logical>::new(
-            (local_rect.x, local_rect.y).into(),
-            (local_rect.width.max(1.0), local_rect.height.max(1.0)).into(),
-        )
-        .to_physical_precise_round::<_, i32>(ctx.scale);
-
-        if let Some(req_rects) = blur_regions.get(win_id) {
+    if ctx.blur_cfg.enabled && can_blur {
+        let (win_phys_rect, corner_radius_phys) =
+            glass_bounds(local_rect, scaled_radius, ctx.scale);
+        if let Some(req_rects) = regions {
             push_blur_regions_for_rects(
                 req_rects,
                 &mut vis.blur_ids,
-                Point::from((local_rect.x, local_rect.y + f64::from(header))),
+                surf_logical,
                 (eff_sx, eff_sy),
                 win_phys_rect,
                 corner_radius_phys,
                 final_alpha,
-                None,
+                mask.as_ref(),
                 ctx,
                 out,
             );
         } else if !root_is_opaque || header > 0 {
-            let blur_mode = dyn_rule.blur.unwrap_or(ctx.blur_cfg.default_window_mode);
             push_full_box_blur(
                 blur_mode,
                 &mut vis.blur_ids,
                 win_phys_rect,
                 corner_radius_phys,
                 final_alpha,
-                root_mask_commit.map(MaskInput::from),
+                mask.map(MaskInput::from)
+                    .or_else(|| root_mask_commit.map(MaskInput::from)),
                 ctx,
                 out,
             );
@@ -2731,6 +2831,8 @@ where
 
     // 4. Analytic 4-sample `erf()` drop shadow (`shadow.frag`, zero FBOs).
     if ctx.shadow_cfg.enabled
+        && !win.is_overlay()
+        && !attached
         && !dyn_rule.no_shadow
         && let Some(ref sh) = ctx.shaders
     {
@@ -2751,6 +2853,57 @@ where
     }
 
     None
+}
+
+// ext-background-effect coordinates are relative to the surface origin,
+// including any transparent GTK margins, not to the xdg window geometry.
+fn push_popup<R: GlesRenderBackend>(
+    renderer: &mut R,
+    surface: &WlSurface,
+    origin: Point<f64, Logical>,
+    alpha: f32,
+    ids: &mut AHashMap<ObjectId, CachedBlurElementIds>,
+    ctx: &SceneRenderCtx,
+    out: &mut impl ElementSink<SooprRenderElement<R>>,
+) where
+    R::TextureId: Texture + Clone + Send + 'static,
+{
+    let elems: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+        renderer,
+        surface,
+        origin.to_physical_precise_round(ctx.scale),
+        ctx.scale,
+        alpha,
+        Kind::Unspecified,
+    );
+    let id = Id::from_wayland_resource(surface);
+    let blur = elems
+        .iter()
+        .find(|el| el.id() == &id && ctx.blur_cfg.enabled)
+        .and_then(|root| {
+            let rects =
+                resolve_surface_blur_region(surface, Rectangle::from_size(root.view().dst))?;
+            let bounds = root.geometry(ctx.scale);
+            let mask = surface_mask(renderer, root, bounds, 0.12)?;
+            Some((rects, bounds, (mask, root.current_commit())))
+        });
+    for el in elems {
+        out.push(SooprRenderElement::from(el));
+    }
+    if let Some((rects, bounds, mask)) = blur {
+        push_blur_regions_for_rects(
+            &rects,
+            ids.entry(surface.id()).or_default(),
+            origin,
+            (1., 1.),
+            bounds,
+            0.,
+            alpha,
+            Some(&mask),
+            ctx,
+            out,
+        );
+    }
 }
 
 fn surface_element_is_fully_opaque<R: GlesRenderBackend>(
@@ -2969,15 +3122,16 @@ fn push_blur_regions_for_rects<R>(
 }
 
 fn push_closing_windows<R>(
+    renderer: &mut R,
     closing_windows: &mut [ClosingAnimation],
     layer: ClosingLayer,
     ws_offset: (f64, f64),
-    ws_alpha: f32,
     any_anim_active: &mut bool,
     ctx: &SceneRenderCtx,
     out: &mut impl ElementSink<SooprRenderElement<R>>,
 ) where
     R: GlesRenderBackend,
+    R::TextureId: Clone + Send + 'static,
 {
     let Some(ref sh) = ctx.shaders else {
         return;
@@ -3000,7 +3154,7 @@ fn push_closing_windows<R>(
             *any_anim_active = true;
         }
 
-        let eff_alpha = (opacity * ws_alpha).clamp(0.0, 1.0);
+        let eff_alpha = (opacity * ctx.desktop_alpha).clamp(0.0, 1.0);
         if eff_alpha <= 0.001 {
             continue;
         }
@@ -3057,27 +3211,53 @@ fn push_closing_windows<R>(
         }));
         if let Some(effects) = closing.effects.as_mut() {
             let local = LogicalRect::new(local_x, local_y, rect.width, rect.height);
-            let bounds = Rectangle::<f64, Logical>::new(
-                (local_x, local_y).into(),
-                (rect.width, rect.height).into(),
-            )
-            .to_physical_precise_round::<_, i32>(ctx.scale);
+            if let Some(fillets) = effects.fillets.as_mut() {
+                fillets.draw(renderer, rect, eff_alpha, ctx, out);
+            }
             let radius = closing.snapshot.corner_radius_logical * sx.min(sy);
-            if ctx.blur_cfg.enabled && effects.blur != BlurMode::None {
-                let mask = effects.mask.clone().map(|mut info| {
-                    info.dst = phys_geometry;
-                    MaskInput::WithSurface(info, closing.commit)
-                });
+            if ctx.blur_cfg.enabled && matches!(layer, ClosingLayer::Launcher(_)) {
                 push_full_box_blur(
                     effects.blur,
                     &mut effects.blur_ids,
-                    bounds,
-                    blur::layer_radius_phys(radius, ctx.frac_scale, bounds.size),
+                    ctx.output_phys_geo,
+                    0.,
                     eff_alpha,
-                    mask,
+                    None,
                     ctx,
                     out,
                 );
+            } else if ctx.blur_cfg.enabled
+                && effects.blur != BlurMode::None
+                && let Some(mut info) = effects.mask.clone()
+            {
+                let (bounds, radius_phys) = glass_bounds(local, radius, ctx.scale);
+                info.dst = phys_geometry;
+                let mask = (info, closing.commit);
+                if let Some(regions) = &effects.regions {
+                    push_blur_regions_for_rects(
+                        regions,
+                        &mut effects.blur_ids,
+                        (surf_x, surf_y).into(),
+                        (sx, sy),
+                        bounds,
+                        radius_phys,
+                        eff_alpha,
+                        Some(&mask),
+                        ctx,
+                        out,
+                    );
+                } else {
+                    push_full_box_blur(
+                        effects.blur,
+                        &mut effects.blur_ids,
+                        bounds,
+                        radius_phys,
+                        eff_alpha,
+                        MaskInput::from(mask),
+                        ctx,
+                        out,
+                    );
+                }
             }
             if ctx.shadow_cfg.enabled
                 && let Some((shadow, focused)) = &mut effects.shadow
@@ -3839,6 +4019,16 @@ pub type OutputRenderRef<'a> = &'a OutputRuntime;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn launcher_blur_is_edge_to_edge_at_fractional_scale() {
+        use super::{LogicalRect, Scale, glass_bounds};
+        let rect = LogicalRect::new(0., 0., 1280., 800.);
+        let (bounds, r) = glass_bounds(rect, 0., Scale::from(1.5));
+        assert_eq!(bounds.loc, (0, 0).into());
+        assert_eq!(bounds.size, (1920, 1200).into());
+        assert_eq!(r, 0.);
+    }
+
+    #[test]
     fn waybar_popup_and_control_center_repaint_through_retract() -> Result<(), String> {
         use super::{BarMotion, BlurMode, Duration, LogicalRect, bar_style};
         use crate::{backend::RedrawState, state::needs_animation_frame};
@@ -3854,8 +4044,7 @@ mod tests {
         assert!(bar_style(rules, "other", false).is_none());
         // The selector only accepts the root namespace and role, so an unset
         // (full) input region takes exactly the same path as an empty one.
-        for (name, layer, radius) in [("waybar", false, 12.), ("swaync-control-center", true, 18.)]
-        {
+        for (name, layer, radius) in [("waybar", false, 12.), ("swaync-control-center", true, 0.)] {
             let style = bar_style(rules, name, layer).ok_or("missing bar animation")?;
             assert_eq!(style.blur, BlurMode::Live);
             assert_eq!(style.radius, radius);
@@ -3914,7 +4103,11 @@ mod tests {
             radius: 14.,
             hover: None,
             maximized: false,
-            dark: true,
+            surface: super::native::Surface::new(
+                &Default::default(),
+                &Default::default(),
+                soopr_config::schema::LiquidLevel::Full,
+            ),
         };
         let draw = |style: &HeaderStyle| {
             header_paint::draw(style, "Terminal — λ 🦀").ok_or("drawing header failed")

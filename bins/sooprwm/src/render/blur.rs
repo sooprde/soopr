@@ -417,8 +417,6 @@ impl PyramidGpuHandles {
 
 #[derive(Debug, Default)]
 pub struct OutputBlurState {
-    pub launcher: crate::state::Reveal,
-    pub launcher_ids: CachedBlurElementIds,
     pub pyramid: Option<Arc<PyramidGpuHandles>>,
     pub full_damage_pending: bool,
     factor: u8,

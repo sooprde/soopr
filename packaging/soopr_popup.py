@@ -8,7 +8,7 @@ from gi.repository import Pango
 
 CSS = """
 .shell .panel {
-    background: mix(@window_bg_color, @soopr_panel_bg, .40);
+    background: @soopr_panel_bg;
     border: 1px solid @soopr_panel_border;
     border-radius: 20px; padding: 12px; font-family: Inter, sans-serif;
 }
