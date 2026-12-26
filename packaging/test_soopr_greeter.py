@@ -428,4 +428,4 @@ setup_greeter
         self.assertEqual(data["default_session"], {"user": "greeter", "command": "/usr/bin/soopr-greeter-session"})
         cfg = tomllib.loads(self.theme.read_text())
         self.assertEqual(cfg["wallpaper"], "/usr/share/soopr/wallpapers/abstract_blured.jpg")
-        self.assertEqual(cfg["theme"], {"preset": "catppuccin-latte", "surface_opacity": 0.62})
+        self.assertEqual(cfg["theme"], {"preset": "catppuccin-latte", "surface_opacity": 0.55})

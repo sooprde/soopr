@@ -73,6 +73,16 @@ sys.exit(soopr_panel.run(App(), sys.argv[1], []))
     def toggle_center(self):
         subprocess.run([HERE / "soopr-panel", "swaync"], env=self.env, check=True, timeout=4)
 
+    def test_monitor_opens_when_notification_service_times_out(self):
+        import soopr_panel
+        timeout = subprocess.TimeoutExpired("swaync-client", 2)
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
+                patch.object(subprocess, "run", side_effect=timeout):
+            with soopr_panel.claim("soopr-monitor") as present:
+                self.assertTrue(present)
+            with self.assertRaises(subprocess.TimeoutExpired), soopr_panel.claim("swaync"):
+                self.fail("The notification center should report its own failure")
+
     def test_panel_replacement_and_repeat_exit(self):
         config = self.root / "soopr/soopr.toml"
         config.parent.mkdir()

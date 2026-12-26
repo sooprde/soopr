@@ -224,10 +224,10 @@ class AppStreamAndPacmanTests(unittest.TestCase):
         )
         combined = [soopr_app, soopr_installed, *pac_apps]
 
-        self.assertEqual(len(store.filter_and_rank_apps(combined, tab="all")), 7)
+        self.assertEqual(len(store.filter_and_rank_apps(combined, tab="all")), 5)
         self.assertEqual(
             {a.pkg_name for a in store.filter_and_rank_apps(combined, tab="soopr")},
-            {"soopr-files", "soopr-theme-nordic"},
+            {a.pkg_name for a in pac_apps},
         )
         self.assertTrue(
             all(a.source == "pacman" for a in store.filter_and_rank_apps(combined, tab="pacman"))
@@ -351,7 +351,7 @@ class SoopyHelperSecurityTests(unittest.TestCase):
 
 
 class SooprCatalogAndSha256Tests(unittest.TestCase):
-    def test_bundled_catalog_schema_and_offline_fallback(self):
+    def test_bundled_catalog_schema_and_offline_discovery(self):
         raw = BUNDLED_CATALOG.read_text(encoding="utf-8")
         entries = store.parse_soopr_catalog(raw)
         self.assertGreaterEqual(len(entries), 4)
@@ -367,21 +367,21 @@ class SooprCatalogAndSha256Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             paths = store.SooprStorePaths(
-                bundled_catalog=BUNDLED_CATALOG,
-                cached_catalog=root / "cache/soopy-catalog.json",
                 installed_state=root / "data/soopy-installed.json",
                 bin_dir=root / "bin",
                 data_dir=root / "data/soopr",
             )
 
-            def offline_opener(_url, _timeout):
-                raise urllib.error.URLError("Network unreachable")
-
-            apps, source_note = store.load_soopr_apps(
-                paths, refresh_remote=True, opener=offline_opener
-            )
-            self.assertEqual(source_note, "offline-fallback")
-            self.assertEqual(len(apps), len(entries))
+            paths.bin_dir.mkdir()
+            binary = paths.bin_dir / "soopr-files"
+            binary.touch(mode=0o755)
+            with patch("urllib.request.urlopen") as fetch:
+                apps = store.installed_utilities(paths)
+                self.assertEqual([a.pkg_name for a in apps], ["soopr-files"])
+                apps[0].download_url = "https://example.invalid/test"
+                with self.assertRaisesRegex(ValueError, "disabled"):
+                    store.install_soopr_app(apps[0], paths)
+                fetch.assert_not_called()
 
     def test_mandatory_sha256_verification_and_install_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -389,8 +389,6 @@ class SooprCatalogAndSha256Tests(unittest.TestCase):
             artifacts = root / "artifacts"
             artifacts.mkdir()
             paths = store.SooprStorePaths(
-                bundled_catalog=BUNDLED_CATALOG,
-                cached_catalog=root / "cache/soopy-catalog.json",
                 installed_state=root / "data/soopy-installed.json",
                 bin_dir=root / "local/bin",
                 data_dir=root / "local/share/soopr",
@@ -428,8 +426,8 @@ class SooprCatalogAndSha256Tests(unittest.TestCase):
             self.assertEqual(record["sha256"], good_sha)
             self.assertEqual(paths.installed_state.stat().st_mode & 0o777, 0o600)
 
-            # Installed item appears in Installed tab via load_soopr_apps.
-            loaded, _ = store.load_soopr_apps(paths)
+            # Installed item appears in Installed tab via installed_utilities.
+            loaded = store.installed_utilities(paths)
             inst_filtered = store.filter_and_rank_apps(loaded, tab="installed")
             self.assertIn("soopr-hello", {a.pkg_name for a in inst_filtered})
 
@@ -463,6 +461,34 @@ class SooprCatalogAndSha256Tests(unittest.TestCase):
 
 
 class SoopyUiTests(unittest.TestCase):
+    def test_bundled_opens_without_catalog_or_remove(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            paths = store.SooprStorePaths(base / "state.json", base, base)
+            launcher = base / "soopr-files"
+            launcher.touch(mode=0o755)
+            win = soopy_mod["SoopyWindow"](paths=paths, auto_load=False)
+            self.addCleanup(win.destroy)
+            self.addCleanup(win.shutdown)
+            def submit(task, done, **_):
+                done(task())
+            with patch.object(win, "submit", submit), patch.object(store, "query_pacman_apps", return_value=[]), \
+                    patch("shutil.which", return_value=None), patch("urllib.request.urlopen") as network:
+                win.refresh_btn.emit("clicked")
+                network.assert_not_called()
+            self.assertEqual(win.filtered_apps, [])
+            win.desktop_index.clear()
+            win.set_tab("installed")
+            win.set_category("System")
+            app, = win.filtered_apps
+            self.assertEqual(app.pkg_name, "soopr-files")
+            for compact in (True, False):
+                actions = win._build_action_buttons(app, compact=compact)
+                self.assertEqual([btn.get_label() for btn in actions], ["Open"])
+                with patch("subprocess.Popen") as launch:
+                    actions.get_first_child().emit("clicked")
+                    self.assertEqual(launch.call_args.args[0], [str(launcher)])
+
     def test_store_user_catalog_never_routes_to_pkexec(self):
         SoopyWindow = soopy_mod["SoopyWindow"]
         window = Mock(busy_action=False)
@@ -471,9 +497,12 @@ class SoopyUiTests(unittest.TestCase):
             SoopyWindow.trigger_install_or_update(window, app)
             SoopyWindow.trigger_install_or_update(window, app, update=True)
             SoopyWindow.trigger_remove(window, app)
-        self.assertEqual(window._run_soopr_install.call_count, 8)
-        self.assertEqual(window._run_soopr_remove.call_count, 4)
+        self.assertEqual(window._run_soopr_install.call_count, 0)
+        self.assertEqual(window._run_soopr_remove.call_count, 0)
+        SoopyWindow.trigger_remove(window, Mock(source="pacman", pkg_name="sooprwm"))
         window.run_pacman_action.assert_not_called()
+        SoopyWindow.trigger_remove(window, Mock(source="pacman", pkg_name="gimp"))
+        window.run_pacman_action.assert_called_once_with("remove", ["gimp"])
 
     def test_css_and_adaptive_presets_have_zero_errors(self):
         palettes = [
@@ -508,8 +537,6 @@ class SoopyUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             paths = store.SooprStorePaths(
-                bundled_catalog=BUNDLED_CATALOG,
-                cached_catalog=root / "soopy-catalog.json",
                 installed_state=root / "soopy-installed.json",
                 bin_dir=root / "bin",
                 data_dir=root / "data",
@@ -517,7 +544,7 @@ class SoopyUiTests(unittest.TestCase):
             win = soopy_mod["SoopyWindow"](paths=paths, auto_load=False)
             self.addCleanup(win.destroy)
 
-            win.soopr_apps, _ = store.load_soopr_apps(paths)
+            win.soopr_apps = store.installed_utilities(paths)
             win.pacman_apps = store.build_pacman_store_apps(
                 store.parse_pacman_search(SAMPLE_PACMAN_SS),
                 {"firefox": "133.0.3-1"},
@@ -525,10 +552,11 @@ class SoopyUiTests(unittest.TestCase):
                 appstream=store.parse_appstream_xml(SAMPLE_APPSTREAM_XML),
             )
             win.refresh_view()
-            self.assertGreater(len(win.filtered_apps), 5)
+            self.assertEqual(len(win.filtered_apps), 5)
+            self.assertEqual(list(win.tab_buttons), ["pacman", "installed"])
 
             win.set_tab("soopr")
-            self.assertTrue(all(a.source == "soopr" for a in win.filtered_apps))
+            self.assertEqual(win.active_tab, "pacman")
 
             win.set_tab("installed")
             self.assertEqual([a.pkg_name for a in win.filtered_apps], ["linux", "firefox", "ripgrep"])
@@ -541,7 +569,7 @@ class SoopyUiTests(unittest.TestCase):
             self.assertTrue(win._on_key_pressed(None, Gdk.KEY_Escape, 0, Gdk.ModifierType(0)))
             self.assertFalse(win.drawer_revealer.get_reveal_child())
 
-            win.set_tab("all")
+            win.set_tab("pacman")
             win.search_entry.set_text("gimp")
             win._apply_search_debounced()
             self.assertEqual([a.pkg_name for a in win.filtered_apps], ["gimp"])
@@ -731,8 +759,6 @@ class InstallerBatch4Tests(unittest.TestCase):
                 zst_sha = hashlib.sha256(zst_path.read_bytes()).hexdigest()
 
                 paths = store.SooprStorePaths(
-                    bundled_catalog=BUNDLED_CATALOG,
-                    cached_catalog=root / "cache/catalog.json",
                     installed_state=root / "data/soopy-installed.json",
                     bin_dir=root / "local/bin",
                     data_dir=root / "local/share/soopr",
@@ -749,6 +775,8 @@ class InstallerBatch4Tests(unittest.TestCase):
                 )
                 store.install_soopr_app(zst_app, paths, allow_file_url=True)
                 self.assertTrue((paths.bin_dir / "soopr-demo").is_file())
+                demo, = store.installed_utilities(paths)
+                self.assertEqual(demo.extra["executable"], "soopr-demo")
                 store.remove_soopr_app("soopr-demo-pack", paths)
                 self.assertFalse((paths.bin_dir / "soopr-demo").exists())
 
@@ -785,7 +813,7 @@ class InstallerBatch4Tests(unittest.TestCase):
                 self.assertEqual(baks_second, baks_first)
                 self.assertIn("sooprwm --greeter", (dest / "usr/local/bin/soopr-greeter-session").read_text())
                 self.assertIn('user = "greeter"', (dest / "etc/greetd/config.toml").read_text())
-                self.assertIn("surface_opacity = 0.48", (dest / "etc/soopr/greeter.toml").read_text())
+                self.assertIn("surface_opacity = 0.55", (dest / "etc/soopr/greeter.toml").read_text())
                 self.assertFalse(list((dest / "etc").rglob("*.bak.*")))
 
 

@@ -76,16 +76,36 @@ fn edit_key(
 
     // Accept a bare CLI mode as well as a quoted TOML string from Settings.
     let mode_key = leaf_key == "default_mode" && parent_segments == ["workspace"];
-    let parsed_value: Value = if mode_key && matches!(raw_toml_value.trim(), "tiling" | "floating")
-    {
-        Value::from(raw_toml_value.trim())
-    } else {
-        raw_toml_value.trim().parse().map_err(|err| {
-            ConfigError::EditError(format!(
-                "invalid TOML literal `{raw_toml_value}` for `{dotted_key}`: {err}"
-            ))
-        })?
-    };
+    let mut parsed_value: Value =
+        if mode_key && matches!(raw_toml_value.trim(), "tiling" | "floating") {
+            Value::from(raw_toml_value.trim())
+        } else {
+            raw_toml_value.trim().parse().map_err(|err| {
+                ConfigError::EditError(format!(
+                    "invalid TOML literal `{raw_toml_value}` for `{dotted_key}`: {err}"
+                ))
+            })?
+        };
+    // File loading tolerates older out-of-range preferences. An explicit edit
+    // must never report success while persisting a different effective value.
+    if parent_segments == ["input"] {
+        let range = match leaf_key {
+            "accel_speed" | "accel_speed_touchpad" => Some(-1.0..=1.0),
+            "scroll_factor" | "scroll_factor_touchpad" => Some(0.25..=3.0),
+            _ => None,
+        };
+        if let Some(range) = range {
+            let number = parsed_value
+                .as_float()
+                .or_else(|| parsed_value.as_integer().map(|n| n as f64))
+                .filter(|v| range.contains(v))
+                .ok_or_else(|| {
+                    ConfigError::EditError(format!("{dotted_key} must be in {range:?}"))
+                })?;
+            parsed_value = Value::from(if number == 0. { 0. } else { number });
+        }
+    }
+
     if mode_key && !matches!(parsed_value.as_str(), Some("tiling" | "floating")) {
         return Err(ConfigError::EditError(
             "workspace.default_mode must be tiling or floating".into(),
@@ -249,6 +269,66 @@ pub fn persist_dotted_keys_atomic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_reset_defaults_match_shipped_config() -> Result<(), ConfigError> {
+        let shipped = parse_and_validate_str(
+            include_str!("../../../defaults/soopr.toml"),
+            Path::new("soopr.toml"),
+        )?;
+        let input = &shipped.config.input;
+        let defaults = crate::InputConfig::default();
+        assert_eq!(input.scroll_factor, defaults.scroll_factor);
+        assert_eq!(
+            input.scroll_factor_touchpad,
+            defaults.scroll_factor_touchpad
+        );
+        assert_eq!(input.accel_speed, defaults.accel_speed);
+        assert_eq!(input.accel_speed_touchpad, defaults.accel_speed_touchpad);
+        assert_eq!(
+            shipped.config.animations.duration_scale,
+            crate::SooprConfig::default().animations.duration_scale
+        );
+        for key in ["input.scroll_factor", "input.scroll_factor_touchpad"] {
+            for value in ["0.25", "1", "3.0"] {
+                set_dotted_key_preserving_format("", key, value)?;
+            }
+            for bad in ["0.24", "3.01", "nan", "inf", "false"] {
+                assert!(set_dotted_key_preserving_format("", key, bad).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn motion_scale_validates_before_edit() -> Result<(), ConfigError> {
+        let path = Path::new("soopr.toml");
+        let mut config = String::from("[animations]\nenabled = false\n");
+        assert_eq!(
+            parse_and_validate_str(&config, path)?
+                .config
+                .animations
+                .duration_scale,
+            1.
+        );
+        for scale in [0.25, 0.5, 1., 1.5, 2., 4., 8.] {
+            config = set_dotted_key_preserving_format(
+                &config,
+                "animations.duration_scale",
+                &format!("{scale:?}"),
+            )?;
+            let updated = parse_and_validate_str(&config, path)?;
+            assert_eq!(updated.config.animations.duration_scale, scale);
+            assert!(!updated.config.animations.enabled);
+        }
+        for bad in ["0", "-1.0", "1.25", "8.01", "nan", "inf", "'2'"] {
+            assert!(
+                set_dotted_key_preserving_format(&config, "animations.duration_scale", bad)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn default_apps_round_trip() -> Result<(), ConfigError> {

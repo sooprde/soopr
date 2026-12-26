@@ -47,6 +47,16 @@ pub struct WinitBackend {
     pub full_redraw: u8,
 }
 
+fn host_refresh(graphics: &WinitGraphicsBackend<GlesRenderer>) -> i32 {
+    graphics
+        .window()
+        .current_monitor()
+        .and_then(|monitor| monitor.current_video_mode())
+        .and_then(|mode| mode.refresh_rate_millihertz())
+        .and_then(|rate| i32::try_from(rate.get()).ok())
+        .unwrap_or(60_000)
+}
+
 /// Initializes the Winit window, GLES renderer, SHM/DMA-BUF formats, `wl_output` global,
 /// initial `Layout` output entry, and `calloop` event source.
 pub fn init_winit(
@@ -101,7 +111,7 @@ pub fn init_winit(
 
     let mode = Mode {
         size,
-        refresh: 60_000,
+        refresh: host_refresh(&graphics),
     };
 
     let output = Output::new(
@@ -179,11 +189,12 @@ fn handle_winit_event(state: &mut State, output_id: OutputId, event: WinitEvent)
                 .map(|o| OutputScale::new(o.scale).as_f64());
             let effective_scale = cfg_scale.unwrap_or(scale_factor);
 
+            let refresh = match &state.backend {
+                Backend::Winit(wb) => host_refresh(&wb.graphics),
+                _ => return,
+            };
             let maybe_logical_rect = state.core.outputs.get_mut(output_id).map(|out_rt| {
-                let mode = Mode {
-                    size,
-                    refresh: 60_000,
-                };
+                let mode = Mode { size, refresh };
                 out_rt.output.change_current_state(
                     Some(mode),
                     None,
@@ -380,7 +391,9 @@ fn build_render_and_submit(
     } else if core.session_lock.is_locked() {
         FAIL_CLOSED_LOCK_BACKDROP
     } else {
-        core.theme_anim.backdrop.value_at(core.clock.now())
+        core.theme_anim
+            .backdrop
+            .value_at(core.clock.animation_now())
     };
 
     let out_rt = core.outputs.get_mut(output_id)?;

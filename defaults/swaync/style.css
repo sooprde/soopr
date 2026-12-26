@@ -1,5 +1,5 @@
 /* Default soopr macOS-style Control Center — imports live semantic tokens from sooprtheme */
-@define-color cc_panel_bg rgba(17, 17, 27, 0.48);
+@define-color cc_panel_bg rgba(17, 17, 27, 0.55);
 @define-color cc_bar_bg @cc_panel_bg;
 @define-color cc_card_bg rgba(245, 246, 250, 0.10);
 @define-color cc_panel_border rgba(245, 246, 250, 0.20);

@@ -162,7 +162,7 @@ impl State {
         self.dismiss_menu();
         let result = match hit {
             Hit::Preview(id, command) if button == 0x110 => match command {
-                Command::Activate => self.focus_dock_window(id),
+                Command::Activate => self.activate_workspace_window(id),
                 Command::Close => {
                     self.request_window_close(id);
                     Ok(())
@@ -212,7 +212,7 @@ impl State {
                 let id = app.window.ok_or("application is not running")?.id;
                 let raw = id.data().as_ffi();
                 match action {
-                    Action::Focus => self.focus_dock_window(id),
+                    Action::Focus => self.activate_workspace_window(id),
                     Action::Restore => self.restore_minimized(id),
                     Action::Minimize => self.minimize_window(id),
                     Action::Sticky | Action::Top => {
@@ -227,7 +227,7 @@ impl State {
         }
     }
 
-    fn focus_dock_window(&mut self, id: WindowId) -> Result<(), String> {
+    pub(crate) fn activate_workspace_window(&mut self, id: WindowId) -> Result<(), String> {
         use soopr_core::layout::{LayoutOp, TargetMode};
         let workspace = if let Some(saved) = self.core.minimized.get(&id) {
             // Normal icon restore follows the user. A card explicitly selects

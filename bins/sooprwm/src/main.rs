@@ -303,10 +303,19 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             if let ChannelEvent::Msg(watch_evt) = evt {
                 match watch_evt {
                     ConfigWatchEvent::Reloaded(validated) => {
-                        if state.core.pending_config_write.take().as_ref()
-                            == Some(&validated.config)
-                        {
-                            return;
+                        if let Some(written) = &state.core.pending_config_write {
+                            if written == &validated.config {
+                                state.core.pending_config_write = None;
+                                return;
+                            }
+                            // An earlier watcher read can arrive after a later IPC write.
+                            // Only accept a conflicting external edit if it is still current.
+                            if !load_and_validate_config(&state.core.config_path)
+                                .is_ok_and(|disk| disk.config == validated.config)
+                            {
+                                return;
+                            }
+                            state.core.pending_config_write = None;
                         }
                         let gaps_in = validated.config.general.gaps_in;
                         let gaps_out = validated.config.general.gaps_out;
@@ -506,6 +515,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             popup_blur_ids: AHashMap::new(),
             animation_timers: Default::default(),
             bar_surfaces: AHashMap::new(),
+            close_timer: None,
             closing_windows: Vec::with_capacity(8),
             layout,
             workspace_modes: Default::default(),
@@ -518,6 +528,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             keyboard: initialized_seat.keyboard,
             pointer: initialized_seat.pointer,
             touch: initialized_seat.touch,
+            wheel_remainder: (0., 0.),
             shake: Default::default(),
             cursor_status: CursorImageStatus::default_named(),
             edge: Default::default(),
@@ -535,6 +546,8 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             last_header_click: None,
             dnd_icon: None,
             suppressed_keys: Vec::with_capacity(8),
+            keyboard_sources: AHashMap::new(),
+            shortcut_keys: Vec::new(),
             media_repeat: None,
             clipboard_suppression_counter: 0,
             clipboard_effective_changes: 0,
@@ -560,6 +573,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
 
     state.core.performance = performance::Performance::detect(&mut state.backend);
     state.core.performance.configure(&mut state.core.config);
+    state.core.sync_motion_scale();
 
     // Nested test sessions must leave the host desktop's frame policy alone.
     if !login

@@ -25,8 +25,8 @@ FALLBACK = """
 @define-color window_fg_color #f4f5ff;
 @define-color accent_bg_color #89b4fa;
 @define-color accent_fg_color @window_bg_color;
-@define-color soopr_panel_bg alpha(@window_bg_color, .48);
-@define-color soopr_bar_bg rgba(17, 17, 27, 0.48);
+@define-color soopr_panel_bg alpha(@window_bg_color, .55);
+@define-color soopr_bar_bg rgba(17, 17, 27, 0.55);
 @define-color soopr_launcher_scrim rgba(8, 10, 20, 0.70);
 @define-color soopr_card_bg alpha(@window_fg_color, .10);
 @define-color soopr_panel_border alpha(@window_fg_color, .18);
@@ -167,11 +167,93 @@ def theme_css():
     return FALLBACK + theme + BASE
 
 
+def direct_scroll(scroller):
+    # Short finger bursts can fling a whole page after axis_stop.
+    # Keep GTK's native precision, units, wheel and touchscreen gestures.
+    # Only drop the velocity extrapolation on pointer scroll controllers.
+    for controller in scroller.observe_controllers():
+        if isinstance(controller, Gtk.EventControllerScroll):
+            flags = controller.get_flags() & ~int(Gtk.EventControllerScrollFlags.KINETIC)
+            controller.set_flags(Gtk.EventControllerScrollFlags(flags))
+    return scroller
+
+
+MOTION_SCALES = (0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0)
+
+
+def motion_scale(path):
+    try:
+        config = tomllib.loads(path.read_text()).get("animations", {})
+        scale = config.get("duration_scale", 1.0)
+        if config.get("enabled") is False:
+            return 0.0
+        if type(scale) in (int, float) and scale in MOTION_SCALES:
+            return scale
+    except (OSError, ValueError, AttributeError):
+        pass
+    return 1.0
+
+
+def motion_css(css, scale):
+    # Only transition declarations from a Soopr utility's own provider.
+    def transition(match):
+        return re.sub(r"\b(\d+)ms\b", lambda m: f"{int(m[1]) * scale:g}ms", match[0])
+    return re.sub(r"\btransition\s*:[^;}]+", transition, css)
+
+
+class Motion:
+    """One event-driven config watch per mapped utility, no animation tick."""
+    def __init__(self, window):
+        self.path = Path(GLib.get_user_config_dir()) / "soopr/soopr.toml"
+        self.scale = motion_scale(self.path)
+        self.widgets = {}
+        self.watch = None
+        window.connect("realize", self.start)
+        window.connect("unrealize", self.stop)
+        if window.get_realized():
+            self.start(window)
+
+    def start(self, _window):
+        self.watch = Gio.File.new_for_path(str(self.path)).monitor_file(
+            Gio.FileMonitorFlags.NONE, None)
+        self.watch.connect("changed", self.refresh)
+        self.refresh()
+
+    def stop(self, _window):
+        if self.watch:
+            self.watch.cancel()
+            self.watch = None
+
+    def refresh(self, *_):
+        scale = motion_scale(self.path)
+        if scale != self.scale:
+            self.scale = scale
+            self.provider.load_from_string(motion_css(self.css, scale))
+            for widget, base in self.widgets.items():
+                widget.set_transition_duration(round(base * scale))
+
+    def register(self, *widgets):
+        for widget in widgets:
+            base = self.widgets.setdefault(widget, widget.get_transition_duration())
+            widget.set_transition_duration(round(base * self.scale))
+
+
+def motion_style(window, provider, css):
+    if not hasattr(window, "soopr_motion"):
+        window.soopr_motion = Motion(window)
+    motion = window.soopr_motion
+    motion.provider, motion.css = provider, css
+    provider.load_from_string(motion_css(css, motion.scale))
+
+
 def style(window, css, *, system=False):
     # Scope this override to the transient process. Global GTK CSS can otherwise
     # replace both the active palette and the dock's exact button dimensions.
     provider = Gtk.CssProvider()
-    provider.load_from_string((FALLBACK + BASE if system else theme_css()) + css)
+    if system:
+        provider.load_from_string(FALLBACK + BASE + css)
+    else:
+        motion_style(window, provider, theme_css() + css)
     Gtk.StyleContext.add_provider_for_display(window.get_display(), provider,
                                                Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
 

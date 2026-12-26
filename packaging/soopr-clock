@@ -136,6 +136,7 @@ class Clock(Gtk.ApplicationWindow):
         self.set_child(body)
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
                                transition_duration=260, vexpand=True)
+        self.soopr_motion.register(self.stack)
         self.stack.add_named(self.calendar_page(), "calendar")
         self.stack.add_named(self.clock_page(), "clock")
         body.append(self.stack)
@@ -169,7 +170,7 @@ class Clock(Gtk.ApplicationWindow):
             surface.set_application_id(APP_ID)
 
     def load_style(self, *_):
-        self.provider.load_from_string(style())
+        ui.motion_style(self, self.provider, style())
         self.queue_draw()
 
     def arm_focus(self):

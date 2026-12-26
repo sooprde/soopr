@@ -127,6 +127,28 @@ impl Pill {
         }
     }
 
+    // Change only the entering/exiting portions. Preserve phase and the
+    // remaining steady display interval even when the speed changes mid-exit.
+    fn retime(&mut self, now: Duration, ramp: Duration) {
+        let age = now.saturating_sub(self.start);
+        let remaining = self.duration.saturating_sub(age);
+        let opening = self.ramp.saturating_sub(age + self.advance);
+        let hold = remaining.saturating_sub(self.ramp + opening);
+        let phase = if self.ramp.is_zero() {
+            1.
+        } else {
+            self.openness(now).as_secs_f64() / self.ramp.as_secs_f64()
+        };
+        self.advance = ramp.mul_f64(phase);
+        self.duration = if remaining <= self.ramp {
+            self.advance
+        } else {
+            ramp.saturating_sub(self.advance) + hold + ramp
+        };
+        self.start = now;
+        self.ramp = ramp;
+    }
+
     // Repeating a media key extends the expiry without collapsing the pill.
     // A new event during retraction reverses from the current width.
     fn openness(&self, now: Duration) -> Duration {
@@ -283,12 +305,35 @@ impl State {
             Duration::from_millis(u64::from(cfg.duration_ms)),
             fade,
         );
+        pill.retime(now, self.core.clock.wall_duration(pill.ramp));
         if let Some(previous) = &self.core.osd.pill {
-            pill.advance = previous.openness(now);
+            pill.advance = previous.openness(now).min(pill.ramp);
         }
+        self.arm_osd(pill);
+    }
+
+    pub(crate) fn retime_osd(&mut self) {
+        if let Some(mut pill) = self.core.osd.pill.take() {
+            let animations = &self.core.config.animations;
+            let ramp = if animations.enabled && !self.core.performance.power_saver() {
+                Duration::from_millis(u64::from(animations.fade.duration_ms.min(180)))
+                    .min(Duration::from_millis(u64::from(self.core.config.osd.duration_ms)) / 3)
+            } else {
+                Duration::ZERO
+            };
+            pill.retime(self.core.clock.now(), self.core.clock.wall_duration(ramp));
+            self.arm_osd(pill);
+        }
+    }
+
+    fn arm_osd(&mut self, pill: Pill) {
         self.clear_osd();
-        let timer = Timer::from_duration(pill.duration.saturating_sub(pill.ramp));
-        let mut exit = !pill.ramp.is_zero();
+        let mut exit = !pill.ramp.is_zero() && pill.duration > pill.ramp;
+        let timer = Timer::from_duration(if exit {
+            pill.duration - pill.ramp
+        } else {
+            pill.duration
+        });
         let ramp = pill.ramp;
         let Ok(token) = self
             .core
@@ -660,6 +705,23 @@ fn read_pactl_level(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn island_retimes_both_edges_without_stretching_hold() {
+        let ms = Duration::from_millis;
+        let mut pill = Pill::new(
+            Message::new(OsdKind::Mode, "Tiling".into(), None),
+            ms(0),
+            ms(1400),
+            ms(150),
+        );
+        for (now, ramp, remaining) in [(75, 1200, 2900), (675, 300, 1400), (1925, 150, 75)] {
+            let before = pill.sample(ms(now));
+            pill.retime(ms(now), ms(ramp));
+            assert_eq!(before, pill.sample(ms(now)));
+            assert_eq!(pill.duration, ms(remaining));
+        }
+    }
 
     #[test]
     fn expands_sleeps_retracts_and_expires() {

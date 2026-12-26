@@ -251,6 +251,7 @@ class Launcher:
         root.append(head)
         self.stack = Gtk.Stack(vexpand=True, transition_duration=260,
                                hhomogeneous=False, vhomogeneous=False)
+        window.soopr_motion.register(self.stack)
         root.append(self.stack)
         self.status = Gtk.Label(visible=False, css_classes=["caption"], halign=center)
         root.append(self.status)

@@ -740,6 +740,8 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
 
         self.connect("notify::scale-factor", self._scale_changed)
         self._build_ui()
+        self.soopr_motion.register(self.path_stack, self.search_revealer, self.trash_revealer,
+                                   self.job_revealer, self.toast_revealer)
 
         for q in (self.io_queue, self.op_queue):
             Thread(target=worker_loop, args=(q,), daemon=True).start()
@@ -773,7 +775,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             theme = (THEME_DIR / "gtk4.css").read_text(encoding="utf-8")
         except OSError:
             theme = ""
-        self.provider.load_from_string(ui.FALLBACK + CSS_DEFAULTS + theme + ui.BASE + CSS)
+        ui.motion_style(self, self.provider, ui.FALLBACK + CSS_DEFAULTS + theme + ui.BASE + CSS)
 
     # --------------------------------------------------------------------------
     # UI Construction

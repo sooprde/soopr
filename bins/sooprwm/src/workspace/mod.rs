@@ -142,7 +142,7 @@ impl CoreState {
     /// Observe the layout result for every dispatch path, including focus
     /// changes that switch workspaces without an explicit SwitchWorkspace op.
     pub fn sync_workspace_slides(&mut self) {
-        let now = self.clock.now();
+        let now = self.clock.animation_now();
         let mut sticky = SmallVec::<[(WindowId, WorkspaceId); 4]>::new();
         for (&id, mon) in &self.layout.monitors {
             let ws = mon.active_workspace;
@@ -412,8 +412,8 @@ impl CoreState {
 
     pub fn default_workspace_mode(&self) -> WorkspaceMode {
         match self.config.workspace.default_mode.as_str() {
-            "floating" => WorkspaceMode::Floating,
-            _ => WorkspaceMode::Tiling,
+            "tiling" => WorkspaceMode::Tiling,
+            _ => WorkspaceMode::Floating,
         }
     }
 
@@ -703,8 +703,15 @@ impl State {
             });
             let _ = win.toplevel.send_pending_configure();
         }
-        self.core.anim_tracks.remove(id);
-        self.core.window_visuals.remove(id);
+        if let Some(win) = self.core.windows.get(id) {
+            self.cleanup_window_visuals_and_spawn_closing(
+                id,
+                true,
+                win.render_rect,
+                win.mode,
+                win.workspace,
+            );
+        }
         self.core.ipc.mark_workspaces_dirty();
         self.sync_layout_and_focus();
         self.refresh_pointer_target();
@@ -724,6 +731,40 @@ impl State {
         }
         self.core.focused_on_demand_layer = None;
         self.core.ipc.mark_workspaces_dirty();
+        self.core.clock.sync_live();
+        let now = self.core.clock.animation_now();
+        // Restore before the snapshot expires: replace it with the live client
+        // at exactly the sampled position and opacity, then retarget in sync.
+        if let Some(index) = self
+            .core
+            .closing_windows
+            .iter()
+            .position(|c| c.frame.window == Some(id))
+        {
+            let mut closing = self.core.closing_windows.remove(index);
+            self.core.arm_close_cleanup();
+            if !closing.track.is_complete_at(now) {
+                let (rect, alpha) = closing.track.tick(now);
+                let theme = &self.core.theme_anim;
+                self.core.anim_tracks.insert(
+                    id,
+                    soopr_core::animation::WindowAnimTrack::settled(
+                        rect,
+                        alpha,
+                        theme.active_border_start.value_at(now),
+                        theme.active_border_end.value_at(now),
+                    ),
+                );
+                self.core.window_visuals.insert(
+                    id,
+                    crate::state::WindowVisualState {
+                        opening_started: true,
+                        last_snapshot: Some((closing.frame.context_id, closing.frame.snapshot)),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
         self.sync_layout_and_focus();
         self.refresh_pointer_target();
         Ok(())

@@ -26,8 +26,7 @@ use smithay::{
     },
 };
 use soopr_config::{
-    load_and_validate_config, parse_and_validate_str, persist_dotted_key_atomic,
-    set_dotted_key_preserving_format,
+    load_and_validate_config, parse_and_validate_str, set_dotted_key_preserving_format,
 };
 use soopr_core::{
     animation::CubicBezier,
@@ -998,15 +997,9 @@ impl State {
                 persist,
             } => {
                 if persist {
-                    match persist_dotted_key_atomic(
-                        &self.core.config_path,
-                        &dotted_key,
-                        &toml_value,
-                    ) {
+                    match self.persist_settings(&[(&dotted_key, &toml_value)]) {
                         Ok(validated) => {
-                            self.core.ephemeral_config_toml = None;
                             self.apply_validated_config(validated);
-                            self.core.ipc.mark_config_reloaded();
                             Ok(Response::Handled)
                         }
                         Err(err) => {
@@ -1033,7 +1026,7 @@ impl State {
             }
             Request::ApplyTheme(theme) => {
                 self.core.clock.sync_live();
-                let now = self.core.clock.now();
+                let now = self.core.clock.animation_now();
                 let target_pal =
                     crate::state::theme_to_anim_palette(&theme, self.core.config.background_color);
                 let anims_cfg = &self.core.config.animations;
@@ -2074,6 +2067,29 @@ mod tests {
         let path = temp_sock_path("pointer");
         std::fs::write(&path, "[input]\n# keep pointer preferences\n")?;
         state.core.config_path = path.clone();
+        for size in [300, 450, 1000] {
+            state.execute_ipc_request(Request::SetConfig {
+                dotted_key: "input.shake_cursor_max_size".into(),
+                toml_value: size.to_string(),
+                persist: true,
+            })?;
+            assert_eq!(state.core.config.input.shake_cursor_max_size, size);
+            state.execute_ipc_request(Request::ReloadConfig)?;
+            assert_eq!(state.core.config.input.shake_cursor_max_size, size);
+        }
+        for size in [24, 48, 34] {
+            state.execute_ipc_request(Request::SetConfig {
+                dotted_key: "theme.cursor_size".into(),
+                toml_value: size.to_string(),
+                persist: true,
+            })?;
+            state.execute_ipc_request(Request::ReloadConfig)?;
+            assert_eq!(state.core.config.theme.cursor_size, Some(size));
+            let mut cmd = std::process::Command::new("test");
+            state.apply_session_env(&mut cmd);
+            assert!(cmd.get_envs().any(|(key, val)| key == "XCURSOR_SIZE"
+                && val.and_then(|s| s.to_str()) == Some(size.to_string().as_str())));
+        }
         for (key, value) in [
             ("accel_speed", "-0.5"),
             ("scroll_factor_touchpad", "2.5"),
@@ -2085,10 +2101,43 @@ mod tests {
                 persist: true,
             })?;
         }
+        for key in ["input.accel_speed", "input.accel_speed_touchpad"] {
+            for literal in ["-1", "1.0", "-0.0", "0", "0.25", "-0.5"] {
+                state.execute_ipc_request(Request::SetConfig {
+                    dotted_key: key.into(),
+                    toml_value: literal.into(),
+                    persist: true,
+                })?;
+                let input = &state.core.config.input;
+                let speed = if key.ends_with("touchpad") {
+                    input.accel_speed_touchpad
+                } else {
+                    input.accel_speed
+                };
+                assert_eq!(speed, literal.parse::<f64>()?);
+                if speed == 0. {
+                    assert!(speed.is_sign_positive());
+                }
+            }
+            let before = std::fs::read(&path)?;
+            for literal in ["1.01", "-1.1", "nan", "inf", "'bad'"] {
+                assert!(
+                    state
+                        .execute_ipc_request(Request::SetConfig {
+                            dotted_key: key.into(),
+                            toml_value: literal.into(),
+                            persist: true,
+                        })
+                        .is_err()
+                );
+                assert_eq!(std::fs::read(&path)?, before);
+            }
+        }
         assert_eq!(state.core.config.input.accel_speed, -0.5);
         assert_eq!(state.core.config.input.scroll_factor_touchpad, 2.5);
         assert!(state.core.config.input.natural_scroll);
         state.execute_ipc_request(Request::ReloadConfig)?;
+        assert_eq!(state.core.config.input.accel_speed_touchpad, -0.5);
         assert_eq!(state.core.config.input.scroll_factor_touchpad, 2.5);
         assert!(std::fs::read_to_string(&path)?.contains("# keep pointer preferences"));
         std::fs::remove_file(path)?;
@@ -2256,6 +2305,8 @@ mod tests {
         };
         use std::sync::Arc;
         let (_events, mut display, mut state) = State::new_headless_for_test()?;
+        // Existing transition fixtures explicitly start tiled.
+        Arc::make_mut(&mut state.core.config).workspace.default_mode = "tiling".into();
         let output = SlotMap::<OutputId, ()>::with_key().insert(());
         state.core.layout.apply(LayoutOp::AddOutput {
             id: output,
@@ -2361,6 +2412,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn initial_floating_viewport_mismatch_gets_one_correction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for mismatch in [false, true] {
+            let mut d = unmapped_desktop(Some(b"wp_viewporter\0"))?;
+            std::sync::Arc::make_mut(&mut d.state.core.config)
+                .workspace
+                .default_mode = "floating".into();
+            d.state.core.rules = soopr_config::parse_and_validate_str(
+                "[[window_rule]]\nmatch_app_id='.*'\nsize=[520,360]",
+                std::path::Path::new("test.toml"),
+            )?
+            .rules;
+            send(&mut d.socket, 8, 1, &[10, 5])?; // get_viewport
+            send(&mut d.socket, 9, 1, &[11, 0, 0, 0, u32::MAX])?;
+            send(&mut d.socket, 5, 6, &[])?;
+            let (_, serials) = d.configures()?;
+            let [initial] = serials.as_slice() else {
+                return Err("initial configure".into());
+            };
+            let win = d.state.core.windows.get(d.id).ok_or("missing window")?;
+            let size = win
+                .toplevel
+                .with_pending_state(|s| s.size)
+                .ok_or("no client size")?;
+            let (w, h) = (size.w as u32, size.h as u32);
+            let (cw, ch) = if mismatch { (w + 200, h + 100) } else { (w, h) };
+            send(&mut d.socket, 6, 4, &[*initial])?;
+            send(&mut d.socket, 10, 2, &[cw, ch])?;
+            send(&mut d.socket, 6, 3, &[0, 0, cw, ch])?;
+            send(&mut d.socket, 5, 1, &[11, 0, 0])?;
+            send(&mut d.socket, 5, 6, &[])?;
+            let (_, correction) = d.configures()?;
+            assert_eq!(correction.len(), usize::from(mismatch));
+            if let Some(serial) = correction.first() {
+                send(&mut d.socket, 6, 4, &[*serial])?;
+            }
+            // Even an uncooperative client cannot cause a configure loop.
+            send(&mut d.socket, 5, 6, &[])?;
+            assert!(d.configures()?.1.is_empty());
+            send(&mut d.socket, 10, 2, &[w, h])?;
+            send(&mut d.socket, 6, 3, &[0, 0, w, h])?;
+            send(&mut d.socket, 5, 6, &[])?;
+            assert!(d.configures()?.1.is_empty());
+            let win = d.state.core.windows.get(d.id).ok_or("missing window")?;
+            assert_eq!(win.last_acked_size, Some(size));
+            assert_eq!(
+                crate::render::window_geometry_rect(win.toplevel.wl_surface()).map(|g| g.size),
+                Some(size)
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -2510,6 +2615,225 @@ mod tests {
         Ok(())
     }
 
+    fn bind_keyboard(
+        socket: &mut UnixStream,
+        display: &mut smithay::reexports::wayland_server::Display<State>,
+        state: &mut State,
+        version: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        send(socket, 1, 1, &[8])?; // new registry
+        display.dispatch_clients(state)?;
+        display.flush_clients()?;
+        loop {
+            let (object, _, payload) = event(socket)?;
+            if object != 8 {
+                continue;
+            }
+            let mut fields = payload.as_slice();
+            let name = word(&mut fields)?;
+            let len = word(&mut fields)?;
+            if fields.get(..len as usize) == Some(b"wl_seat\0") {
+                send(
+                    socket,
+                    8,
+                    0,
+                    &[
+                        name,
+                        len,
+                        u32::from_ne_bytes(*b"wl_s"),
+                        u32::from_ne_bytes(*b"eat\0"),
+                        version,
+                        9,
+                    ],
+                )?;
+                break;
+            }
+        }
+        send(socket, 9, 1, &[10])?; // wl_seat.get_keyboard
+        display.dispatch_clients(state)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shortcut_repeat_info_precedes_client_press_and_restores()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use smithay::backend::input::{
+            InputTime,
+            KeyState::{Pressed, Released},
+            Keycode,
+        };
+        for version in [1, 4, 9] {
+            let Desktop {
+                mut state,
+                mut socket,
+                mut display,
+                ..
+            } = desktop()?;
+            bind_keyboard(&mut socket, &mut display, &mut state, version)?;
+            let mut key = |code: u32, edge| {
+                state.handle_key(Keycode::new(code + 8), edge, InputTime::now(), false)
+            };
+            // Text, Shift+A, Backspace, Delete, Left. A second down is
+            // not a new physical press, even if the backend supplies one.
+            for code in [30, 42, 30, 14, 111, 105] {
+                key(code, Pressed);
+                key(code, Pressed);
+                if code != 42 {
+                    key(code, Released);
+                }
+            }
+            key(42, Released);
+            key(29, Pressed);
+            for code in [47, 47, 46] {
+                key(code, Pressed);
+                key(code, Pressed);
+                key(code, Released);
+            }
+            key(42, Pressed);
+            key(47, Pressed);
+            key(29, Released);
+            key(29, Pressed);
+            key(47, Pressed);
+            key(47, Released);
+            key(29, Released);
+            key(42, Released);
+            send(&mut socket, 1, 0, &[11])?;
+            display.dispatch_clients(&mut state)?;
+            display.flush_clients()?;
+            let mut rate = None;
+            let mut downs = Vec::new();
+            let mut rates = Vec::new();
+            loop {
+                let (object, opcode, payload) = event(&mut socket)?;
+                if object == 11 {
+                    break;
+                }
+                if object != 10 {
+                    continue;
+                }
+                let mut fields = payload.as_slice();
+                if opcode == 5 {
+                    let hz = word(&mut fields)?;
+                    assert_eq!(word(&mut fields)?, 220);
+                    rate = Some(hz);
+                    rates.push(hz);
+                } else if opcode == 3 {
+                    let _ = (word(&mut fields)?, word(&mut fields)?);
+                    let code = word(&mut fields)?;
+                    if word(&mut fields)? == 1 {
+                        if version >= 4 && !matches!(code, 29 | 42) {
+                            assert_eq!(rate, Some(if matches!(code, 46 | 47) { 0 } else { 35 }));
+                        }
+                        downs.push(code);
+                    }
+                }
+            }
+            assert_eq!(
+                downs,
+                [30, 42, 30, 14, 111, 105, 29, 47, 47, 46, 42, 47, 29]
+            );
+            if version >= 4 {
+                assert_eq!(rates, [35, 0, 35, 0, 35, 0, 35, 0, 35]);
+            } else {
+                assert!(rates.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn held_binds_survive_focus_and_workspace_changes() -> Result<(), Box<dyn std::error::Error>> {
+        use smithay::backend::input::{
+            InputTime,
+            KeyState::{Pressed, Released},
+            Keycode,
+        };
+        use soopr_core::layout::{ElementInfo, LayoutOp};
+        let Desktop {
+            mut state,
+            mut socket,
+            mut display,
+            id,
+            ..
+        } = desktop()?;
+        state.core.keymap = soopr_config::parse_and_validate_str(
+            include_str!("../../../defaults/soopr.toml"),
+            std::path::Path::new("soopr.toml"),
+        )?
+        .keymap;
+        send(&mut socket, 3, 0, &[8])?;
+        send(&mut socket, 4, 2, &[9, 8])?;
+        send(&mut socket, 9, 1, &[10])?;
+        send(&mut socket, 8, 6, &[])?;
+        display.dispatch_clients(&mut state)?;
+        let second = state
+            .core
+            .windows
+            .keys()
+            .find(|&w| w != id)
+            .ok_or("second")?;
+        state
+            .core
+            .windows
+            .get_mut(second)
+            .ok_or("missing")?
+            .is_mapped = true;
+        state.core.layout.apply(LayoutOp::InsertTiled {
+            window: second,
+            info: ElementInfo::default(),
+            target_ws: None,
+        });
+        state.sync_layout_and_focus();
+        let key = |state: &mut State, code: u32, edge| {
+            state.handle_key(Keycode::new(code + 8), edge, InputTime::now(), false)
+        };
+        key(&mut state, 56, Pressed);
+        for target in [id, second] {
+            for _ in 0..3 {
+                key(&mut state, 15, Pressed);
+                assert_eq!(state.core.focused_window, Some(target));
+            }
+            key(&mut state, 15, Released);
+        }
+        key(&mut state, 56, Released);
+        key(&mut state, 125, Pressed);
+        key(&mut state, 16, Pressed);
+        state
+            .core
+            .layout
+            .apply(LayoutOp::FocusWindow { window: id });
+        state.sync_layout_and_focus();
+        key(&mut state, 125, Released);
+        key(&mut state, 125, Pressed);
+        key(&mut state, 16, Pressed);
+        key(&mut state, 16, Released);
+        key(&mut state, 16, Pressed);
+        key(&mut state, 16, Released);
+        let first_ws = state.core.active_workspace_id();
+        key(&mut state, 3, Pressed);
+        assert_ne!(state.core.active_workspace_id(), first_ws);
+        state.execute_ipc_dispatch(Action::Workspace { index: 1 })?;
+        key(&mut state, 3, Pressed);
+        assert_eq!(state.core.active_workspace_id(), first_ws);
+        state.release_all_pressed_keys();
+        assert!(state.core.suppressed_keys.is_empty());
+        send(&mut socket, 1, 0, &[11])?;
+        display.dispatch_clients(&mut state)?;
+        display.flush_clients()?;
+        let mut closes = Vec::new();
+        loop {
+            let (object, opcode, _) = event(&mut socket)?;
+            if object == 11 {
+                break;
+            }
+            if matches!(object, 7 | 10) && opcode == 1 {
+                closes.push(object);
+            }
+        }
+        assert_eq!(closes, [10, 7]);
+        Ok(())
+    }
+
     #[test]
     fn numlock_bypasses_binds_and_advertises_locked_mod2_to_focused_client()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2525,36 +2849,7 @@ mod tests {
             std::path::Path::new("input.toml"),
         )?
         .keymap;
-        send(&mut socket, 1, 1, &[8])?; // new registry
-        display.dispatch_clients(&mut state)?;
-        display.flush_clients()?;
-        loop {
-            let (object, _, payload) = event(&mut socket)?;
-            if object != 8 {
-                continue;
-            }
-            let mut fields = payload.as_slice();
-            let name = word(&mut fields)?;
-            let len = word(&mut fields)?;
-            if fields.get(..len as usize) == Some(b"wl_seat\0") {
-                send(
-                    &mut socket,
-                    8,
-                    0,
-                    &[
-                        name,
-                        len,
-                        u32::from_ne_bytes(*b"wl_s"),
-                        u32::from_ne_bytes(*b"eat\0"),
-                        1,
-                        9,
-                    ],
-                )?;
-                break;
-            }
-        }
-        send(&mut socket, 9, 1, &[10])?; // wl_seat.get_keyboard
-        display.dispatch_clients(&mut state)?;
+        bind_keyboard(&mut socket, &mut display, &mut state, 1)?;
         state.initialize_numlock();
         for _ in 0..2 {
             for edge in [KeyState::Pressed, KeyState::Released] {
@@ -2659,6 +2954,7 @@ mod tests {
                     level: LiquidLevel::Off,
                     pointer,
                     now: Duration::from_millis(ms),
+                    wall: Duration::from_millis(ms),
                     animate: false,
                 },
                 dock::targets(&core.windows, &core.minimized, core.focused_window),
@@ -3004,6 +3300,49 @@ mod tests {
             display.flush_clients()?;
             while !matches!(event(&mut socket)?, (7, 1, _)) {}
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fullscreen_reverses_from_sample_and_disable_settles()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Desktop { mut state, id, .. } = desktop()?;
+        let set = |state: &mut State, key: &str, value: &str| {
+            state.execute_ipc_request(Request::SetConfig {
+                dotted_key: format!("animations.{key}"),
+                toml_value: value.into(),
+                persist: false,
+            })
+        };
+        state.core.ephemeral_config_toml = Some("[performance]\nprofile='balanced'\n".into());
+        set(&mut state, "duration_scale", "8.0")?;
+        let ms = std::time::Duration::from_millis;
+        state.core.clock.advance_mock(ms(2000));
+        let rect = |state: &State| {
+            state
+                .core
+                .anim_tracks
+                .get(id)
+                .map(|t| t.rect)
+                .ok_or("track")
+        };
+        let origin = rect(&state)?.target();
+        state.execute_bind_action(soopr_config::BindAction::ToggleFullscreen);
+        let full = rect(&state)?;
+        assert_ne!(origin, full.target());
+        assert_eq!(full.value_at(state.core.clock.animation_now()), origin);
+        state.core.clock.advance_mock(ms(400));
+        let mid = full.value_at(state.core.clock.animation_now());
+        assert_ne!(mid, full.target());
+        set(&mut state, "duration_scale", "0.25")?;
+        state.execute_bind_action(soopr_config::BindAction::ToggleFullscreen);
+        assert_eq!(
+            rect(&state)?.value_at(state.core.clock.animation_now()),
+            mid
+        );
+        assert_eq!(rect(&state)?.target(), origin);
+        set(&mut state, "enabled", "false")?;
+        assert!(rect(&state)?.is_complete());
         Ok(())
     }
 
@@ -3581,6 +3920,12 @@ mod tests {
         });
         let first = state.core.resolve_workspace_id(None)?;
         assert_eq!(state.core.workspace_override(first), None);
+        assert_eq!(state.core.workspace_mode(first), Floating);
+        state.execute_ipc_request(Request::SetConfig {
+            dotted_key: "workspace.default_mode".into(),
+            toml_value: "tiling".into(),
+            persist: false,
+        })?;
         assert_eq!(state.core.workspace_mode(first), Tiling);
         state.execute_ipc_request(Request::Dispatch(Action::ToggleWorkspaceMode))?;
         assert_eq!(state.core.workspace_override(first), Some(Floating));

@@ -181,7 +181,7 @@ fn cursor_settings(palette: &SemanticPalette) -> (String, u32) {
     let cursor_theme =
         resolve_cursor_theme_for_polarity(&palette.gtk.cursor_theme, palette.polarity);
     let cursor_size = if palette.gtk.cursor_size == 0 {
-        24
+        34
     } else {
         palette
             .gtk

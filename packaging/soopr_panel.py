@@ -49,7 +49,9 @@ def claim(name):
             try:
                 subprocess.run(["swaync-client", "-t" if center else "-cp", "-sw"],
                                timeout=2, check=False)
-            except FileNotFoundError:
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                # Dismissing an unavailable notification center is best effort.
+                # Keep errors visible when the center itself was requested.
                 if center:
                     raise
             present = not center and name != previous

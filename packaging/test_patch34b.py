@@ -1,4 +1,5 @@
 """Patch 3.4B. No real privilege, radio, firewall or desktop preference changes."""
+import gc
 import json
 import os
 from pathlib import Path
@@ -134,6 +135,22 @@ class Desktop(unittest.TestCase):
             finally:
                 window.shutdown()
                 window.destroy()
+
+    def test_monitor_graph_refresh_keeps_native_scroll_position(self):
+        performance = monitor["Performance"]()
+        sample = monitor["Sampler"]().sample("Performance")
+        scroller = performance.widget
+        adj = scroller.get_vadjustment()
+        performance.update(sample)
+        scroller.allocate(690, 320, -1, None)
+        adj.set_value(74)
+        for usage in (0, 100, 2):
+            performance.update(dict(sample, cpu={"cpu": usage}))
+            scroller.allocate(690, 320, -1, None)
+            self.assertEqual(adj.get_value(), 74)
+        for control in scroller.observe_controllers():
+            if isinstance(control, Gtk.EventControllerScroll):
+                self.assertFalse(control.get_flags() & Gtk.EventControllerScrollFlags.KINETIC)
 
     def test_five_minute_charts_and_live_append(self):
         now = int(time.time() * 1000)
@@ -350,3 +367,61 @@ class Hotspot(unittest.TestCase):
         for part in ("hostapd", "dnsmasq", "iw", "nftables", net.HELPER, "org.soopr.hotspot.policy",
                      "/etc/NetworkManager/conf.d/90-soopr-hotspot.conf", "soopr-sysmon"):
             self.assertIn(part, log)
+
+
+class FirstRunTests(unittest.TestCase):
+    @unittest.skipUnless(monitor["Gdk"].Display.get_default(), "requires GTK display")
+    def test_live_process_cells(self):
+        page = monitor["Processes"](None)
+        window = Gtk.Window(child=page.widget)
+        self.addCleanup(window.destroy)
+
+        def sample(values):
+            rows = [monitor["Process"](pid, name, "S", 1, 1, start, 0, ram, cpu)
+                    for pid, name, start, ram, cpu in values]
+            page.tasks = {p.identity: p for p in rows}
+            page.refresh()
+            page.widget.allocate(740, 500, -1, None)
+            gc.collect()
+
+        def displayed():
+            return [int(w.cells[1].get_text()) for w in sorted(page.bound, key=lambda w: w.index)]
+
+        sample([(3, "abc", 1, 0, 99), (2, "abc", 1, 10, 2), (1, "xyz", 1, 10, 1)])
+        self.assertEqual(displayed(), [3, 2, 1])
+        page.selection.set_selected(0)
+        page.headers["rss"].emit("clicked")
+        self.assertEqual(displayed(), [1, 2, 3])
+        self.assertEqual(page.selection.get_selected(), 2)
+        page.headers["rss"].emit("clicked")
+        self.assertEqual(displayed(), [3, 1, 2])
+        page.search.set_text("abc")
+        sample([(3, "abc", 1, 30, 1), (2, "abc", 1, 20, 2), (1, "xyz", 1, 5, 7)])
+        self.assertEqual(displayed(), [2, 3])
+        page.headers["cpu"].emit("clicked")
+        sample([(3, "abc", 1, 30, 8), (4, "abc", 1, 0, 3)])
+        self.assertEqual(displayed(), [3, 4])
+        self.assertIs(page.current, page.tasks[(3, 1)])
+        sample([(3, "abc", 2, 30, 8)])
+        self.assertIsNone(page.current)
+        for button in (page.pause, page.kill, page.end):
+            self.assertFalse(button.get_sensitive())
+
+    def test_startup_ownership_and_legacy_agent(self):
+        stock = (HERE.parent / "defaults/soopr.toml").read_text()
+        with tempfile.TemporaryDirectory() as root:
+            files = monitor["StartupFiles"](Path(root), [])
+            files.config.parent.mkdir()
+            for source in (stock, stock.replace("    # soopr-session\n", "")):
+                files.config.write_text(source)
+                self.assertEqual([r.name for r in files.list()], ["Update Checker"])
+                files.add("if", 'sh -c "echo polkit"')
+                files.add("Custom bar", "waybar --config custom")
+                rows = files.list()
+                self.assertEqual([r.name for r in rows], ["Custom bar", "if", "Update Checker"])
+                original = files.text()
+                for i in range(3):
+                    files.toggle(files.list()[i])
+                    self.assertEqual([r.enabled for r in files.list()], [j != i for j in range(3)])
+                    files.toggle(files.list()[i])
+                self.assertEqual(files.text(), original)

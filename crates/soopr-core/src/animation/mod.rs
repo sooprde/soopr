@@ -190,11 +190,11 @@ impl<T: Animatable> AnimTrack<T> {
     /// Smoothly redirects this track from its current interpolated value to `new_to`.
     /// No-ops if `new_to` already equals the current target.
     pub fn retarget(&mut self, new_to: T, now: Duration, duration: Duration, curve: CubicBezier) {
-        if self.to == new_to {
-            return;
-        }
         if duration.is_zero() {
             self.snap_to(new_to);
+            return;
+        }
+        if self.to == new_to {
             return;
         }
         let current = self.value_at(now);
@@ -228,6 +228,12 @@ impl<T: Animatable> AnimTrack<T> {
         self.completed
             || self.duration.is_zero()
             || now.saturating_sub(self.start_time) >= self.duration
+    }
+
+    #[must_use]
+    pub fn remaining(&self, now: Duration) -> Duration {
+        self.duration
+            .saturating_sub(now.saturating_sub(self.start_time))
     }
 
     /// Pure sample without mutating `completed`.

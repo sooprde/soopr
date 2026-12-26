@@ -187,18 +187,18 @@ struct Spring {
 }
 
 impl Spring {
-    // Semi-implicit Euler with bounded substeps keeps a missed vblank stable.
+    // Exact solution of x'' + 2*d*x' + 520*(x-target) = 0.
+    // Preserve velocity through reversals and integrate the whole frame interval.
     fn step(&mut self, target: f64, elapsed: f64, level: LiquidLevel) -> bool {
         if level != LiquidLevel::Off {
-            let damping = if level == LiquidLevel::Full { 28. } else { 40. };
-            // A new hover after a long idle is still at the start of its motion.
-            let mut remaining = elapsed.min(1. / 30.);
-            while remaining > 0. {
-                let dt = remaining.min(1. / 240.);
-                self.velocity += ((target - self.x) * 520. - self.velocity * damping) * dt;
-                self.x += self.velocity * dt;
-                remaining -= dt;
-            }
+            let d: f64 = if level == LiquidLevel::Full { 17. } else { 22. };
+            let w = (520. - d * d).sqrt();
+            let (sin, cos) = (w * elapsed).sin_cos();
+            let decay = (-d * elapsed).exp();
+            let offset = self.x - target;
+            let velocity = self.velocity;
+            self.x = target + decay * (offset * cos + (velocity + d * offset) * sin / w);
+            self.velocity = decay * (velocity * cos - (520. * offset + d * velocity) * sin / w);
             if (target - self.x).abs() > 0.015 || self.velocity.abs() > 0.12 {
                 return true;
             }
@@ -379,6 +379,7 @@ pub struct Scene<'a> {
     pub animate: bool,
     pub pointer: (f64, f64),
     pub now: Duration,
+    pub wall: Duration,
 }
 
 fn should_hide(
@@ -462,6 +463,7 @@ impl Dock {
             animate,
             pointer: (px, py),
             now,
+            ..
         } = scene;
         let bottom = area.y + area.height;
         if self
@@ -644,6 +646,9 @@ impl Dock {
                 .fold(0.0_f64, f64::max);
         }
         self.frame = Some(frame);
+        if !moving {
+            self.last = None;
+        }
         moving
     }
 }
@@ -672,6 +677,7 @@ mod tests {
             animate: false,
             pointer: (-600., 250.),
             now: Duration::ZERO,
+            wall: Duration::ZERO,
         }
     }
 
@@ -688,6 +694,7 @@ mod tests {
             dock.update_running(
                 Scene {
                     now: Duration::from_millis(ms),
+                    wall: Duration::from_millis(ms),
                     mode: WorkspaceMode::Tiling,
                     level: LiquidLevel::Off,
                     pointer,
@@ -762,6 +769,7 @@ mod tests {
                 Scene {
                     area,
                     now: Duration::from_millis(ms),
+                    wall: Duration::from_millis(ms),
                     pointer,
                     ..scene(&cfg)
                 },
@@ -964,6 +972,18 @@ mod tests {
             std::iter::empty(),
         );
         assert!(dock.frame.is_none());
+    }
+
+    #[test]
+    fn springs_follow_elapsed_time_across_missed_vblanks() {
+        let mut one = Spring::default();
+        let mut many = one;
+        one.step(20., 0.1, LiquidLevel::Full);
+        for _ in 0..12 {
+            many.step(20., 0.1 / 12., LiquidLevel::Full);
+        }
+        assert!((one.x - many.x).abs() < 1e-9);
+        assert!((one.velocity - many.velocity).abs() < 1e-9);
     }
 
     #[test]

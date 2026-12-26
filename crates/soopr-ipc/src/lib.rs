@@ -30,8 +30,7 @@ pub fn surface_opacity(style: &str, dark: bool, opacity: Option<f32>) -> f32 {
             ("solid", _) => 1.,
             ("frosted", true) => 0.74,
             ("frosted", false) => 0.80,
-            (_, true) => 0.48,
-            (_, false) => 0.62,
+            _ => 0.55,
         },
         |v| v.clamp(0.25, 1.),
     )

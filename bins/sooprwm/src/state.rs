@@ -25,7 +25,7 @@ use smithay::{
     desktop::{LayerSurface as DesktopLayerSurface, PopupManager},
     input::{
         Seat,
-        keyboard::{KeyboardHandle, XkbConfig},
+        keyboard::{KeyboardHandle, KeyboardSource, XkbConfig},
         pointer::{CursorImageStatus, PointerHandle},
         touch::TouchHandle,
     },
@@ -120,6 +120,9 @@ impl State {
     /// A transparent first frame may produce no damage and therefore no page flip.
     /// Only arm a fallback for outputs that have no queued frame or pending vblank.
     pub fn pace_animations(&mut self) {
+        if self.core.closing_windows.is_empty() && self.core.close_timer.is_some() {
+            self.core.arm_close_cleanup();
+        }
         use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
         for (id, rt) in &self.core.outputs {
             if !needs_animation_frame(rt.has_active_animations, rt.dpms_on, &rt.redraw_state)
@@ -203,7 +206,7 @@ impl State {
     pub fn apply_validated_config(&mut self, validated: ValidatedConfig) {
         self.cancel_media_repeat();
         self.core.clock.sync_live();
-        let now = self.core.clock.now();
+        let now = self.core.clock.animation_now();
 
         let kb_changed = self.core.config.input.kb_layout != validated.config.input.kb_layout
             || self.core.config.input.kb_variant != validated.config.input.kb_variant
@@ -213,10 +216,15 @@ impl State {
             != validated.config.input.repeat_delay_ms
             || self.core.config.input.repeat_rate_hz != validated.config.input.repeat_rate_hz;
 
+        if self.core.config.input.scroll_factor != validated.config.input.scroll_factor
+            || self.core.config.input.natural_scroll != validated.config.input.natural_scroll
+        {
+            self.core.wheel_remainder = (0., 0.);
+        }
         let cursor_changed =
             self.core.config.theme.cursor_size != validated.config.theme.cursor_size;
         if cursor_changed || !validated.config.input.shake_cursor {
-            self.core.shake = Default::default();
+            self.core.shake.cancel();
         }
         if self.core.config.workspace.default_mode != validated.config.workspace.default_mode {
             self.core.workspace_modes.refresh_pending = true;
@@ -242,7 +250,10 @@ impl State {
         if !config.appearance.activate_linux_watermark {
             self.core.native.clear_watermark();
         }
+        let retime = previous.animations.duration_scale != config.animations.duration_scale
+            || previous.animations.enabled != config.animations.enabled;
         self.core.config = config;
+        self.core.sync_motion_scale();
         self.core.rules = validated.rules;
         self.core.placement_rules = validated.placement_rules;
         self.core.keymap = validated.keymap;
@@ -302,10 +313,7 @@ impl State {
             }
         }
         if repeat_changed {
-            self.core.keyboard.change_repeat_info(
-                self.core.config.input.repeat_rate_hz,
-                self.core.config.input.repeat_delay_ms,
-            );
+            self.publish_keyboard_repeat();
         }
 
         // 4. Re-evaluate dynamic window rules (`opacity`, `blur`, `rounding`, `border_color`, etc.).
@@ -371,6 +379,12 @@ impl State {
             }
         }
 
+        if retime {
+            self.retime_osd();
+        }
+        if retime || self.core.closing_windows.is_empty() {
+            self.core.arm_close_cleanup();
+        }
         self.mark_full_redraw();
         self.core.ipc.mark_outputs_dirty();
         self.core.ipc.mark_workspaces_dirty();
@@ -390,7 +404,7 @@ impl State {
             self.core.dismiss_launcher();
         }
         self.core.clock.sync_live();
-        let now = self.core.clock.now();
+        let now = self.core.clock.animation_now();
 
         self.core.sync_workspace_slides();
         let before: SmallVec<[_; 4]> = self
@@ -740,7 +754,7 @@ impl BarMotion {
                 compact,
                 alpha,
                 0.,
-                CubicBezier::new(0.36, -0.09, 0.58, 1.),
+                CubicBezier::new(0.36, 0., 0.58, 1.),
             ),
         };
         let mut track = ClosingAnimTrack {
@@ -770,6 +784,7 @@ pub enum ClosingLayer {
 
 #[derive(Debug)]
 pub struct BarEffects {
+    pub header: Option<crate::render::HeaderBuffer>,
     pub fillets: Option<Box<crate::render::native::Fillets>>,
     pub blur: BlurMode,
     pub mask: Option<BlurMaskSurfaceInfo>,
@@ -785,6 +800,7 @@ pub struct BarSurface {
     pub surface: WlSurface,
     pub output: OutputId,
     pub opened: Option<Duration>,
+    pub initial_alpha: f32,
     pub last_frame: Option<(LogicalRect, f32, ErasedContextId, CachedSurfaceSnapshot)>,
     pub effects: BarEffects,
 }
@@ -808,11 +824,27 @@ pub struct WindowVisualState {
     pub blur_ids: CachedBlurElementIds,
     pub anchored: Option<AnchoredEffects>,
     pub popup_mask: Option<BlurMaskSurfaceInfo>,
-    pub popup_blur: Option<BlurMode>,
+    pub closing_blur: Option<BlurMode>,
+    pub shadow_focus: Option<bool>,
     pub last_snapshot: Option<(ErasedContextId, CachedSurfaceSnapshot)>,
 }
 
 impl CoreState {
+    pub fn sync_motion_scale(&mut self) {
+        use crate::input::shake::{FALL, RISE};
+        let animations = &self.config.animations;
+        self.clock.set_scale(animations.duration_scale);
+        let (rise, fall) = if animations.enabled {
+            (
+                self.clock.wall_duration(RISE),
+                self.clock.wall_duration(FALL),
+            )
+        } else {
+            (Duration::ZERO, Duration::ZERO)
+        };
+        self.shake.retime(self.clock.now(), rise, fall);
+    }
+
     // A new panel replaces any retracting panel immediately. Keep unrelated
     // animations (including floating windows and Waybar tooltips) intact.
     pub fn clear_retracting_panels(&mut self) {
@@ -822,10 +854,12 @@ impl CoreState {
                 ClosingLayer::ControlCenter(_) | ClosingLayer::Anchored(_)
             )
         });
+        self.arm_close_cleanup();
     }
 
     pub fn enqueue_close(
         &mut self,
+        window: Option<WindowId>,
         layer: ClosingLayer,
         context_id: ErasedContextId,
         snapshot: CachedSurfaceSnapshot,
@@ -838,6 +872,7 @@ impl CoreState {
         self.closing_windows.push(ClosingAnimation {
             track,
             frame: ClosingWindowVisual {
+                window,
                 id: next_closing_element_id(),
                 commit: CommitCounter::default(),
                 layer,
@@ -847,17 +882,43 @@ impl CoreState {
                 last_sampled: None,
             },
         });
-        // A hidden workspace, DPMS or the lock screen may stop frame callbacks.
-        // The timer owns no texture and never requests a repaint.
+        self.arm_close_cleanup();
+    }
+
+    // Hidden workspaces and DPMS can stop frames. Retain one wakeup for the
+    // nearest snapshot expiry, rescheduled on a speed change or reversal.
+    pub fn arm_close_cleanup(&mut self) {
         use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-        let duration = BarMotion::Retract.duration(&self.config.animations);
-        let _ = self
+        if let Some(token) = self.close_timer.take() {
+            self.loop_handle.remove(token);
+        }
+        let now = self.clock.animation_now();
+        ClosingAnimation::prune(&mut self.closing_windows, now);
+        let Some(wait) = self
+            .closing_windows
+            .iter()
+            .map(|c| {
+                c.track
+                    .rect
+                    .remaining(now)
+                    .max(c.track.opacity.remaining(now))
+            })
+            .min()
+        else {
+            return;
+        };
+        self.close_timer = self
             .loop_handle
-            .insert_source(Timer::from_duration(duration), |_, (), state| {
-                state.core.clock.sync_live();
-                ClosingAnimation::prune(&mut state.core.closing_windows, state.core.clock.now());
-                TimeoutAction::Drop
-            });
+            .insert_source(
+                Timer::from_duration(self.clock.wall_duration(wait)),
+                |_, (), state| {
+                    state.core.close_timer = None;
+                    state.core.clock.sync_live();
+                    state.core.arm_close_cleanup();
+                    TimeoutAction::Drop
+                },
+            )
+            .ok();
     }
 
     /// Only the launcher receives closed. Workspace members remain mapped
@@ -895,8 +956,21 @@ impl CoreState {
             } else {
                 BarMotion::Retract.compact(visual.target, visual.pivot)
             };
-            let track = BarMotion::Retract.track(rect, compact, alpha, self.clock.now(), duration);
-            self.enqueue_close(visual.layer, context, snapshot, track, Some(visual.effects));
+            let track = BarMotion::Retract.track(
+                rect,
+                compact,
+                alpha,
+                self.clock.animation_now(),
+                duration,
+            );
+            self.enqueue_close(
+                None,
+                visual.layer,
+                context,
+                snapshot,
+                track,
+                Some(visual.effects),
+            );
         }
     }
 }
@@ -915,6 +989,7 @@ impl<T> ClosingAnimation<T> {
 /// Transient closing-window snapshot & animation track rendered cleanly without FBO leaks.
 #[derive(Debug)]
 pub struct ClosingWindowVisual {
+    pub window: Option<WindowId>,
     pub id: Id,
     pub commit: CommitCounter,
     pub layer: ClosingLayer,
@@ -1057,11 +1132,12 @@ impl Reveal {
         }
         let target = if show { 1. } else { 0. };
         let track = self.track.get_or_insert_with(|| AnimTrack::settled(0.));
-        if track.target() != target {
+        if track.target() != target || duration.is_zero() {
+            let distance = (target - track.value_at(now)).abs();
             track.retarget(
                 target,
                 now,
-                duration,
+                duration.mul_f64(f64::from(distance)),
                 CubicBezier::new(0.25, 0.85, 0.30, 1.),
             );
         }
@@ -1210,6 +1286,7 @@ pub struct CoreState {
     pub animation_timers: ahash::AHashSet<OutputId>,
     pub bar_surfaces: AHashMap<ObjectId, BarSurface>,
     pub closing_windows: Vec<ClosingAnimation>,
+    pub close_timer: Option<calloop::RegistrationToken>,
     pub layout: Layout<WindowId>,
     pub workspace_modes: crate::workspace::WorkspaceModesState,
     pub surface_to_window: AHashMap<ObjectId, WindowId>,
@@ -1223,6 +1300,7 @@ pub struct CoreState {
     pub keyboard: KeyboardHandle<State>,
     pub pointer: PointerHandle<State>,
     pub touch: TouchHandle<State>,
+    pub(crate) wheel_remainder: (f64, f64),
     pub(crate) shake: crate::input::shake::Shake,
     pub cursor_status: CursorImageStatus,
     pub edge: EdgeHandle,
@@ -1241,6 +1319,8 @@ pub struct CoreState {
     pub last_header_click: Option<HeaderClick>,
     pub dnd_icon: Option<WlSurface>,
     pub suppressed_keys: Vec<Keycode>,
+    pub keyboard_sources: AHashMap<String, KeyboardSource>,
+    pub shortcut_keys: Vec<Keycode>,
     pub media_repeat: Option<(Keycode, calloop::RegistrationToken)>,
     pub clipboard_suppression_counter: u32,
     /// Number of clipboard/primary selection changes that were *not* classified as echoes.
@@ -1343,6 +1423,7 @@ impl State {
                 popup_blur_ids: AHashMap::new(),
                 animation_timers: Default::default(),
                 bar_surfaces: AHashMap::new(),
+                close_timer: None,
                 closing_windows: Vec::new(),
                 layout,
                 workspace_modes: Default::default(),
@@ -1355,6 +1436,7 @@ impl State {
                 keyboard: initialized_seat.keyboard,
                 pointer: initialized_seat.pointer,
                 touch: initialized_seat.touch,
+                wheel_remainder: (0., 0.),
                 shake: Default::default(),
                 cursor_status: CursorImageStatus::default_named(),
                 edge: Default::default(),
@@ -1372,6 +1454,8 @@ impl State {
                 last_header_click: None,
                 dnd_icon: None,
                 suppressed_keys: Vec::new(),
+                keyboard_sources: AHashMap::new(),
+                shortcut_keys: Vec::new(),
                 media_repeat: None,
                 clipboard_suppression_counter: 0,
                 clipboard_effective_changes: 0,

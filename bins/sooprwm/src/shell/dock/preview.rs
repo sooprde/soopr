@@ -282,7 +282,7 @@ impl Preview {
         if name != self.group() {
             self.hover = icon.filter(|_| self.blocked.is_none()).map(|i| Hover {
                 name: i.app.name.clone(),
-                deadline: scene.now + DELAY,
+                deadline: scene.wall + DELAY,
                 timer: None,
                 anchor: scene.pointer,
                 offset: 0,
@@ -294,7 +294,7 @@ impl Preview {
             if !over {
                 h.anchor = scene.pointer;
             }
-            if scene.now >= h.deadline {
+            if scene.wall >= h.deadline {
                 self.popup = Popup::layout(scene, icon, ids, &mut h.offset).map(Box::new);
                 show = self.popup.is_some();
             }

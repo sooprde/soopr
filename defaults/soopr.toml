@@ -19,7 +19,7 @@ workspace_auto_back_and_forth = false
 
 [workspace]
 # Applies to new workspaces and all open workspaces using Default.
-default_mode = "tiling"
+default_mode = "floating"
 
 [performance]
 profile = "auto"
@@ -96,6 +96,8 @@ xray_animated_policy = "throttle-30fps"
 
 [animations]
 enabled = true
+# Duration multiplier: 0.25, 0.5, 1.0, 1.5, 2.0, 4.0 or 8.0
+duration_scale = 1.0
 
 [animations.curves]
 snappy = [0.05, 0.90, 0.10, 1.00]
@@ -128,7 +130,7 @@ duration_ms = 150
 
 [input]
 shake_cursor = true
-shake_cursor_max_size = 300 # 96–320 px
+shake_cursor_max_size = 450 # 96–1000 px
 numlock_by_default = true
 kb_layout = "us"
 kb_variant = ""
@@ -156,8 +158,8 @@ preset = "dark" # Initial selection before the first saved theme
 presets = ["dark", "light", "catppuccin-mocha", "catppuccin-latte"]
 bar_polarity = "theme"
 surface_style = "glass" # glass, frosted, solid
-# surface_opacity = 0.48 # 0.25–1.0 or "48%". Legacy glass_opacity is also supported.
-# cursor_size = 24 # Optional compositor and GTK cursor size in pixels
+# surface_opacity = 0.55 # Glass default. Override with 0.25–1.0 or "55%". Legacy glass_opacity is also supported.
+cursor_size = 34 # compositor and GTK cursor size in pixels
 
 [clock]
 use_24h = false
@@ -171,7 +173,9 @@ lock_timeout_secs = 300 # 0 = Never
 
 [autostart]
 commands = [
+    # soopr-session
     ["sooprtheme", "daemon", "--defer-wallpaper"],
+    # soopr-session
     ["sh", "-c", '''
 : "${WAYLAND_DISPLAY:?missing Wayland display}" "${XDG_RUNTIME_DIR:?missing runtime directory}"
 start_wallpaper() {
@@ -200,11 +204,17 @@ start_wallpaper awww --namespace wallpaper || start_wallpaper swww || {
 exec sooprtheme wallpaper
 '''],
     ["soopr-check-updates"],
+    # soopr-session
     ["waybar"],
+    # soopr-session
     ["swaync"],
+    # soopr-session
     ["hypridle"],
+    # soopr-session
     ["sh", "-c", "agent=/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1; if [ -x \"$agent\" ]; then exec \"$agent\"; fi"],
+    # soopr-session
     ["sh", "-c", "command -v cliphist >/dev/null 2>&1 && wl-paste --type text --watch cliphist store"],
+    # soopr-session
     ["sh", "-c", "command -v cliphist >/dev/null 2>&1 && wl-paste --type image --watch cliphist store"],
 ]
 
@@ -459,6 +469,11 @@ action = { spawn = ["soopr-launcher"] }
 mods = ["SUPER"]
 key = "d"
 action = { spawn = ["soopr-launcher"] }
+
+[[bind]]
+mods = ["ALT"]
+key = "Tab"
+action = "focus_next"
 
 [[bind]]
 mods = ["SUPER"]

@@ -1450,7 +1450,9 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
     let clear_color = if core.session_lock.is_locked() {
         FAIL_CLOSED_LOCK_BACKDROP
     } else {
-        core.theme_anim.backdrop.value_at(core.clock.now())
+        core.theme_anim
+            .backdrop
+            .value_at(core.clock.animation_now())
     };
 
     let desired_vrr = evaluate_desired_vrr(vrr_policy, scene_state);

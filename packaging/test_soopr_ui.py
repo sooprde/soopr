@@ -23,6 +23,26 @@ dock, power, launcher = [runpy.run_path(str(HERE / ("soopr-" + name)))
 
 
 class ShellTests(unittest.TestCase):
+    def test_motion_rescales_from_baseline_and_honors_disable(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "soopr/soopr.toml"
+        path.parent.mkdir()
+        with patch.object(ui.GLib, "get_user_config_dir", return_value=str(root)):
+            window = self.window()
+            ui.style(window, ".shell button { transition: opacity 130ms ease-out; }")
+        stack = Gtk.Stack(transition_duration=260)
+        window.soopr_motion.register(stack)
+        self.present(window)
+        for setting, expected in [("duration_scale=0.25", 65), ("duration_scale=8.0", 2080),
+                                  ("duration_scale=nan", 260), ("enabled=false", 0)]:
+            replacement = path.with_suffix(".tmp")
+            replacement.write_text("[animations]\n" + setting)
+            replacement.replace(path)
+            self.present(window, lambda: stack.get_transition_duration() == expected)
+            self.assertEqual(stack.get_transition_duration(), expected)
+        self.assertEqual(ui.motion_css("transition: opacity 130ms; padding: 2px;", 1.5),
+                         "transition: opacity 195ms; padding: 2px;")
+
     def window(self, *classes):
         window = Gtk.Window(css_classes=["shell", *classes])
         self.addCleanup(window.destroy)

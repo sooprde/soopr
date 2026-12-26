@@ -398,7 +398,9 @@ def entries(text):
         if text[pos] == "#":
             stop = text.index("\n", pos)
             comment = text[pos:stop]
-            if comment.startswith("# soopr-name "):
+            if comment.strip() == "# soopr-session":
+                name = None  # Ownership metadata, independent of program and display name.
+            elif comment.startswith("# soopr-name "):
                 name = json.loads(comment.removeprefix("# soopr-name "))
             elif comment.startswith("# soopr-off "):
                 raw = json.loads(comment.removeprefix("# soopr-off "))
@@ -437,7 +439,7 @@ DESKTOP_PREFIXES = ("polkit", "xdg-desktop-portal", "pipewire", "wireplumber",
 
 def startup_name(name, args, desktop_id=""):
     """Filter executable identities, leaving ordinary apps and their arguments alone."""
-    if not args:
+    if name is None or not args:
         return None
     program = Path(args[0]).name
     if program in ("sh", "bash", "dash", "zsh") and len(args) >= 3 and "c" in args[1]:
@@ -449,6 +451,11 @@ def startup_name(name, args, desktop_id=""):
             args = shlex.split(script)
         except ValueError:
             return name or program
+        # Legacy defaults assign the executable before testing and execing it.
+        # Match the assignment and exec target, never the first shell keyword.
+        if (args and args[0].rstrip(";") == "agent=/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"
+                and any(a == "exec" and b.rstrip(";") == "$agent" for a, b in zip(args, args[1:]))):
+            return None
     for arg in args:
         if arg in ("exec", "env", "/usr/bin/env", "nohup") or arg.startswith("-") or "=" in arg:
             continue
@@ -481,7 +488,7 @@ class StartupFiles:
         text = self.text()
         rows = []
         for name, args, enabled, key in entries(text):
-            title = startup_name(name, args)
+            title = name or startup_name(name, args)
             if title:
                 rows.append(Startup("soopr", title, shlex.join(args), enabled, key))
         seen = set()
@@ -509,7 +516,10 @@ class StartupFiles:
                         args = shlex.split(command)
                     except ValueError:
                         args = command.split()
-                    title = startup_name(name, args, path.stem)
+                    # Preserve independent user launchers, while treating a
+                    # local override of a system service as the same service.
+                    local = folder == self.user and not any((d / path.name).exists() for d in self.system)
+                    title = name if local else startup_name(name, args, path.stem)
                     if title:
                         rows.append(Startup("XDG", title, command, not hidden, path))
                 except GLib.Error:
@@ -519,7 +529,7 @@ class StartupFiles:
     def save(self, original, edited):
         def protected(text):
             return [(name, enabled, raw) for name, args, enabled, (_, _, raw) in entries(text)
-                    if startup_name(name, args) is None]
+                    if not name and startup_name(name, args) is None]
 
         if protected(original) != protected(edited):
             raise ValueError("This edit would change a session service.")
@@ -550,8 +560,6 @@ class StartupFiles:
         args = shlex.split(command)
         if not name.strip() or not args or not args[0] or "\0" in command:
             raise ValueError("Enter a name and a command.")
-        if startup_name(name, args) is None:
-            raise ValueError("This command is managed by the desktop session.")
         original = text = self.text()
         bounds = locate_commands(text)
         if not bounds:
@@ -572,6 +580,7 @@ class StartupFiles:
 
 
 CSS = """
+.monitor button, .monitor listview row { transition: background-color 130ms ease-out; }
 window.monitor { background: transparent; border: none; border-radius: 0; margin: 0; padding: 0; box-shadow: none;
     color: @window_fg_color; font-family: Inter, "Noto Sans", sans-serif;
     font-size: 13px; font-variant-numeric: tabular-nums; }
@@ -623,8 +632,8 @@ FALLBACK = """
 @define-color warning_color #fab387;
 @define-color destructive_bg_color #f38ba8;
 @define-color destructive_fg_color #11111b;
-@define-color soopr_panel_bg alpha(@window_bg_color, .48);
-@define-color soopr_bar_bg rgba(17, 17, 27, 0.48);
+@define-color soopr_panel_bg alpha(@window_bg_color, .55);
+@define-color soopr_bar_bg rgba(17, 17, 27, 0.55);
 @define-color soopr_card_bg rgba(255,255,255,.08);
 @define-color soopr_panel_border rgba(255,255,255,.16);
 """
@@ -658,8 +667,8 @@ def button(text, action, style=""):
 
 
 def scroll(child):
-    return Gtk.ScrolledWindow(child=child, vexpand=True, hexpand=True,
-                              hscrollbar_policy=Gtk.PolicyType.NEVER)
+    return ui.direct_scroll(Gtk.ScrolledWindow(child=child, vexpand=True, hexpand=True,
+                                              hscrollbar_policy=Gtk.PolicyType.NEVER))
 
 
 def clear(widget):
@@ -927,12 +936,18 @@ class Processes:
             w.set_hexpand(width < 0)
             self.headers[key] = w
             heading.append(w)
+        # List items represent fixed row positions. Replacing the whole model
+        # on each sample makes GTK relocate its scroll anchor during a fling.
         self.model = Gtk.StringList()
+        # GTK owns the native widgets, but weak Python wrappers can disappear
+        # before the next sample. Retain only currently bound rows.
+        self.bound = set()
         self.selection = Gtk.SingleSelection(model=self.model, autoselect=False, can_unselect=True)
         self.selection.connect("notify::selected", self.select)
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", self.setup)
         factory.connect("bind", self.bind)
+        factory.connect("unbind", self.unbind)
         view = Gtk.ListView(model=self.selection, factory=factory)
         self.info = label("Select a process to view details", "bold", True)
         self.command = label("", "small", True, selectable=True)
@@ -948,6 +963,7 @@ class Processes:
 
     def setup(self, _factory, item):
         row = pointer(box(css_classes=["process"]))
+        row.index = Gtk.INVALID_LIST_POSITION
         row.cells = []
         for _, _, width in self.columns:
             cell = label("", expand=width < 0)
@@ -962,8 +978,20 @@ class Processes:
         item.set_child(row)
 
     def bind(self, _factory, item):
-        row = self.rows[item.get_position()]
-        for cell, text in zip(item.get_child().cells, (
+        row = item.get_child()
+        self.bound.add(row)
+        row.index = item.get_position()
+        self.paint_row(row)
+
+    def unbind(self, _factory, item):
+        self.bound.discard(item.get_child())
+
+    def paint_row(self, widget):
+        index = widget.index
+        if index >= len(self.rows):
+            return
+        row = self.rows[index]
+        for cell, text in zip(widget.cells, (
                 row.name, str(row.pid), f"{row.cpu:.1f}", f"{row.rss/MIB:.1f}",
                 self.states.get(row.state, row.state))):
             cell.set_text(text)
@@ -979,12 +1007,18 @@ class Processes:
             self.headers[key].set_label(title + suffix)
         query = self.search.get_text().casefold().strip()
         self.rows = [p for p in self.tasks.values() if query in p.name.casefold() or query in str(p.pid)]
+        self.rows.sort(key=lambda p: p.identity)  # Stable ties in either direction.
         self.rows.sort(key=lambda p: p.name.casefold() if self.sort == "name" else getattr(p, self.sort),
                        reverse=self.reverse)
         selected = self.current.identity if self.current else None
         index = next((i for i, p in enumerate(self.rows) if p.identity == selected), Gtk.INVALID_LIST_POSITION)
-        self.model.splice(0, self.model.get_n_items(), [str(p.pid) for p in self.rows])
-        self.selection.set_selected(index)
+        old, new = self.model.get_n_items(), len(self.rows)
+        if new != old:
+            self.model.splice(min(old, new), max(0, old - new), [""] * max(0, new - old))
+        for item in self.bound:
+            self.paint_row(item)
+        if index != self.selection.get_selected():
+            self.selection.set_selected(index)
         self.count.set_text(f"{len(self.rows)} processes")
         self.select()
 
@@ -1253,6 +1287,8 @@ class Monitor(Gtk.ApplicationWindow):
                     css_classes=["panel"], overflow=Gtk.Overflow.HIDDEN)
         self.set_child(panel)
         ui.fit_bar_popup(self, 860, 580)
+        if isinstance(self.get_child(), Gtk.ScrolledWindow):
+            ui.direct_scroll(self.get_child())
         self.show_page(self.page)
         if polling:
             self.timer = GLib.timeout_add(1000, self.poll)
@@ -1276,7 +1312,7 @@ class Monitor(Gtk.ApplicationWindow):
         theme = read(self.theme / "gtk4.css")
         if "@define-color soopr_panel_bg " not in theme:
             theme = read(self.theme / "gtk.css")
-        self.provider.load_from_string(FALLBACK + theme + "\n" + CSS)
+        ui.motion_style(self, self.provider, FALLBACK + theme + "\n" + CSS)
         self.queue_draw()
 
     def message(self, text):
@@ -1465,6 +1501,42 @@ def self_test():
                 store.toggle(row)
                 self.assertIn("Exec=demo %U", override.read_text())
                 self.assertTrue(store.list()[-1].enabled)
+
+        @unittest.skipUnless(Gdk.Display.get_default(), "requires a GTK display")
+        def test_process_refresh_preserves_viewport(self):
+            page = Processes(None)
+            window = Gtk.Window(child=page.widget)
+            self.addCleanup(window.destroy)
+            scroller = next(w for w in page.widget if isinstance(w, Gtk.ScrolledWindow))
+            controllers = [c for c in scroller.observe_controllers()
+                           if isinstance(c, Gtk.EventControllerScroll)]
+            self.assertTrue(controllers)
+            for controller in controllers:
+                flags = controller.get_flags()
+                self.assertTrue(flags & Gtk.EventControllerScrollFlags.VERTICAL)
+                self.assertFalse(flags & (Gtk.EventControllerScrollFlags.KINETIC |
+                                          Gtk.EventControllerScrollFlags.DISCRETE))
+            adjustment = scroller.get_vadjustment()
+            changes = []
+            page.model.connect("items-changed", lambda _, *args: changes.append(args))
+
+            def sample(count, sign):
+                page.tasks = {i: Process(i, "task", "S", 1, 2, 100, 1, 100, i * sign)
+                              for i in range(count)}
+                page.refresh()
+                page.widget.allocate(740, 500, -1, None)
+
+            sample(500, 1)
+            page.selection.set_selected(4)
+            selected = page.current.identity
+            adjustment.set_value(3200)
+            self.assertEqual(adjustment.get_value(), 3200)
+            changes.clear()
+            for n in (500, 502, 499):
+                sample(n, -1)
+                self.assertEqual(page.current.identity, selected)
+                self.assertEqual(adjustment.get_value(), 3200)
+            self.assertEqual(changes, [(500, 0, 2), (499, 3, 0)])
 
         @unittest.skipUnless(Gdk.Display.get_default(), "requires a GTK display")
         def test_icons(self):

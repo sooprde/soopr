@@ -2,7 +2,7 @@
 Type=Application
 Name=Soopy
 GenericName=App Shop
-Comment=Adaptive glass storefront for Soopr ecosystem and official Arch packages
+Comment=Browse Pacman packages and installed applications
 Exec=soopy
 Icon=soopy
 Terminal=false

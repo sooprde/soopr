@@ -839,7 +839,8 @@ where
     }
 
     core.clock.sync_live();
-    let now = core.clock.now();
+    let wall = core.clock.now();
+    let now = core.clock.animation_now();
     ClosingAnimation::prune(&mut core.closing_windows, now);
     let mut any_anim_active = !core.theme_anim.is_complete_at(now);
     let sampled_theme = core.theme_anim.tick(now);
@@ -972,12 +973,12 @@ where
 
     // Keep pointer input in logical space. Only the sprite changes size.
     let mut visual_scale = 1.;
-    let mut base = 24;
+    let mut base = soopr_config::schema::DEFAULT_CURSOR_SIZE;
     if include_cursor
         && pointer_on_this_output
         && !session_is_locked
         && !matches!(core.cursor_status, CursorImageStatus::Hidden)
-        && core.shake.needs_redraw(now)
+        && core.shake.needs_redraw(wall)
     {
         base = if let CursorImageStatus::Surface(surface) = &core.cursor_status {
             // A client can supply a different nominal size from XCURSOR_SIZE.
@@ -988,7 +989,7 @@ where
         };
         visual_scale =
             core.shake
-                .cursor_visual_scale(now, base, core.config.input.shake_cursor_max_size);
+                .cursor_visual_scale(wall, base, core.config.input.shake_cursor_max_size);
         any_anim_active |= base < core.config.input.shake_cursor_max_size;
     }
     let enlarged = visual_scale > 1.;
@@ -1181,7 +1182,7 @@ where
                 mode_size,
                 output_transform,
                 scale,
-                now,
+                wall,
             );
         }
         let pyr = out_rt
@@ -1300,6 +1301,7 @@ where
 
     // Elements are emitted front to back. A launcher is output-local and
     // outlives a workspace switch for the duration of its closing snapshot.
+    let launcher = ClosingLayer::Launcher(output_id);
     let mut coverage = 0_f32;
     let launcher_index = overlay_layers.iter().position(|(layer, _)| {
         layer.namespace() == "soopr-launcher"
@@ -1326,6 +1328,19 @@ where
                 );
             }
         }
+        // Reopening mid-fade replaces the snapshot at the same coverage.
+        // Drawing both would darken the backdrop and flash the desktop.
+        let mut initial_alpha = 0_f32;
+        if !core.bar_surfaces.contains_key(&surface.id()) {
+            core.closing_windows.retain(|closing| {
+                if closing.frame.layer == launcher && closing.frame.context_id == ctx.ctx_id {
+                    initial_alpha = initial_alpha.max(closing.track.opacity.value_at(now));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if let Some((active, alpha)) = push_bar_surface(
             renderer,
             surface,
@@ -1334,6 +1349,7 @@ where
             BarStyle {
                 is_layer: true,
                 launcher: true,
+                initial_alpha,
                 center: None,
                 blur: BlurMode::Live,
                 radius: 0.,
@@ -1347,7 +1363,6 @@ where
         }
         non_cursor_occluder_above = true;
     }
-    let launcher = ClosingLayer::Launcher(output_id);
     for closing in &core.closing_windows {
         if closing.frame.layer == launcher && closing.frame.context_id == ctx.ctx_id {
             coverage = coverage.max(closing.track.opacity.value_at(now));
@@ -1391,6 +1406,7 @@ where
                 level,
                 animate: core.config.animations.enabled,
                 pointer,
+                wall,
                 now,
             };
             let previews = launcher_index.is_none()
@@ -1421,7 +1437,7 @@ where
                     .map(|w| w.render_rect),
                 previews.then(|| core.layout.output_working_area(output_id).unwrap_or(area)),
             );
-            core.dock.preview.arm(&core.loop_handle, output_id, now);
+            core.dock.preview.arm(&core.loop_handle, output_id, wall);
             if let Some(frame) = &core.dock.frame {
                 core.icons.sync(&frame.icons, &core.loop_handle);
             }
@@ -1439,7 +1455,7 @@ where
                     f64::from(ctx.output_phys_geo.size.w) / ctx.frac_scale,
                     f64::from(ctx.output_phys_geo.size.h) / ctx.frac_scale,
                 );
-                let frame = p.frame(now, ctx.bar_rect, output, ctx.frac_scale);
+                let frame = p.frame(wall, ctx.bar_rect, output, ctx.frac_scale);
                 any_anim_active |= frame.needs_redraw;
                 frame.island.map(|island| (&p.message, island))
             });
@@ -1992,6 +2008,7 @@ fn bar_style(rules: &RuleEngine, namespace: &str, is_layer: bool) -> Option<BarS
     let rule = rules.evaluate_layer(namespace);
     Some(BarStyle {
         launcher: false,
+        initial_alpha: 0.,
         center: None,
         is_layer,
         blur: rule.blur.unwrap_or(BlurMode::Live),
@@ -2008,6 +2025,7 @@ fn bar_style(rules: &RuleEngine, namespace: &str, is_layer: bool) -> Option<BarS
 struct BarStyle {
     center: Option<crate::protocols::layer::ControlCenter>,
     launcher: bool,
+    initial_alpha: f32,
     is_layer: bool,
     blur: BlurMode,
     radius: f64,
@@ -2069,8 +2087,10 @@ where
         surface: surface.clone(),
         output: ctx.output_id,
         opened: Some(ctx.now),
+        initial_alpha: style.initial_alpha,
         last_frame: None,
         effects: BarEffects {
+            header: None,
             fillets: None,
             blur: BlurMode::None,
             mask: None,
@@ -2082,10 +2102,10 @@ where
     visual.output = ctx.output_id;
     visual.target = target;
     let (mut rect, opacity) = if style.launcher {
-        (
-            target,
-            crate::state::launcher_opacity(&mut visual.opened, ctx.now, ctx.bar_open),
-        )
+        let remaining = 1. - visual.initial_alpha;
+        let duration = ctx.bar_open.mul_f64(f64::from(remaining));
+        let progress = crate::state::launcher_opacity(&mut visual.opened, ctx.now, duration);
+        (target, visual.initial_alpha + remaining * progress)
     } else {
         BarMotion::sample_open(
             &mut visual.opened,
@@ -2795,7 +2815,15 @@ where
     if header == 0 && !is_outgoing {
         vis.header = None;
     }
-    if is_fullscreen {
+    // During a transition keep the normal scaled surface tree until the
+    // final geometry and client buffer agree. Only then permit scanout.
+    if is_fullscreen
+        && !track_active
+        && win_geo_rect.is_none_or(|geo| {
+            (f64::from(geo.size.w) - local_rect.width).abs() <= 1.
+                && (f64::from(geo.size.h) - local_rect.height).abs() <= 1.
+        })
+    {
         let is_scanout_candidate = item.is_fullscreen_direct_scanout_candidate
             && !upper_layer_occludes_scanout
             && !*any_anim_active
@@ -2823,6 +2851,9 @@ where
             && let Some(root_el) = win_elems.iter().find(|e| e.id() == &root_id)
             && let Some(vis) = window_visuals.get_mut(win_id)
         {
+            vis.shadow_focus = None;
+            vis.closing_blur = None;
+            vis.anchored = None;
             vis.last_snapshot = capture_surface_snapshot(
                 renderer,
                 root_el,
@@ -2859,7 +2890,7 @@ where
         .unwrap_or(item.render_rect.height - f64::from(header))
         .max(1.0);
 
-    let needs_rescale = (local_rect.width - comm_w).abs() > 1.0 || (content_h - comm_h).abs() > 1.0;
+    let needs_rescale = local_rect.width != comm_w || content_h != comm_h;
     let eff_sx = if needs_rescale {
         (local_rect.width / comm_w).clamp(0.05, 4.0)
     } else {
@@ -2871,7 +2902,8 @@ where
         1.0
     };
 
-    let attached = win.top_anchor.is_some()
+    let attached = !is_fullscreen
+        && win.top_anchor.is_some()
         && !win.is_maximized
         && flush_with_bar(ctx.bar_rect, item.render_rect);
     if attached {
@@ -2886,7 +2918,7 @@ where
         vis.fillets = None;
     }
     let (corner_radius, scaled_radius, _) = window_radii(
-        if attached {
+        if attached || is_fullscreen {
             Some(0.)
         } else {
             dyn_rule.rounding
@@ -2954,12 +2986,13 @@ where
         .filter(|_| !attached && !win.is_overlay() && dyn_rule.blur != Some(BlurMode::None));
     let can_blur = !popup || mask.is_some();
 
-    let shadow = !attached && !win.is_overlay() && !dyn_rule.no_shadow;
+    let shadow = !is_fullscreen && !attached && !win.is_overlay() && !dyn_rule.no_shadow;
     if !is_outgoing && let Some(root_el) = root_el_opt {
         vis.popup_mask = mask.as_ref().map(|(m, _)| m.clone());
-        vis.popup_blur = (popup
+        vis.shadow_focus = shadow.then_some(item.is_focused);
+        vis.closing_blur = (!is_fullscreen
             && can_blur
-            && (!root_is_opaque || regions.is_some())
+            && (!root_is_opaque || regions.is_some() || header > 0)
             && blur_mode != BlurMode::None)
             .then_some(blur_mode);
         vis.anchored = win
@@ -2983,6 +3016,7 @@ where
 
     // 1. Hollow Oklab gradient border ring (`border.frag`).
     if item.placement != WindowPlacement::Tiled
+        && !is_fullscreen
         && !win.is_overlay()
         && !attached
         && ctx.snapped_border > 0.0
@@ -3127,7 +3161,7 @@ where
     }
 
     // 3. Dual-tier blur (`ext-background-effect-v1` regions OR Cached Xray / Live Dual Kawase).
-    if ctx.blur_cfg.enabled && can_blur {
+    if !is_fullscreen && ctx.blur_cfg.enabled && can_blur {
         let (win_phys_rect, corner_radius_phys) =
             glass_bounds(local_rect, scaled_radius, ctx.scale);
         if let Some(req_rects) = regions {
@@ -3561,10 +3595,33 @@ fn push_closing_windows<R>(
         let local_x = snapped.x - ctx.output_loc.x + if rail { 0. } else { ws_offset.0 };
         let local_y = snapped.y - ctx.output_loc.y + ws_offset.1;
         let sx = (rect.width / closing.snapshot.geo_size_logical.0.max(1.0)).clamp(0.05, 4.0);
-        let sy = (rect.height / closing.snapshot.geo_size_logical.1.max(1.0)).clamp(0.05, 4.0);
-
+        let local = LogicalRect::new(local_x, local_y, rect.width, rect.height);
+        let header = closing
+            .effects
+            .as_ref()
+            .and_then(|effects| effects.header.as_ref());
+        let height = if header.is_some() { HEADER_HEIGHT } else { 0 };
+        let sy = ((rect.height - f64::from(height)) / closing.snapshot.geo_size_logical.1.max(1.0))
+            .clamp(0.05, 4.0);
+        let frame = frame_geometry(
+            local,
+            height,
+            closing.snapshot.win_geo_offset,
+            (sx, sy),
+            ctx.scale,
+        );
+        if let Some(cache) = header
+            && let Ok(element) =
+                cache
+                    .buffer
+                    .header(renderer, frame.header, eff_alpha, closing.commit)
+        {
+            out.push(SooprRenderElement::from(element));
+        }
+        let inset = f64::from(height) / sy;
         let surf_x = local_x - f64::from(closing.snapshot.win_geo_offset.x) * sx;
-        let surf_y = local_y - f64::from(closing.snapshot.win_geo_offset.y) * sy;
+        let surf_y =
+            local_y + f64::from(height) - f64::from(closing.snapshot.win_geo_offset.y) * sy;
         let phys_geometry = Rectangle::<f64, Logical>::new(
             (surf_x, surf_y).into(),
             (
@@ -3581,7 +3638,10 @@ fn push_closing_windows<R>(
         );
 
         let uniforms = compute_clipped_surface_uniforms(
-            closing.snapshot.geo_size_logical,
+            (
+                closing.snapshot.geo_size_logical.0,
+                closing.snapshot.geo_size_logical.1 + inset,
+            ),
             (f64::from(buf_log.w), f64::from(buf_log.h)),
             closing.snapshot.src_logical,
             (
@@ -3590,7 +3650,7 @@ fn push_closing_windows<R>(
             ),
             (
                 f64::from(closing.snapshot.win_geo_offset.x),
-                f64::from(closing.snapshot.win_geo_offset.y),
+                f64::from(closing.snapshot.win_geo_offset.y) - inset,
             ),
             (0.0, 0.0),
             (sx, sy),
@@ -3609,14 +3669,11 @@ fn push_closing_windows<R>(
             program: sh.clipped_surface.clone(),
             uniforms,
         };
-        let local = LogicalRect::new(local_x, local_y, rect.width, rect.height);
-        if !attached {
+        if !attached && height == 0 {
             out.push(SooprRenderElement::from(snapshot));
-        } else if let Some(crop) = CropRenderElement::from_element(
-            snapshot,
-            ctx.scale,
-            glass_bounds(local, 0., ctx.scale).0,
-        ) {
+        } else if let Some(crop) =
+            CropRenderElement::from_element(snapshot, ctx.scale, frame.content)
+        {
             out.push(SooprRenderElement::from(crop));
         }
         if let Some(effects) = closing.effects.as_mut() {
@@ -3641,13 +3698,12 @@ fn push_closing_windows<R>(
                     ctx,
                     out,
                 );
-            } else if ctx.blur_cfg.enabled
-                && effects.blur != BlurMode::None
-                && let Some(mut info) = effects.mask.clone()
-            {
+            } else if ctx.blur_cfg.enabled && effects.blur != BlurMode::None {
                 let (bounds, radius_phys) = glass_bounds(local, radius, ctx.scale);
-                info.dst = phys_geometry;
-                let mask = (info, closing.commit);
+                let mask = effects.mask.clone().map(|mut info| {
+                    info.dst = phys_geometry;
+                    (info, closing.commit)
+                });
                 if effects.fillets.is_none()
                     && let Some(regions) = &effects.regions
                 {
@@ -3657,10 +3713,10 @@ fn push_closing_windows<R>(
                         (surf_x, surf_y).into(),
                         (sx, sy),
                         bounds,
-                        None,
+                        (height > 0).then_some(&frame),
                         radius_phys,
                         eff_alpha,
-                        Some(&mask),
+                        mask.as_ref(),
                         ctx,
                         out,
                     );
@@ -3671,7 +3727,7 @@ fn push_closing_windows<R>(
                         bounds,
                         radius_phys,
                         eff_alpha,
-                        MaskInput::surface(mask, effects.fillets.is_some()),
+                        mask.map(|mask| MaskInput::surface(mask, effects.fillets.is_some())),
                         ctx,
                         out,
                     );
@@ -4181,7 +4237,8 @@ impl CursorCache {
         }
     }
 
-    // Cache one maximal source per shape, never one texture per animation frame.
+    // The source is independent of the animation target (up to 1000 px).
+    // Cache the largest themed frame or a bounded 320px procedural fallback.
     fn large(&mut self, icon: CursorIcon, dark: bool) -> CursorBuffer {
         self.large
             .entry(icon)
@@ -4350,7 +4407,7 @@ fn cursor_geometry(
 pub(crate) fn cursor_size(size: Option<u32>) -> u32 {
     size.or_else(|| std::env::var("XCURSOR_SIZE").ok()?.parse().ok())
         .filter(|s| *s > 0)
-        .unwrap_or(24)
+        .unwrap_or(soopr_config::schema::DEFAULT_CURSOR_SIZE)
 }
 
 pub fn create_default_cursor_buffer(scale: f64, is_dark: bool) -> CursorBuffer {
@@ -4701,6 +4758,25 @@ mod tests {
 
     #[test]
     fn enlarged_cursor_maps_the_source_hotspot_once() {
+        for target in [450, 1000] {
+            let (size, hotspot) =
+                super::cursor_geometry((64, 64).into(), (32, 32).into(), target, 1.);
+            let output = smithay::utils::Rectangle::from_size((1920, 1080).into());
+            for x in [0, 1919] {
+                for y in [0, 1079] {
+                    let pointer = smithay::utils::Point::from((x, y));
+                    let rect =
+                        smithay::utils::Rectangle::new(pointer - hotspot, (size.w, size.h).into());
+                    assert_eq!(rect.loc + hotspot, pointer);
+                    assert!(
+                        rect.intersection(output)
+                            .is_some_and(|clip| clip.contains(pointer)
+                                && clip.size.w < size.w
+                                && clip.size.h < size.h)
+                    );
+                }
+            }
+        }
         let (size, hotspot) = super::cursor_geometry((96, 64).into(), (17, 9).into(), 300, 1.25);
         assert_eq!(size, (300, 200).into());
         assert_eq!(hotspot, (66, 35).into());

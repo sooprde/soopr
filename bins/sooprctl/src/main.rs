@@ -271,6 +271,7 @@ struct ConfigSetArgs {
     /// Dotted TOML key path (e.g., `general.gaps_in` or `decoration.blur.passes`).
     dotted_key: String,
     /// TOML literal value (e.g., `14.0`, `true`, `"live"`).
+    #[arg(allow_negative_numbers = true)]
     toml_value: String,
     /// Persist the change atomically to `soopr.toml` preserving comments.
     #[arg(long = "persist")]
@@ -1865,6 +1866,20 @@ mod tests {
         let after = Cli::try_parse_from(["sooprctl", "monitors", "--json"])?;
         assert!(after.json);
         assert!(matches!(after.command, Commands::Monitors));
+        Ok(())
+    }
+
+    #[test]
+    fn signed_settings_are_values_but_flags_are_not() -> Result<(), clap::Error> {
+        for key in ["input.accel_speed", "input.accel_speed_touchpad"] {
+            for value in ["-1", "-0.55", "-0.0", "0", "0.75", "1.0"] {
+                let cli = Cli::try_parse_from(["sooprctl", "set-config", key, value, "--persist"])?;
+                assert!(matches!(cli.command, Commands::SetConfig(args)
+                    if args.persist && args.toml_value == value));
+                Cli::try_parse_from(["sooprctl", "config", "set", key, value])?;
+            }
+            assert!(Cli::try_parse_from(["sooprctl", "set-config", key, "--bogus"]).is_err());
+        }
         Ok(())
     }
 

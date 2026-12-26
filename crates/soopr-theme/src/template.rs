@@ -534,8 +534,8 @@ mod tests {
         assert!(layout.contains("fail_color = $lock_fail"));
         assert!(layout.contains("Incorrect password"));
         for (preset, alpha, red) in [
-            ("catppuccin-mocha", "0.48", "f38ba8"),
-            ("catppuccin-latte", "0.62", "d20f39"),
+            ("catppuccin-mocha", "0.55", "f38ba8"),
+            ("catppuccin-latte", "0.55", "d20f39"),
         ] {
             let mut palette = SemanticPalette::load_preset(preset, &[], PolarityPolicy::Auto)?;
             palette.colors.status_error = RgbColor::new(12, 225, 120);
@@ -577,10 +577,10 @@ mod tests {
     #[test]
     fn surfaces_follow_style_polarity_and_override() -> Result<(), ThemeError> {
         for (preset, glass, frost, card, border) in [
-            ("dark", "0.48", "0.74", "0.08", "0.16"),
-            ("light", "0.62", "0.8", "0.45", "0.72"),
-            ("catppuccin-mocha", "0.48", "0.74", "0.08", "0.16"),
-            ("catppuccin-latte", "0.62", "0.8", "0.45", "0.72"),
+            ("dark", "0.55", "0.74", "0.08", "0.16"),
+            ("light", "0.55", "0.8", "0.45", "0.72"),
+            ("catppuccin-mocha", "0.55", "0.74", "0.08", "0.16"),
+            ("catppuccin-latte", "0.55", "0.8", "0.45", "0.72"),
         ] {
             let mut palette = SemanticPalette::load_preset(preset, &[], PolarityPolicy::Auto)?;
             assert_eq!(palette.glass.cc_bg_alpha.to_string(), glass);

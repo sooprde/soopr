@@ -165,6 +165,7 @@ pub enum BindAction {
     ToggleSticky,
     ToggleAlwaysOnTop,
     ToggleFloating,
+    FocusNext,
     Focus(Direction),
     Swap(Direction),
     Resize { dx: f64, dy: f64 },
@@ -205,6 +206,7 @@ impl<'de> Deserialize<'de> for BindAction {
         match raw {
             RawBindAction::Simple(s) => match s.trim().to_ascii_lowercase().as_str() {
                 "spawn_terminal" => Ok(Self::SpawnDefaultTerminal),
+                "focus_next" => Ok(Self::FocusNext),
                 "close_active" | "killactive" => Ok(Self::CloseActive),
                 "toggle_fullscreen" | "fullscreen" => Ok(Self::ToggleFullscreen),
                 "toggle_sticky" => Ok(Self::ToggleSticky),
@@ -571,6 +573,12 @@ pub fn default_keybinds() -> Vec<KeybindConfigEntry> {
     let sup_shift = || vec![String::from("SUPER"), String::from("SHIFT")];
 
     let mut binds = vec![
+        KeybindConfigEntry {
+            mods: vec!["ALT".into()],
+            key: "Tab".into(),
+            action: BindAction::FocusNext,
+            submap: default_submap_name(),
+        },
         KeybindConfigEntry {
             mods: sup(),
             key: String::from("Return"),

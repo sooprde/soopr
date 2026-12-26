@@ -27,8 +27,8 @@ use smithay::{
         Seat, SeatHandler, SeatState,
         dnd::{DndFocus, Source},
         keyboard::{
-            FilterResult, KeyboardTarget, Keysym, KeysymHandle, LedState, ModifiersState,
-            keysyms as xkb,
+            FilterResult, KeyboardSource, KeyboardTarget, Keysym, KeysymHandle, LedState,
+            ModifiersState, keysyms as xkb,
         },
         pointer::{
             AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
@@ -516,6 +516,7 @@ impl SeatHandler for State {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&Self::KeyboardFocus>) {
+        self.cancel_media_repeat();
         let dh = &self.core.display_handle;
         let client = focused
             .and_then(WaylandFocus::wl_surface)
@@ -625,7 +626,7 @@ pub fn clamp_point_to_monitors(
 
 #[derive(Debug)]
 enum InterceptedKeyAction {
-    Bind(BindAction, bool),
+    Bind(BindAction),
     VtSwitch(i32),
     Hardware(&'static [&'static str]),
 }
@@ -719,6 +720,7 @@ fn scaled_axis_delta(
     source: AxisSource,
     amount: Option<f64>,
     v120: Option<f64>,
+    remainder: &mut f64,
 ) -> (f64, Option<i32>) {
     let factor = if source == AxisSource::Finger {
         input.scroll_factor_touchpad
@@ -726,22 +728,28 @@ fn scaled_axis_delta(
         input.scroll_factor
     };
     let (delta, units) = axis_delta(source, amount, v120);
-    (
-        delta * factor,
-        units
-            .map(|v| (f64::from(v) * factor).round() as i32)
-            .filter(|v| *v != 0),
-    )
+    // v120 and axis describe the same movement. Carry fractional wheel units
+    // instead of intermittently sending axis-only frames for fine detents.
+    if let Some(units) = units {
+        let scaled = f64::from(units) * factor + *remainder;
+        let whole = scaled.round() as i32;
+        *remainder = scaled - f64::from(whole);
+        return (f64::from(whole) / 8., (whole != 0).then_some(whole));
+    }
+    (delta * factor, None)
 }
 
 fn axis_delta(source: AxisSource, amount: Option<f64>, v120: Option<f64>) -> (f64, Option<i32>) {
     // A wheel can report both representations of the same motion.
-    if source == AxisSource::Wheel
-        && let Some(units) = v120.map(|v| v.round() as i32).filter(|v| *v != 0)
+    if matches!(source, AxisSource::Wheel | AxisSource::WheelTilt)
+        && let Some(units) = v120
+            .filter(|v| v.is_finite())
+            .map(|v| v.round() as i32)
+            .filter(|v| *v != 0)
     {
         return (f64::from(units) * 15.0 / 120.0, Some(units));
     }
-    let delta = amount.unwrap_or_default();
+    let delta = amount.filter(|v| v.is_finite()).unwrap_or_default();
     match source {
         AxisSource::Finger | AxisSource::Continuous => (delta * 0.75, None),
         // Legacy wheels sometimes provide a raw angle without high-resolution units.
@@ -924,22 +932,79 @@ impl State {
         }
     }
 
-    /// Releases any currently depressed keys on the seat when host window focus or VT session is lost.
-    pub fn release_all_pressed_keys(&mut self) {
+    // wl_keyboard v4–9 clients run their own repeat timer. Advertise rate
+    // zero before forwarding a shortcut, and restore the current settings
+    // after release (or before a new text key if the modifier went up first).
+    pub(crate) fn publish_keyboard_repeat(&self) {
+        let input = &self.core.config.input;
+        let rate = if self.core.shortcut_keys.is_empty() {
+            input.repeat_rate_hz
+        } else {
+            0
+        };
+        self.core
+            .keyboard
+            .change_repeat_info(rate, input.repeat_delay_ms);
+    }
+
+    fn begin_client_key(&mut self, key: Keycode, mods: &ModifiersState, sym: Keysym) {
+        if sym.is_modifier_key() {
+            return;
+        }
+        let shortcut = (mods.ctrl || mods.logo || mods.alt)
+            && !mods.iso_level3_shift
+            && !mods.iso_level5_shift;
+        let repeating = self.core.shortcut_keys.is_empty();
+        if shortcut {
+            self.core.shortcut_keys.push(key);
+        } else {
+            self.core.shortcut_keys.clear();
+        }
+        if repeating != self.core.shortcut_keys.is_empty() {
+            self.publish_keyboard_repeat();
+        }
+    }
+
+    fn end_client_key(&mut self, key: Keycode) {
+        if !self.core.shortcut_keys.is_empty() {
+            self.core.shortcut_keys.retain(|k| *k != key);
+            if self.core.shortcut_keys.is_empty() {
+                self.publish_keyboard_repeat();
+            }
+        }
+    }
+
+    fn release_keyboard_source(&mut self, source: KeyboardSource) {
         self.cancel_media_repeat();
         let keyboard = self.core.keyboard.clone();
-        for keycode in keyboard.pressed_keys() {
-            let serial = SERIAL_COUNTER.next_serial();
-            keyboard.input(
+        // Only the last holder changes seat state. Avoid release bindings
+        // during teardown and never send an orphaned intercepted release.
+        for key in keyboard.pressed_keys() {
+            keyboard.input_from_source(
+                source,
                 self,
-                keycode,
+                key,
                 KeyState::Released,
-                serial,
+                SERIAL_COUNTER.next_serial(),
                 InputTime::now(),
-                |_, _, _| FilterResult::Forward::<()>,
+                |state, _, _| {
+                    state.end_client_key(key);
+                    if state.core.suppressed_keys.contains(&key) {
+                        state.core.suppressed_keys.retain(|k| *k != key);
+                        FilterResult::Intercept(())
+                    } else {
+                        FilterResult::Forward
+                    }
+                },
             );
         }
-        self.core.suppressed_keys.clear();
+    }
+
+    pub fn release_all_pressed_keys(&mut self) {
+        for (_, source) in std::mem::take(&mut self.core.keyboard_sources) {
+            self.release_keyboard_source(source);
+        }
+        self.release_keyboard_source(KeyboardSource::MAIN);
     }
 
     fn on_device_added<B: InputBackend>(&mut self, device: B::Device) {
@@ -952,8 +1017,10 @@ impl State {
     }
 
     fn on_device_removed<B: InputBackend>(&mut self, device: B::Device) {
-        if device.has_capability(DeviceCapability::Keyboard) {
-            self.cancel_media_repeat();
+        if device.has_capability(DeviceCapability::Keyboard)
+            && let Some(source) = self.core.keyboard_sources.remove(&device.id())
+        {
+            self.release_keyboard_source(source);
         }
         if device.has_capability(DeviceCapability::TabletTool) {
             let tablet_seat = self.core.seat.tablet_seat();
@@ -969,7 +1036,13 @@ impl State {
         evt: B::KeyboardKeyEvent,
         allow_vt_switch: bool,
     ) {
-        self.handle_key(
+        let source = *self
+            .core
+            .keyboard_sources
+            .entry(evt.device().id())
+            .or_insert_with(KeyboardSource::new_auxiliary);
+        self.handle_source_key(
+            source,
             evt.key_code(),
             evt.state(),
             Event::time(&evt),
@@ -977,8 +1050,14 @@ impl State {
         );
     }
 
-    pub(crate) fn handle_key(
+    #[cfg(test)]
+    pub(crate) fn handle_key(&mut self, key: Keycode, edge: KeyState, time: InputTime, tty: bool) {
+        self.handle_source_key(KeyboardSource::MAIN, key, edge, time, tty);
+    }
+
+    fn handle_source_key(
         &mut self,
+        source: KeyboardSource,
         keycode: Keycode,
         key_state: KeyState,
         time: InputTime,
@@ -986,25 +1065,24 @@ impl State {
     ) {
         let serial = SERIAL_COUNTER.next_serial();
         let keyboard = self.core.keyboard.clone();
-        if let Some((held, _)) = self.core.media_repeat {
-            if key_state == KeyState::Pressed && held == keycode {
-                // Nested backends may also supply their own auto-repeat.
-                return;
-            }
-            if key_state == KeyState::Pressed || held == keycode {
-                self.cancel_media_repeat();
-            }
-        }
         let is_tty = allow_vt_switch && matches!(self.backend, Backend::Tty(_));
 
+        // Smithay filters duplicate downs and unmatched releases across
+        // sources before invoking this callback or updating XKB twice.
         let matched_action: Option<InterceptedKeyAction> = keyboard
-            .input(
+            .input_from_source(
+                source,
                 self,
                 keycode,
                 key_state,
                 serial,
                 time,
                 |state, modifiers, handle| {
+                    if let Some((held, _)) = state.core.media_repeat
+                        && (key_state == KeyState::Pressed || held == keycode)
+                    {
+                        state.cancel_media_repeat();
+                    }
                     let modified_sym = handle.modified_sym();
                     let raw_sym = handle.raw_syms().first().copied().unwrap_or(modified_sym);
                     // Evdev raw code is `xkb_keycode - 8`.
@@ -1021,17 +1099,13 @@ impl State {
 
                     match key_state {
                         KeyState::Pressed => {
-                            let is_repeat = state.core.suppressed_keys.contains(&keycode);
-
                             if state.core.greeter.is_some() {
                                 let Some(action) =
                                     greeter_key(is_tty, modifiers, modified_sym, raw_sym)
                                 else {
                                     return FilterResult::Forward;
                                 };
-                                if !is_repeat {
-                                    state.core.suppressed_keys.push(keycode);
-                                }
+                                state.core.suppressed_keys.push(keycode);
                                 return FilterResult::Intercept(Some(action));
                             }
 
@@ -1039,9 +1113,7 @@ impl State {
                                 && !state.is_session_locked()
                                 && (state.dismiss_menu() || state.fade_preview())
                             {
-                                if !is_repeat {
-                                    state.core.suppressed_keys.push(keycode);
-                                }
+                                state.core.suppressed_keys.push(keycode);
                                 return FilterResult::Intercept(None);
                             }
                             // M3b escape hatch: always reaches the compositor while a client
@@ -1051,9 +1123,7 @@ impl State {
                                     || is_input_grab_escape_hatch(modifiers, raw_sym))
                             {
                                 state.release_input_grabs();
-                                if !is_repeat {
-                                    state.core.suppressed_keys.push(keycode);
-                                }
+                                state.core.suppressed_keys.push(keycode);
                                 return FilterResult::Intercept(None);
                             }
 
@@ -1063,9 +1133,7 @@ impl State {
                                 && let Some(vt_num) =
                                     extract_vt_switch_target(modifiers, modified_sym, raw_sym)
                             {
-                                if !is_repeat {
-                                    state.core.suppressed_keys.push(keycode);
-                                }
+                                state.core.suppressed_keys.push(keycode);
                                 return FilterResult::Intercept(Some(
                                     InterceptedKeyAction::VtSwitch(vt_num),
                                 ));
@@ -1073,6 +1141,7 @@ impl State {
 
                             // `keyboard-shortcuts-inhibit-v1`: focused client gets every key.
                             if state.compositor_shortcuts_inhibited() {
+                                state.begin_client_key(keycode, modifiers, modified_sym);
                                 return FilterResult::Forward;
                             }
                             let query = KeyLookupQuery {
@@ -1082,33 +1151,34 @@ impl State {
                                 raw_keysym: raw_sym.raw(),
                                 raw_keycode: raw_evdev,
                                 on_release: false,
-                                is_repeat,
+                                is_repeat: false,
                                 session_locked: state.is_session_locked(),
                             };
 
                             if let Some(maybe_act) = press_binding(&state.core.keymap, query) {
-                                if !is_repeat {
-                                    state.core.suppressed_keys.push(keycode);
-                                    if maybe_act.as_ref().is_some_and(media_step)
-                                        && let Some(Some(action)) = press_binding(
-                                            &state.core.keymap,
-                                            KeyLookupQuery {
-                                                is_repeat: true,
-                                                ..query
-                                            },
-                                        )
-                                    {
-                                        state.start_media_repeat(keycode, action);
-                                    }
+                                state.core.suppressed_keys.push(keycode);
+                                if !modifiers.ctrl
+                                    && !modifiers.alt
+                                    && !modifiers.logo
+                                    && maybe_act.as_ref().is_some_and(media_step)
+                                    && let Some(Some(action)) = press_binding(
+                                        &state.core.keymap,
+                                        KeyLookupQuery {
+                                            is_repeat: true,
+                                            ..query
+                                        },
+                                    )
+                                {
+                                    state.start_media_repeat(keycode, action);
                                 }
-                                FilterResult::Intercept(
-                                    maybe_act.map(|a| InterceptedKeyAction::Bind(a, is_repeat)),
-                                )
+                                FilterResult::Intercept(maybe_act.map(InterceptedKeyAction::Bind))
                             } else {
+                                state.begin_client_key(keycode, modifiers, modified_sym);
                                 FilterResult::Forward
                             }
                         }
                         KeyState::Released => {
+                            state.end_client_key(keycode);
                             let was_suppressed = state.core.suppressed_keys.contains(&keycode);
                             if was_suppressed {
                                 state.core.suppressed_keys.retain(|&k| k != keycode);
@@ -1136,9 +1206,7 @@ impl State {
                             };
 
                             if let Some(maybe_act) = state.core.keymap.match_key(query) {
-                                FilterResult::Intercept(
-                                    maybe_act.map(|a| InterceptedKeyAction::Bind(a, false)),
-                                )
+                                FilterResult::Intercept(maybe_act.map(InterceptedKeyAction::Bind))
                             } else if was_suppressed {
                                 FilterResult::Intercept(None)
                             } else {
@@ -1163,9 +1231,7 @@ impl State {
                     }
                 }
             }
-            Some(InterceptedKeyAction::Bind(action, is_repeat)) => {
-                self.execute_key_action(action, is_repeat)
-            }
+            Some(InterceptedKeyAction::Bind(action)) => self.execute_bind_action(action),
             Some(InterceptedKeyAction::VtSwitch(vt_num)) => {
                 if let Backend::Tty(ref mut tty) = self.backend {
                     tty.switch_vt(vt_num);
@@ -1219,6 +1285,31 @@ impl State {
             BindAction::ToggleFloating => {
                 if let Some(id) = self.core.focused_window {
                     self.toggle_window_floating(id);
+                }
+            }
+            BindAction::FocusNext => {
+                let Some(ws) = self
+                    .core
+                    .active_workspace_id()
+                    .and_then(|id| self.core.layout.workspaces.get(id))
+                else {
+                    return;
+                };
+                // Insertion order stays stable when floating windows are raised.
+                let start = ws
+                    .focused_window
+                    .and_then(|id| ws.elements.get_index_of(&id))
+                    .map_or(0, |i| i + 1);
+                let next = ws
+                    .elements
+                    .keys()
+                    .copied()
+                    .cycle()
+                    .skip(start)
+                    .take(ws.elements.len())
+                    .find(|&id| Some(id) != ws.focused_window && self.core.is_workspace_window(id));
+                if let Some(id) = next {
+                    let _ = self.activate_workspace_window(id);
                 }
             }
             BindAction::Focus(dir) => {
@@ -1310,6 +1401,10 @@ impl State {
     /// masked by `calloop::Signals` on the parent thread.
     pub(crate) fn apply_session_env(&self, cmd: &mut Command) {
         cmd.env("WAYLAND_DISPLAY", &self.core.wayland_socket_name)
+            .env(
+                "XCURSOR_SIZE",
+                crate::render::cursor_size(self.core.config.theme.cursor_size).to_string(),
+            )
             .env(SOOPR_SOCKET_ENV, &self.core.ipc.socket_path)
             .stdin(Stdio::null());
         if let Some(home) = user_home_dir() {
@@ -2609,12 +2704,20 @@ impl State {
         let mut frame = AxisFrame::new(evt.time()).source(source);
         for axis in [Axis::Horizontal, Axis::Vertical] {
             let amount = evt.amount(axis);
+            let v120 = evt.amount_v120(axis);
             let (value, units) = scaled_axis_delta(
                 &self.core.config.input,
                 source,
                 amount,
-                evt.amount_v120(axis),
+                v120,
+                match axis {
+                    Axis::Horizontal => &mut self.core.wheel_remainder.0,
+                    Axis::Vertical => &mut self.core.wheel_remainder.1,
+                },
             );
+            if amount.is_some() || v120.is_some() {
+                tracing::debug!(target: "sooprwm::scroll", ?source, ?axis, ?amount, ?v120, value, ?units, direction = ?evt.relative_direction(axis), "pointer axis");
+            }
             if value != 0.0 {
                 frame = frame
                     .relative_direction(axis, evt.relative_direction(axis))
@@ -2622,11 +2725,16 @@ impl State {
                 if let Some(units) = units {
                     frame = frame.v120(axis, units);
                 }
-            } else if source == AxisSource::Finger && amount == Some(0.0) {
+            } else if matches!(source, AxisSource::Finger | AxisSource::Continuous)
+                && amount == Some(0.0)
+            {
                 frame = frame.stop(axis);
             }
         }
 
+        if frame.axis == (0., 0.) && frame.stop == (false, false) {
+            return;
+        }
         let pointer = self.core.pointer.clone();
         let pos = pointer.current_location();
         if !self.is_session_locked()
@@ -3011,6 +3119,9 @@ impl VirtualKeyboardHandler for State {
                     self.on_keyboard_key_internal::<VirtualKeyboardBackend>(event, false);
                 }
             }
+            InputEvent::DeviceRemoved { device } => {
+                self.on_device_removed::<VirtualKeyboardBackend>(device)
+            }
             InputEvent::Special(VirtualKeyboardSpecialEvent::Modifiers {
                 mods_depressed,
                 mods_latched,
@@ -3060,6 +3171,54 @@ pub(crate) fn user_home_dir() -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shortcut_sources_disconnect_and_layout_modifiers() -> Result<(), String> {
+        use super::{InputTime, KeyState, KeyboardSource, Keycode, Keysym, ModifiersState, State};
+        let (_, _, mut state) = State::new_headless_for_test()?;
+        let key = Keycode::new(55);
+        let first = KeyboardSource::new_auxiliary();
+        let second = KeyboardSource::new_auxiliary();
+        for source in [first, second] {
+            for code in [Keycode::new(37), key, key] {
+                state.handle_source_key(source, code, KeyState::Pressed, InputTime::now(), true);
+            }
+        }
+        state.release_keyboard_source(first);
+        assert_eq!(state.core.shortcut_keys, [key]);
+        assert!(state.core.keyboard.modifier_state().ctrl);
+        state.release_keyboard_source(second);
+        assert!(state.core.keyboard.pressed_keys().is_empty());
+        assert!(state.core.shortcut_keys.is_empty());
+        assert!(!state.core.keyboard.modifier_state().ctrl);
+        state.handle_source_key(
+            KeyboardSource::new_auxiliary(),
+            key,
+            KeyState::Pressed,
+            InputTime::now(),
+            true,
+        );
+        assert!(state.core.keyboard.pressed_keys().contains(&key));
+        for mods in [
+            ModifiersState {
+                shift: true,
+                ..Default::default()
+            },
+            ModifiersState {
+                alt: true,
+                iso_level3_shift: true,
+                ..Default::default()
+            },
+            ModifiersState {
+                iso_level5_shift: true,
+                ..Default::default()
+            },
+        ] {
+            state.begin_client_key(key, &mods, Keysym::a);
+            assert!(state.core.shortcut_keys.is_empty());
+        }
+        Ok(())
+    }
+
     #[test]
     fn brightness_repeat_cancels_on_other_press_and_seat_reset()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3296,6 +3455,31 @@ mod tests {
     use super::{clamp_point_to_monitors, extract_vt_switch_target};
 
     #[test]
+    fn fine_wheel_preserves_distance_across_reversals() {
+        let input = soopr_config::InputConfig {
+            scroll_factor: 0.25,
+            ..Default::default()
+        };
+        let mut remainder = 0.;
+        for sign in [1., -1., 1.] {
+            let mut total = 0.;
+            for _ in 0..120 {
+                let (value, units) = super::scaled_axis_delta(
+                    &input,
+                    super::AxisSource::Wheel,
+                    Some(sign),
+                    Some(sign),
+                    &mut remainder,
+                );
+                assert!(value * sign >= 0.);
+                assert_eq!(value * 8., f64::from(units.unwrap_or_default()));
+                total += value;
+            }
+            assert_eq!(total, sign * 3.75);
+        }
+    }
+
+    #[test]
     fn wheel_axis_uses_one_delta_per_detent() {
         use super::{AxisSource, axis_delta, scaled_axis_delta};
         let input = soopr_config::InputConfig {
@@ -3304,11 +3488,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            scaled_axis_delta(&input, AxisSource::Wheel, None, Some(-120.)),
+            scaled_axis_delta(&input, AxisSource::Wheel, None, Some(-120.), &mut 0.),
             (-7.5, Some(-60))
         );
         assert_eq!(
-            scaled_axis_delta(&input, AxisSource::Finger, Some(4.), None),
+            scaled_axis_delta(&input, AxisSource::Finger, Some(4.), None, &mut 0.),
             (6., None)
         );
         assert_eq!(

@@ -196,7 +196,7 @@ pub struct WorkspaceConfig {
 impl Default for WorkspaceConfig {
     fn default() -> Self {
         Self {
-            default_mode: "tiling".into(),
+            default_mode: "floating".into(),
         }
     }
 }
@@ -384,6 +384,7 @@ impl Default for AnimationTrackConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnimationsConfig {
+    pub duration_scale: f64,
     pub enabled: bool,
     pub curves: BTreeMap<String, [f64; 4]>,
     pub window_open: AnimationTrackConfig,
@@ -404,6 +405,7 @@ impl Default for AnimationsConfig {
         Self {
             enabled: true,
             curves,
+            duration_scale: 1.,
             window_open: AnimationTrackConfig {
                 curve: String::from("overshoot"),
                 duration_ms: 220,
@@ -459,15 +461,18 @@ pub struct InputConfig {
     pub accel_profile: String,
 }
 
+pub const DEFAULT_CURSOR_SIZE: u32 = 34;
+pub const MAX_SHAKE_SIZE: u32 = 1000;
+
 fn deserialize_shake_size<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    Ok(i64::deserialize(d)?.clamp(96, 320) as u32)
+    Ok(i64::deserialize(d)?.clamp(96, i64::from(MAX_SHAKE_SIZE)) as u32)
 }
 
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
             shake_cursor: true,
-            shake_cursor_max_size: 300,
+            shake_cursor_max_size: 450,
             numlock_by_default: true,
             kb_layout: String::from("us"),
             kb_variant: String::new(),
@@ -605,7 +610,7 @@ impl Default for ThemeConfig {
             bar_polarity: BarPolarityPolicy::Theme,
             surface_style: String::from("glass"),
             glass_opacity: None,
-            cursor_size: None,
+            cursor_size: Some(DEFAULT_CURSOR_SIZE),
         }
     }
 }
@@ -1384,8 +1389,8 @@ impl SooprConfig {
         self.floating.snap_edge_threshold_px = self.floating.snap_edge_threshold_px.min(256);
         self.night_light.temperature_k = self.night_light.temperature_k.clamp(2500, 6500);
         self.workspace.default_mode = match self.workspace.default_mode.trim() {
-            "floating" => "floating",
-            _ => "tiling",
+            "tiling" => "tiling",
+            _ => "floating",
         }
         .into();
         self.theme.surface_style = match self
@@ -1540,7 +1545,8 @@ impl SooprConfig {
             }
             .into();
         }
-        self.input.shake_cursor_max_size = self.input.shake_cursor_max_size.clamp(96, 320);
+        self.input.shake_cursor_max_size =
+            self.input.shake_cursor_max_size.clamp(96, MAX_SHAKE_SIZE);
         self.input.repeat_delay_ms = self.input.repeat_delay_ms.clamp(50, 5_000);
         self.input.repeat_rate_hz = self.input.repeat_rate_hz.clamp(1, 200);
         for output in &mut self.output {
@@ -1833,6 +1839,12 @@ fn validate_soopr_config(
         .first()
         .cloned()
         .unwrap_or_else(|| PathBuf::from("soopr.toml"));
+    if ![0.25, 0.5, 1., 1.5, 2., 4., 8.].contains(&cfg.animations.duration_scale) {
+        return Err(ConfigError::TomlSchema {
+            path: diag_path,
+            message: "animations.duration_scale must be 0.25, 0.5, 1, 1.5, 2, 4 or 8".into(),
+        });
+    }
     if !(128..=131072).contains(&cfg.swap.zram_size_mb)
         || !(1..=90).contains(&cfg.swap.zswap_max_pool_percent)
         || !(128..=262144).contains(&cfg.swap.swapfile_size_mb)
@@ -2167,8 +2179,8 @@ mod sanitize_tests {
     #[test]
     fn workspace_modes_and_tiers_are_bounded() -> Result<(), toml::de::Error> {
         for (raw, expected) in [
-            ("", "tiling"),
-            ("grid", "tiling"),
+            ("", "floating"),
+            ("grid", "floating"),
             (" floating ", "floating"),
             ("tiling", "tiling"),
         ] {
@@ -2177,7 +2189,7 @@ mod sanitize_tests {
             cfg.sanitize();
             assert_eq!(cfg.workspace.default_mode, expected);
         }
-        assert_eq!(SooprConfig::default().workspace.default_mode, "tiling");
+        assert_eq!(SooprConfig::default().workspace.default_mode, "floating");
         let rule: WindowRuleConfigEntry = toml::from_str("tier = 'workspace'")?;
         assert_eq!(rule.tier, Some(super::WindowTier::Workspace));
         assert_eq!(WindowRuleConfigEntry::default().tier, None);
@@ -2260,9 +2272,16 @@ scroll_factor=inf",
             let cfg: SooprConfig = toml::from_str(source)?;
             assert_eq!(cfg.appearance.bar_position, BarPosition::Top);
             assert!(cfg.input.shake_cursor);
-            assert_eq!(cfg.input.shake_cursor_max_size, 300);
+            assert_eq!(cfg.input.shake_cursor_max_size, 450);
         }
-        for (raw, size) in [(-1, 96), (240, 240), (999, 320)] {
+        for (raw, size) in [
+            (-1, 96),
+            (240, 240),
+            (300, 300),
+            (450, 450),
+            (1000, 1000),
+            (1001, 1000),
+        ] {
             let cfg: SooprConfig = toml::from_str(&format!(
                 r#"[appearance]
 bar_position = "left"

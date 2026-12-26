@@ -1,5 +1,5 @@
 /* Default soopr minimalist Waybar stylesheet — imports adaptive bar tokens from sooprtheme */
-@define-color bar_bg rgba(17, 17, 27, 0.48);
+@define-color bar_bg rgba(17, 17, 27, 0.55);
 @define-color bar_fg #f5f6fa;
 @define-color bar_fg_dim rgba(245, 246, 250, 0.68);
 @define-color bar_hover rgba(245, 246, 250, 0.12);

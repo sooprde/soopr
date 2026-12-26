@@ -1280,6 +1280,27 @@ impl State {
                     self.core.ipc.mark_workspaces_dirty();
                     self.notify_window_capture_damage(win_id);
                     self.sync_layout_and_focus();
+
+                    // A floating client can acknowledge our suggestion yet
+                    // commit its restored size instead. The animation would
+                    // then permanently fit that larger geometry into the frame.
+                    // Reconcile once on map, after any SSD/layout configure.
+                    if tier == WindowTier::Workspace
+                        && assigned_mode == WindowMode::Floating
+                        && let Some(size) = acked_size
+                        && crate::render::window_geometry_rect(toplevel.wl_surface()).is_some_and(
+                            |g| g.size.w.abs_diff(size.w) > 1 || g.size.h.abs_diff(size.h) > 1,
+                        )
+                        && compositor::with_states(toplevel.wl_surface(), |states| {
+                            states
+                                .data_map
+                                .get::<XdgToplevelSurfaceData>()
+                                .and_then(|role| role.lock().ok())
+                                .is_some_and(|role| role.pending_configures().is_empty())
+                        })
+                    {
+                        toplevel.send_configure();
+                    }
                 } else if self.core.minimized.contains_key(&win_id) {
                     self.core.ipc.pending.minimized_dirty |= relationship_changed;
                 } else if relationship_changed || frame_changed {
@@ -1587,7 +1608,7 @@ impl State {
         }
 
         self.core.clock.sync_live();
-        let now = self.core.clock.now();
+        let now = self.core.clock.animation_now();
         let anims_cfg = &self.core.config.animations;
         let anims_enabled = anims_cfg.enabled;
         let open_dur = Duration::from_millis(u64::from(anims_cfg.window_open.duration_ms));
@@ -1681,9 +1702,8 @@ impl State {
                 self.resolve_window_target_visuals(item.window, effective_focused);
 
             let mut geo_changed = false;
-            let Some((prev_mode, is_resizing, is_dragging)) =
+            let Some((is_resizing, is_dragging)) =
                 self.core.windows.get_mut(item.window).map(|win| {
-                    let prev_mode = win.mode;
                     let next_mode = WindowMode::from(item.placement);
                     if win.render_rect != item.render_rect || win.mode != next_mode {
                         geo_changed = true;
@@ -1711,7 +1731,7 @@ impl State {
                     if win.toplevel.is_initial_configure_sent() {
                         win.send_window_configure(item.placement);
                     }
-                    (prev_mode, is_resizing, is_dragging)
+                    (is_resizing, is_dragging)
                 })
             else {
                 continue;
@@ -1719,10 +1739,9 @@ impl State {
 
             let next_mode = WindowMode::from(item.placement);
             let is_fullscreen = matches!(next_mode, WindowMode::Fullscreen { .. });
-            let was_fullscreen = matches!(prev_mode, WindowMode::Fullscreen { .. });
 
             if let Some(track) = self.core.anim_tracks.get_mut(item.window) {
-                if !anims_enabled || is_fullscreen || was_fullscreen {
+                if !anims_enabled {
                     track.snap_all(item.render_rect, target_opacity, border_start, border_end);
                 } else {
                     // An unchanged configure must not restart a drop-in or replace
@@ -1857,7 +1876,7 @@ impl State {
         (target_opacity, border_start, border_end)
     }
 
-    fn cleanup_window_visuals_and_spawn_closing(
+    pub(crate) fn cleanup_window_visuals_and_spawn_closing(
         &mut self,
         win_id: WindowId,
         was_mapped: bool,
@@ -1865,11 +1884,16 @@ impl State {
         last_mode: WindowMode,
         last_ws: Option<WorkspaceId>,
     ) {
-        let regions = self.core.blur_regions.remove(win_id);
+        let minimizing = self.core.minimized.contains_key(&win_id);
+        let regions = if minimizing {
+            self.core.blur_regions.get(win_id).cloned()
+        } else {
+            self.core.blur_regions.remove(win_id)
+        };
         let removed_track = self.core.anim_tracks.remove(win_id);
         let removed_visual = self.core.window_visuals.remove(win_id);
 
-        if !was_mapped || matches!(last_mode, WindowMode::Fullscreen { .. }) {
+        if !was_mapped || (!minimizing && matches!(last_mode, WindowMode::Fullscreen { .. })) {
             return;
         }
         let anims = &self.core.config.animations;
@@ -1886,7 +1910,7 @@ impl State {
         };
 
         self.core.clock.sync_live();
-        let now = self.core.clock.now();
+        let now = self.core.clock.animation_now();
         let start_rect = removed_track.map_or(last_rect, |t| t.rect.value_at(now));
         let start_opacity = removed_track.map_or(1.0, |t| t.opacity.value_at(now));
         if start_rect.width < 1.0 || start_rect.height < 1.0 || start_opacity <= 0.001 {
@@ -1903,8 +1927,11 @@ impl State {
                 },
                 BarMotion::Retract.track(start_rect, bar.compact, start_opacity, now, close_dur),
                 Some(BarEffects {
+                    header: None,
                     fillets: vis.fillets,
-                    blur: vis.popup_blur.unwrap_or(soopr_core::rules::BlurMode::None),
+                    blur: vis
+                        .closing_blur
+                        .unwrap_or(soopr_core::rules::BlurMode::None),
                     regions: if bar.overlay { None } else { regions },
                     mask: vis.popup_mask,
                     shadow: bar.shadow.then_some((vis.shadow, bar.focused)),
@@ -1918,18 +1945,21 @@ impl State {
             (
                 ClosingLayer::Workspace(ws),
                 ClosingAnimTrack::new(start_rect, start_opacity, now, close_dur, curve, style),
-                vis.popup_blur.map(|blur| BarEffects {
+                Some(BarEffects {
+                    header: vis.header,
                     fillets: None,
-                    blur,
+                    blur: vis
+                        .closing_blur
+                        .unwrap_or(soopr_core::rules::BlurMode::None),
                     regions,
                     mask: vis.popup_mask,
-                    shadow: None,
+                    shadow: vis.shadow_focus.map(|focused| (vis.shadow, focused)),
                     blur_ids: vis.blur_ids,
                 }),
             )
         };
         self.core
-            .enqueue_close(layer, ctx_id, snapshot, track, effects);
+            .enqueue_close(Some(win_id), layer, ctx_id, snapshot, track, effects);
     }
 
     /// Constrains an `xdg_popup` within the logical bounds of its parent window's or layer-shell

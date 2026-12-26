@@ -37,6 +37,18 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 APP_ID = "soopr-settings"
 CONFIG = Path(GLib.get_user_config_dir()) / "soopr/soopr.toml"
 THEME = Path(GLib.get_user_cache_dir()) / "soopr/theme"
+
+
+def shipped_defaults():
+    root = Path(__file__).resolve().parent.parent
+    # Source checkout and <prefix>/bin installations use the same shipped file.
+    path = root / "defaults/soopr.toml"
+    if not path.is_file():
+        path = root / "share/soopr/defaults/soopr.toml"
+    return tomllib.loads(path.read_text())
+
+
+DEFAULTS = shipped_defaults()
 LOCK_TIMEOUTS = {
     300: "5 minutes", 600: "10 minutes", 900: "15 minutes", 1200: "20 minutes",
     1800: "30 minutes", 2700: "45 minutes", 3600: "1 hour", 7200: "2 hours",
@@ -46,8 +58,8 @@ PRESETS = {"dark": "Dark", "light": "Light", "catppuccin-mocha": "Catppuccin Moc
            "catppuccin-latte": "Catppuccin Latte"}
 PRESET_POLARITY = {"dark": "dark", "light": "light",
                    "catppuccin-mocha": "dark", "catppuccin-latte": "light"}
-AUTO_OPACITY = {"dark": {"glass": 0.48, "frosted": 0.74, "solid": 1.0},
-                "light": {"glass": 0.62, "frosted": 0.80, "solid": 1.0}}
+AUTO_OPACITY = {"dark": {"glass": 0.55, "frosted": 0.74, "solid": 1.0},
+                "light": {"glass": 0.55, "frosted": 0.80, "solid": 1.0}}
 BACKEND_LABELS = {"zram": "Active: ZRAM", "zswap": "Active: Zswap + Disk Swap",
                   "disk": "Active: Disk Swap", "none": "No Swap Active"}
 RECLAIM_HINTS = {
@@ -223,6 +235,7 @@ def outline_icon(name):
 
 
 CSS = """
+.settings button { transition: background-color 130ms ease-out; }
 window.settings { background: transparent; box-shadow: none; color: @window_fg_color;
     font-family: Inter, "Noto Sans", sans-serif; font-size: 13px; }
 .settings .panel { background: @soopr_panel_bg; border: 1px solid @soopr_panel_border;
@@ -991,6 +1004,7 @@ class Settings(Gtk.ApplicationWindow):
         self.equalizer = None
         self.wireless = None
         self.pending = {}
+        self.latest_edits = {}
         self.theme_jobs = 0
         self.clock_timer = None
         self.tick_clock = None
@@ -1056,10 +1070,8 @@ class Settings(Gtk.ApplicationWindow):
             item.set_child(content)
             sidebar.append(item)
             self.nav.append(item)
-        self.scroll = Gtk.ScrolledWindow(hexpand=True, kinetic_scrolling=True)
+        self.scroll = ui.direct_scroll(Gtk.ScrolledWindow(hexpand=True))
         pointer(self.scroll.get_vscrollbar())
-        adj = self.scroll.get_vadjustment()
-        adj.connect("changed", self.scroll_step)
         main.append(self.scroll)
         self.read_config()
         self.load_style()
@@ -1090,9 +1102,13 @@ class Settings(Gtk.ApplicationWindow):
             return True
         return False
 
-    def scroll_step(self, adj):
-        if adj.get_step_increment() != 36:
-            adj.set_step_increment(36)
+    @staticmethod
+    def page_scroll(widget):
+        # Let GTK bubble original wheel, smooth and stop events to the nearest
+        # scroller. Leave keyboard shortcuts, drag gestures and popovers alone.
+        for controller in widget.observe_controllers():
+            if isinstance(controller, Gtk.EventControllerScroll):
+                controller.set_propagation_phase(Gtk.PropagationPhase.NONE)
 
     def shutdown(self, *_):
         if self.update_panel.upgrading:
@@ -1176,7 +1192,7 @@ class Settings(Gtk.ApplicationWindow):
 """
         if "@define-color accent " not in theme:
             theme += "\n@define-color accent @accent_bg_color;"
-        self.provider.load_from_string(ui.FALLBACK + theme + ui.BASE + CSS + sound.CSS)
+        ui.motion_style(self, self.provider, ui.FALLBACK + theme + ui.BASE + CSS + sound.CSS)
 
     def message(self, text, error=False):
         self.notice.set_text(text.replace("\n", " "))
@@ -1276,6 +1292,8 @@ class Settings(Gtk.ApplicationWindow):
         self.page.append(label("Sound", "section"))
         if self.equalizer is None:
             self.equalizer = sound.Equalizer(lambda err: self.message(err, bool(err)))
+            for scale in self.equalizer.scales:
+                self.page_scroll(scale)
         self.page.append(self.equalizer)
 
     def show_page(self, index):
@@ -1308,10 +1326,12 @@ class Settings(Gtk.ApplicationWindow):
         group.append(self.card)
         self.page.append(group)
 
-    def row(self, title, widget, detail=None):
+    def row(self, title, widget, detail=None, *, title_group=None):
         row = Gtk.Box(spacing=10, css_classes=["row"])
         text = column(2, hexpand=True, valign=Gtk.Align.CENTER)
         text.append(label(title))
+        if title_group:
+            title_group.add_widget(text)
         if detail:
             text.append(label(detail, "detail", wrap=True))
         row.append(text)
@@ -1319,6 +1339,8 @@ class Settings(Gtk.ApplicationWindow):
         self.card.append(row)
 
     def value(self, key, default):
+        if key in self.latest_edits:
+            return self.latest_edits[key][1]
         value = self.config
         for part in key.split("."):
             if not isinstance(value, dict) or part not in value:
@@ -1329,6 +1351,17 @@ class Settings(Gtk.ApplicationWindow):
     def change(self, key, value):
         self.message("Saving…")
         page = self.page
+        # Keep a pending edit visible across page changes. Only its latest
+        # generation may publish a result or roll back a control.
+        coalesce = (key.startswith(("input.accel_speed", "input.scroll_factor"))
+                    or key == "animations.duration_scale")
+        token = object()
+        if coalesce:
+            self.latest_edits[key] = (token, value)
+
+        def stale():
+            return coalesce and self.latest_edits.get(key, (None,))[0] is not token
+
         theme_edit = key.startswith("theme.")
         if theme_edit:
             self.theme_jobs += 1
@@ -1336,6 +1369,9 @@ class Settings(Gtk.ApplicationWindow):
             self.opacity_auto = value == "auto"
 
         def revert():
+            if stale():
+                return
+            self.latest_edits.pop(key, None)
             if theme_edit:
                 self.theme_jobs -= 1
             self.read_config()
@@ -1343,6 +1379,8 @@ class Settings(Gtk.ApplicationWindow):
                 self.show_page(self.index)
 
         def write():
+            if stale():
+                return
             if key == "theme.surface_style":
                 # A manual slider override must not mask the newly selected style.
                 persist("theme.glass_opacity", "auto")
@@ -1353,6 +1391,9 @@ class Settings(Gtk.ApplicationWindow):
                 sync_hypridle(value)
 
         def saved(_):
+            if stale():
+                return
+            self.latest_edits.pop(key, None)
             self.read_config()
             if key.startswith("clock.") and self.tick_clock and self.is_active():
                 self.tick_clock()
@@ -1407,7 +1448,10 @@ class Settings(Gtk.ApplicationWindow):
     def slider(self, title, key, low, high, default, unit="", step=1):
         box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
         scale = pointer(Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, low, high, step))
-        scale.set_size_request(196, -1)
+        self.page_scroll(scale)
+        sensitivity = key.startswith(("input.accel_speed", "input.scroll_factor"))
+        scale.set_size_request(120 if sensitivity else 196, -1)
+        scale.set_hexpand(sensitivity)
         scale.set_draw_value(False)
         scale.set_round_digits(2 if step < 1 else 0)
         scale.set_value(self.value(key, default))
@@ -1418,13 +1462,22 @@ class Settings(Gtk.ApplicationWindow):
             raw = widget.get_value()
             value = round(raw, 2) if isinstance(default, float) else round(raw)
             if step < 1 and key.startswith("input."):
+                if value == 0:
+                    value = 0.0
                 number.set_text(f"{value:.2f}{unit}")
             else:
                 number.set_text(f"{value:.0%}" if step < 1 else f"{value:.0f}{unit}")
             if write:
-                if key in self.pending:
-                    GLib.source_remove(self.pending.pop(key)[0])
-                self.pending[key] = (GLib.timeout_add(250, self.commit_slider, key), value)
+                if sensitivity:
+                    # Coalesce within one short interval even during a long drag.
+                    timer = self.pending.get(key, (None,))[0]
+                    if not timer:
+                        timer = GLib.timeout_add(60, self.commit_slider, key)
+                else:
+                    if key in self.pending:
+                        GLib.source_remove(self.pending.pop(key)[0])
+                    timer = GLib.timeout_add(250, self.commit_slider, key)
+                self.pending[key] = (timer, value)
 
         update(scale, False)
         handler = scale.connect("value-changed", update)
@@ -1437,9 +1490,15 @@ class Settings(Gtk.ApplicationWindow):
 
         box.append(scale)
         box.append(number)
-        if key.startswith("input.accel_speed"):
-            box.append(button("Reset", lambda: scale.set_value(default)))
-        self.row(title, box)
+        if sensitivity or key in ("theme.cursor_size", "input.shake_cursor_max_size"):
+            def reset():
+                if key in self.pending:
+                    GLib.source_remove(self.pending.pop(key)[0])
+                set_value(default)
+                self.change(key, default)
+
+            box.append(button("Reset", reset))
+        self.row(title, box, title_group=self.pointer_titles if sensitivity else None)
         return box, set_value
 
     def switch(self, title, key, default, detail=None):
@@ -1508,13 +1567,36 @@ class Settings(Gtk.ApplicationWindow):
         self.group("Night Light")
         self.switch("Night Light", "night_light.enabled", False)
         self.slider("Color Temperature", "night_light.temperature_k", 2500, 6500, 4500, " K")
+        self.motion_setting()
         self.group("Desktop")
         self.switch("Activate Linux Watermark", "appearance.activate_linux_watermark", False,
                     "Show the classic bottom-right watermark (Linux is already free).")
         self.slider("Blur Passes", "decoration.blur.passes", 1, 8, 5)
         self.slider("Corner Radius", "decoration.corner_radius", 0, 24, 10.0, " px")
         self.slider("Window Gaps", "general.gaps_in", 0, 32, 5.0, " px")
-        self.slider("Cursor Size", "theme.cursor_size", 16, 48, 24, " px")
+        self.slider("Cursor Size", "theme.cursor_size", 16, 48, DEFAULTS["theme"]["cursor_size"], " px")
+
+    def motion_setting(self):
+        self.group("Motion")
+        key = "animations.duration_scale"
+        default = DEFAULTS["animations"]["duration_scale"]
+        scales = ui.MOTION_SCALES
+        active = self.value(key, default)
+        selector = pointer(Gtk.DropDown(model=Gtk.StringList.new([f"{s}×" for s in scales]),
+                                        valign=Gtk.Align.CENTER))
+        selector.set_selected(scales.index(active if active in scales else default))
+
+        def choose_scale(widget, _):
+            index = widget.get_selected()
+            if index < len(scales):
+                self.change(key, scales[index])
+
+        selector.connect("notify::selected", choose_scale)
+        controls = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        controls.append(selector)
+        controls.append(button("Reset", lambda: selector.set_selected(scales.index(default))))
+        self.row("Animation Duration Scale", controls,
+                 "Lower values speed up transitions. Higher values slow them down.")
 
     def default_app(self, title, name, options):
         key = "default_apps." + name
@@ -1569,12 +1651,15 @@ class Settings(Gtk.ApplicationWindow):
         self.slider("Repeat Delay", "input.repeat_delay_ms", 50, 5000, 220, " ms", 10)
         self.group("Pointer")
         self.switch("Shake to Locate Cursor", "input.shake_cursor", True)
-        self.slider("Maximum Cursor Size", "input.shake_cursor_max_size", 96, 320, 300, " px")
+        self.slider("Maximum Cursor Size", "input.shake_cursor_max_size", 96, 1000, DEFAULTS["input"]["shake_cursor_max_size"], " px")
+        self.pointer_titles = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
         self.page.append(label("Mouse & Touchpad", "section"))
         for device, suffix in (("Mouse", ""), ("Touchpad", "_touchpad")):
             self.group(device)
-            self.slider("Cursor Sensitivity", "input.accel_speed" + suffix, -1, 1, 0.0, step=0.05)
-            self.slider("Scroll Sensitivity", "input.scroll_factor" + suffix, 0.25, 3, 1.0, "×", 0.05)
+            self.slider("Cursor Sensitivity", "input.accel_speed" + suffix, -1, 1,
+                        DEFAULTS["input"]["accel_speed" + suffix], step=0.05)
+            self.slider("Scroll Sensitivity", "input.scroll_factor" + suffix, 0.25, 3,
+                        DEFAULTS["input"]["scroll_factor" + suffix], "×", 0.05)
             key = "input.accel_profile" + suffix
             profile = self.value(key, self.value("input.accel_profile", "adaptive"))
             self.row("Pointer Acceleration", self.choices(
@@ -1647,7 +1732,7 @@ class Settings(Gtk.ApplicationWindow):
             for container in (rows, layout):
                 while child := container.get_first_child():
                     container.remove(child)
-            default = data["default_mode"] if data else self.value("workspace.default_mode", "tiling")
+            default = data["default_mode"] if data else self.value("workspace.default_mode", "floating")
             options = segments(default, apply)
             options.set_sensitive(data is not None)
             self.card = layout
@@ -1996,6 +2081,7 @@ class Settings(Gtk.ApplicationWindow):
         titles = ("ZRAM size (MiB)", "Zswap pool limit (%)", "Disk swapfile (MiB)")
         for title, (key, (low, high, default)) in zip(titles, swap.LIMITS.items()):
             spin = Gtk.SpinButton.new_with_range(low, high, 1 if high < 100 else 128)
+            self.page_scroll(spin)
             spin.set_value(self.value("swap." + key, default))
             spin.set_valign(Gtk.Align.CENTER)
             ui.center_steppers(spin)
@@ -2150,8 +2236,8 @@ def test_surface_opacity():
                 assert number.get_text() == f"{percent}%"
                 assert "theme.glass_opacity" not in window.pending
 
-            check(48)
-            for style, dark, light in zip(styles, (48, 74, 100), (62, 80, 100)):
+            check(55)
+            for style, dark, light in zip(styles, (55, 74, 100), (55, 80, 100)):
                 style.emit("clicked")
                 check(dark if window.surface_preset == "dark" else light)
                 for preset, expected in zip(presets, (dark, light, dark, light)):
@@ -2163,12 +2249,12 @@ def test_surface_opacity():
             auto.emit("clicked")
             check(100)
             styles.get_first_child().emit("clicked")
-            check(48)
+            check(55)
             deadline = time.monotonic() + 3
             while window.theme_jobs:
                 assert time.monotonic() < deadline, window.notice.get_text()
                 GLib.MainContext.default().iteration(False)
-            check(48)
+            check(55)
             assert [cmd[3] for cmd in commands if cmd[:3] == (
                 "sooprctl", "set-config", "theme.glass_opacity")] == [
                     '"auto"', '"auto"', '"auto"', '0.39', '"auto"', '"auto"']

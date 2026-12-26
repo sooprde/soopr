@@ -320,7 +320,14 @@ fn merge_preserved_user_sections(default_bytes: Vec<u8>, existing_path: &Path) -
     }
     let mut kept_preferences = false;
     for (section, key) in [
+        ("workspace", "default_mode"),
+        ("theme", "cursor_size"),
+        ("theme", "surface_style"),
+        ("theme", "surface_opacity"),
+        ("theme", "glass_opacity"),
         ("appearance", "bar_position"),
+        ("animations", "duration_scale"),
+        ("animations", "enabled"),
         ("input", "shake_cursor"),
         ("input", "shake_cursor_max_size"),
         ("input", "accel_speed"),
@@ -695,7 +702,9 @@ mod tests {
             DEFAULT_SOOPR_TOML,
             std::path::Path::new("soopr.toml"),
         )?;
-        assert_eq!(validated.config.workspace.default_mode, "tiling");
+        assert_eq!(validated.config.workspace.default_mode, "floating");
+        assert_eq!(validated.config.theme.cursor_size, Some(34));
+        assert_eq!(validated.config.input.shake_cursor_max_size, 450);
         assert_eq!(
             validated
                 .config
@@ -1102,7 +1111,7 @@ action = { spawn = ["soopr-monitor"] }"#
         fs::create_dir_all(root.join("fish/conf.d"))?;
         fs::write(root.join("fish/conf.d/soopr.fish"), "# custom")?;
 
-        let stale_toml = "[appearance]\nbar_position = 'left'\n[input]\nshake_cursor = false\nshake_cursor_max_size = 160\naccel_speed = 0.35\nscroll_factor_touchpad = 1.5\n[swap]\nmode = 'zswap'\n[general]\ngaps_in = 5.0\n\n[[output]]\nmatch_name = \"eDP-1\"\nscale = 1.5\n";
+        let stale_toml = "[workspace]\ndefault_mode = 'tiling'\n[theme]\ncursor_size = 24\nsurface_opacity = '48%'\n[appearance]\nbar_position = 'left'\n[input]\nshake_cursor = false\nshake_cursor_max_size = 160\naccel_speed = 0.35\nscroll_factor_touchpad = 1.5\n[swap]\nmode = 'zswap'\n[general]\ngaps_in = 5.0\n\n[[output]]\nmatch_name = \"eDP-1\"\nscale = 1.5\n";
         fs::write(root.join("soopr/soopr.toml"), stale_toml)?;
         fs::write(
             root.join("waybar/config.jsonc"),
@@ -1141,6 +1150,9 @@ action = { spawn = ["soopr-monitor"] }"#
             validated.config.appearance.bar_position,
             crate::BarPosition::Left
         );
+        assert_eq!(validated.config.workspace.default_mode, "tiling");
+        assert_eq!(validated.config.theme.cursor_size, Some(24));
+        assert_eq!(validated.config.theme.glass_opacity, Some(0.48));
         assert!(!validated.config.input.shake_cursor);
         assert_eq!(validated.config.input.shake_cursor_max_size, 160);
         assert_eq!(validated.config.input.accel_speed, 0.35);

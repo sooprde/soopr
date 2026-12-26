@@ -12,10 +12,10 @@ from soopr_ui import Gdk, GLib, Gtk
 
 # Neutral sooprtheme tokens for a system account without a user theme cache.
 PRESETS = {
-    "dark": ("#0b0b0c", "#ced9e3", "#a0b8cf", "#ff96a6", .48),
-    "light": ("#f7f7f8", "#2e363e", "#3c5a77", "#812238", .62),
-    "catppuccin-mocha": ("#11111b", "#cdd6f4", "#cba6f7", "#ff99b5", .48),
-    "catppuccin-latte": ("#f7f8fc", "#4c4f69", "#8839ef", "#d20f39", .62),
+    "dark": ("#0b0b0c", "#ced9e3", "#a0b8cf", "#ff96a6", .55),
+    "light": ("#f7f7f8", "#2e363e", "#3c5a77", "#812238", .55),
+    "catppuccin-mocha": ("#11111b", "#cdd6f4", "#cba6f7", "#ff99b5", .55),
+    "catppuccin-latte": ("#f7f8fc", "#4c4f69", "#8839ef", "#d20f39", .55),
 }
 POWER = {"Hibernate": "hibernate", "Reboot": "reboot", "Shutdown": "poweroff"}
 CSS = """
@@ -100,7 +100,7 @@ def palette(theme, preset=None):
     if theme.get("surface_style") == "solid":
         default = 1.
     elif theme.get("surface_style") == "frosted":
-        default = .80 if default == .62 else .74
+        default = .80 if name in ("light", "catppuccin-latte") else .74
     opacity = theme.get("surface_opacity", theme.get("glass_opacity", default))
     try:
         opacity = float(opacity[:-1]) / 100 if str(opacity).endswith("%") else float(opacity)

@@ -274,12 +274,8 @@ class Picker(Gtk.ApplicationWindow):
         except OSError:
             theme = ""
         if "@define-color soopr_panel_bg " not in theme:
-            try:
-                light = json.loads((THEME / "state.json").read_text()).get("preset") in ("light", "catppuccin-latte")
-            except (OSError, ValueError):
-                light = False
-            theme += f"""
-@define-color soopr_panel_bg alpha(@window_bg_color, {0.62 if light else 0.48});
+            theme += """
+@define-color soopr_panel_bg alpha(@window_bg_color, 0.55);
 @define-color soopr_card_bg rgba(255,255,255,.08);
 @define-color soopr_panel_border rgba(255,255,255,.16);
 """

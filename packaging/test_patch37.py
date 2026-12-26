@@ -72,6 +72,23 @@ class Patch37(unittest.TestCase):
         with patch.dict(window.choose_wallpaper.__globals__, launch=Mock()) as namespace:
             control("Wallpaper").emit("clicked")
             namespace["launch"].assert_called_once_with("soopr-wallpaper-picker")
+        self.config.write_text(self.config.read_text() + "[animations]\n")
+        self.config.write_text(self.config.read_text() + "[theme]\n")
+        size, value, reset_size = control("Cursor Size")
+        self.assertEqual(size.get_value(), 34)
+        size.set_value(24)
+        window.flush_sliders()
+        self.assertEqual(commands[-2][2:4], ("theme.cursor_size", "24"))
+        reset_size.emit("clicked")
+        self.assertEqual(size.get_value(), 34)
+        self.assertEqual(commands[-2][2:4], ("theme.cursor_size", "34"))
+        picker, reset_motion = control("Animation Duration Scale")
+        self.assertEqual(picker.get_selected_item().get_string(), "1.0×")
+        for index, value in enumerate(ui.MOTION_SCALES):
+            picker.set_selected(index)
+            self.assertEqual(commands[-1][2:4], ("animations.duration_scale", str(value)))
+        reset_motion.emit("clicked")
+        self.assertEqual(commands[-1][2:4], ("animations.duration_scale", "1.0"))
         top, left = control("Panel Position")
         self.assertEqual((top.get_label(), left.get_label()), ("Top", "Left"))
         self.assertTrue(top.has_css_class("selected"))
@@ -85,18 +102,25 @@ class Patch37(unittest.TestCase):
         self.assertTrue(toggle.get_active())
         toggle.set_active(False)
         scale = control("Maximum Cursor Size").get_first_child()
-        self.assertEqual(scale.get_value(), 300)
+        self.assertEqual(scale.get_value(), 450)
+        self.assertEqual(scale.get_adjustment().get_upper(), 1000)
+        scale.set_value(1000)
+        control("Maximum Cursor Size").get_last_child().emit("clicked")
+        self.assertEqual(scale.get_value(), 450)
         scale.set_value(240)
         window.flush_sliders()
         self.assertEqual(tomllib.loads(self.config.read_text())["input"],
                          {"shake_cursor": False, "shake_cursor_max_size": 240})
+        for controller in window.scroll.observe_controllers():
+            if isinstance(controller, Gtk.EventControllerScroll):
+                self.assertFalse(controller.get_flags() & Gtk.EventControllerScrollFlags.KINETIC)
         cursor, readout, reset = control("Cursor Sensitivity")
         cursor.set_value(-0.5)
         self.assertEqual(readout.get_text(), "-0.50")
         window.flush_sliders()
         self.assertEqual(commands[-1], ("sooprctl", "set-config", "input.accel_speed", "-0.5", "--persist"))
         reset.emit("clicked")
-        scroll, factor = control("Scroll Sensitivity")
+        scroll, factor, scroll_reset = control("Scroll Sensitivity")
         scroll.set_value(2.25)
         self.assertEqual(factor.get_text(), "2.25×")
         window.flush_sliders()
@@ -108,6 +132,39 @@ class Patch37(unittest.TestCase):
                          (0.0, 2.25, "flat"))
         self.assertTrue(saved["natural_scroll"])
         self.assertFalse(saved["tap_to_click"])
+        scroll.set_value(2.85)
+        scroll_reset.emit("clicked")
+        default = settings["DEFAULTS"]["input"]["scroll_factor"]
+        self.assertEqual((scroll.get_value(), factor.get_text()), (default, f"{default:.2f}×"))
+        self.assertNotIn("input.scroll_factor", window.pending)
+        self.assertEqual(commands[-1][2:4], ("input.scroll_factor", str(default)))
+        for scale in (cursor, scroll):
+            controllers = list(scale.observe_controllers())
+            self.assertTrue(any(isinstance(c, Gtk.GestureDrag) for c in controllers))
+            self.assertTrue(any(isinstance(c, Gtk.EventControllerKey) for c in controllers))
+            self.assertFalse(any(isinstance(c, Gtk.EventControllerScroll) and
+                                 c.get_propagation_phase() != Gtk.PropagationPhase.NONE
+                                 for c in controllers))
+        touch = [c for c in descendants(window.page) if isinstance(c, Gtk.Label)
+                 and c.get_text() == "Scroll Sensitivity"][-1]
+        pad, _, pad_reset = touch.get_parent().get_parent().get_last_child()
+        pad.set_value(0.35)
+        window.flush_sliders()
+        self.assertEqual(commands[-1][2:4], ("input.scroll_factor_touchpad", "0.35"))
+        pad_reset.emit("clicked")
+        self.assertEqual(commands[-1][2:4], ("input.scroll_factor_touchpad", str(
+            settings["DEFAULTS"]["input"]["scroll_factor_touchpad"])))
+        jobs = []
+        with patch.object(window, "submit", lambda work, done, **_: jobs.append((work, done))):
+            for value in (-0.25, -0.75, -0.001, 0.55):
+                cursor.set_value(value)
+                self.assertNotEqual(readout.get_text(), "-0.00")
+                window.flush_sliders()
+            self.assertEqual(window.value("input.accel_speed", None), 0.55)
+        before = len(commands)
+        for work, done in jobs:
+            done(work())
+        self.assertEqual([args[3] for args in commands[before:]], ["0.55"])
 
     def test_top_status_spacing_and_authentication_startup(self):
         defaults = HERE.parent / "defaults"

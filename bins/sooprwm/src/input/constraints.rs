@@ -151,7 +151,7 @@ impl State {
             };
             if inside {
                 constraint.activate();
-                self.core.shake = Default::default();
+                self.core.shake.cancel();
             }
         });
     }

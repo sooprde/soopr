@@ -3,8 +3,8 @@ use std::{collections::VecDeque, time::Duration};
 
 const WINDOW: Duration = Duration::from_millis(420);
 const HOLD: Duration = Duration::from_millis(350);
-const RISE: Duration = Duration::from_millis(110);
-const FALL: Duration = Duration::from_millis(240);
+pub(crate) const RISE: Duration = Duration::from_millis(110);
+pub(crate) const FALL: Duration = Duration::from_millis(240);
 
 #[derive(Default, Debug)]
 struct Axis {
@@ -55,36 +55,80 @@ impl Axis {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct Shake {
     x: Axis,
     y: Axis,
     animation: Option<Animation>,
+    rise: Duration,
+    fall: Duration,
+}
+
+impl Default for Shake {
+    fn default() -> Self {
+        Self {
+            x: Axis::default(),
+            y: Axis::default(),
+            animation: None,
+            rise: RISE,
+            fall: FALL,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Animation {
-    start: Duration,
+    peak: Duration,
     from: f64,
-    last: Duration,
+    release: Duration,
+    end: Duration,
 }
 
 impl Shake {
+    // Input detection and the steady hold use wall time. Only the two visual
+    // ramps change speed. Preserve each ramp's remaining fraction on reload.
+    pub fn retime(&mut self, now: Duration, rise: Duration, fall: Duration) {
+        if let Some(anim) = self.animation.as_mut() {
+            if now < anim.peak && !self.rise.is_zero() {
+                let hold = anim.release.saturating_sub(anim.peak);
+                anim.peak = now + rise.mul_f64((anim.peak - now).div_duration_f64(self.rise));
+                anim.release = anim.peak + hold;
+            }
+            if now < anim.release {
+                anim.end = anim.release + fall;
+            } else if now < anim.end && !self.fall.is_zero() {
+                anim.end = now + fall.mul_f64((anim.end - now).div_duration_f64(self.fall));
+            }
+        }
+        self.rise = rise;
+        self.fall = fall;
+    }
+
+    pub fn cancel(&mut self) {
+        self.animation = None;
+        self.x = Axis::default();
+        self.y = Axis::default();
+    }
+
     pub fn motion(&mut self, now: Duration, dx: f64, dy: f64, enabled: bool, constrained: bool) {
         if !enabled || constrained {
-            *self = Self::default();
+            self.cancel();
             return;
         }
         if self.x.motion(now, dx) | self.y.motion(now, dy) {
+            let peak = now + self.rise;
+            let release = peak + (HOLD - RISE);
             if let Some(anim) = self.animation.as_mut()
-                && now.saturating_sub(anim.last) <= HOLD
+                && now <= anim.release
             {
-                anim.last = now;
+                anim.release = release;
+                anim.end = release + self.fall;
             } else {
                 self.animation = Some(Animation {
-                    start: now,
+                    peak,
                     from: self.progress(now),
-                    last: now,
+                    release,
+                    end: release + self.fall,
                 });
             }
         }
@@ -94,26 +138,27 @@ impl Shake {
         let Some(anim) = &self.animation else {
             return 0.;
         };
-        let elapsed = now.saturating_sub(anim.last);
-        if elapsed >= HOLD + FALL {
+        if now >= anim.end {
             return 0.;
         }
-        if elapsed > HOLD {
-            let t = (elapsed - HOLD).as_secs_f64() / FALL.as_secs_f64();
-            return 1. - t * t * (3. - 2. * t);
+        if now >= anim.release {
+            let t = (anim.end - now).div_duration_f64(self.fall);
+            return t * t * (3. - 2. * t);
         }
-        let t = now.saturating_sub(anim.start).min(RISE).as_secs_f64() / RISE.as_secs_f64();
-        1. - (1. - anim.from) * (1. - t).powi(3)
+        if now < anim.peak {
+            let t = (anim.peak - now).div_duration_f64(self.rise);
+            return 1. - (1. - anim.from) * t.powi(3);
+        }
+        1.
     }
 
     pub fn needs_redraw(&self, now: Duration) -> bool {
-        self.animation
-            .as_ref()
-            .is_some_and(|a| now.saturating_sub(a.last) < HOLD + FALL)
+        self.animation.as_ref().is_some_and(|a| now < a.end)
     }
 
     pub fn cursor_visual_scale(&self, now: Duration, base: u32, maximum: u32) -> f64 {
-        let factor = f64::from(maximum.clamp(96, 320)) / f64::from(base.max(1));
+        let factor = f64::from(maximum.clamp(96, soopr_config::schema::MAX_SHAKE_SIZE))
+            / f64::from(base.max(1));
         1. + (factor - 1.).max(0.) * self.progress(now)
     }
 }
@@ -147,6 +192,30 @@ mod tests {
     }
 
     #[test]
+    fn scale_changes_only_visual_ramps() {
+        let mut shake = Shake::default();
+        let ms = Duration::from_millis;
+        for i in 0..5 {
+            shake.motion(
+                ms(50 * i),
+                if i % 2 == 0 { 60. } else { -60. },
+                0.,
+                true,
+                false,
+            );
+        }
+        let before = shake.progress(ms(255));
+        shake.retime(ms(255), RISE * 8, FALL * 8);
+        assert_eq!(before, shake.progress(ms(255)));
+        assert_eq!(shake.progress(ms(695)), 1.);
+        assert_eq!(shake.progress(ms(935)), 1.);
+        let before = shake.progress(ms(1895));
+        shake.retime(ms(1895), RISE, FALL);
+        assert_eq!(before, shake.progress(ms(1895)));
+        assert!(!shake.needs_redraw(ms(2015)));
+    }
+
+    #[test]
     fn small_motion_events_form_strokes_and_lock_cancels_mid_rise() {
         let mut shake = Shake::default();
         for i in 0..30 {
@@ -158,6 +227,29 @@ mod tests {
         shake.motion(now, 0., 0., true, true);
         assert!(!shake.needs_redraw(now));
         assert_eq!(shake.cursor_visual_scale(now, 24, 240), 1.);
+    }
+
+    #[test]
+    fn repeated_shake_reaches_target_and_settles() {
+        for target in [450, 1000] {
+            let mut shake = Shake::default();
+            let ms = Duration::from_millis;
+            for i in 0..15 {
+                shake.motion(
+                    ms(i * 50),
+                    if i % 2 == 0 { 60. } else { -60. },
+                    0.,
+                    true,
+                    false,
+                );
+            }
+            assert!(
+                (shake.cursor_visual_scale(ms(900), 34, target) * 34. - f64::from(target)).abs()
+                    < 0.01
+            );
+            assert!(!shake.needs_redraw(ms(1500)));
+            assert_eq!(shake.cursor_visual_scale(ms(1500), 34, target), 1.);
+        }
     }
 
     #[test]

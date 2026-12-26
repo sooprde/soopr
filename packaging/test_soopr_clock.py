@@ -77,7 +77,13 @@ class PopupTest(unittest.TestCase):
     def test_popup(self):
         app = Gtk.Application(flags=clock["Gio"].ApplicationFlags.NON_UNIQUE)
         app.register()
-        window = clock["Clock"](app)
+        # Keep the baseline independent of the desktop's saved animation scale.
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        config = Path(root) / "soopr/soopr.toml"
+        config.parent.mkdir()
+        with patch.object(GLib, "get_user_config_dir", return_value=root), \
+                patch.dict(clock["Clock"].__init__.__globals__, CONFIG=config):
+            window = clock["Clock"](app)
         self.addCleanup(window.close)
         window.present()
         self.assertTrue(wait_for(lambda: window.is_active() and window.get_width() > 0))
@@ -96,6 +102,10 @@ class PopupTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: window.dial.get_height() > 0 and
                                  not window.stack.get_transition_running()))
         self.assertGreaterEqual(window.dial.get_height(), 128)
+        config.write_text("[animations]\nduration_scale = 8.0\n")
+        self.assertTrue(wait_for(lambda: window.stack.get_transition_duration() == 2080))
+        config.write_text("[animations]\nduration_scale = 1.0\n")
+        self.assertTrue(wait_for(lambda: window.stack.get_transition_duration() == 260))
         window.swiped(None, 200, 0)
         self.assertEqual(window.stack.get_visible_child_name(), "calendar")
         window.scrolled(None, 1, 0)

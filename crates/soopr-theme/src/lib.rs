@@ -1292,7 +1292,7 @@ mod tests {
         assert!(dconf.starts_with("[/]\ncolor-scheme='prefer-dark'\n"));
         assert!(dconf.contains("gtk-theme='adw-gtk3-dark'\n"));
         assert!(dconf.contains("cursor-theme='catppuccin-mocha-light-cursors'"));
-        assert!(dconf.contains("cursor-size=24\n"));
+        assert!(dconf.contains("cursor-size=34\n"));
 
         let pal_light =
             SemanticPalette::load_preset("catppuccin-latte", &[], PolarityPolicy::Auto)?;

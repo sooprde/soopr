@@ -62,13 +62,13 @@ impl GtkThemeSettings {
                 gtk_theme: String::from("Adwaita-dark"),
                 icon_theme: String::from("Papirus-Dark"),
                 cursor_theme: String::from("catppuccin-mocha-light-cursors"),
-                cursor_size: 24,
+                cursor_size: 34,
             },
             ThemePolarity::Light => Self {
                 gtk_theme: String::from("Adwaita"),
                 icon_theme: String::from("Papirus-Light"),
                 cursor_theme: String::from("catppuccin-latte-dark-cursors"),
-                cursor_size: 24,
+                cursor_size: 34,
             },
         }
     }

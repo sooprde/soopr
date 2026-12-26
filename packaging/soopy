@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Soopy — 0 MB idle adaptive glass App Shop for Soopr & official Arch packages."""
+"""Soopy — Browse Pacman packages and installed applications."""
 import argparse
 import codecs
 import os
@@ -347,7 +347,7 @@ def worker_loop(queue: Queue) -> None:
 class SoopyWindow(Gtk.ApplicationWindow):
     __gtype_name__ = "SoopyApplicationWindow"
 
-    def __init__(self, app=None, *, initial_tab: str = "all", initial_query: str = "",
+    def __init__(self, app=None, *, initial_tab: str = "pacman", initial_query: str = "",
                  paths: store.SooprStorePaths | None = None, auto_load: bool = True):
         display = Gdk.Display.get_default()
         monitors = display.get_monitors() if display else None
@@ -369,7 +369,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
         self.busy_action = False
         self.pulse_timer = 0
         self.search_timer = 0
-        self.active_tab = initial_tab if initial_tab in dict(store.TABS) else "all"
+        self.active_tab = initial_tab if initial_tab in dict(store.TABS) else "pacman"
         self.active_category = "All"
         self.display_limit = PAGE_STEP
         self.soopr_apps: list[store.StoreApp] = []
@@ -406,7 +406,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
             Thread(target=worker_loop, args=(queue,), daemon=True).start()
 
         if auto_load:
-            self.reload_catalog(refresh_remote=False)
+            self.reload_catalog()
 
     def _set_app_id(self, *_):
         surface = self.get_surface()
@@ -463,11 +463,11 @@ class SoopyWindow(Gtk.ApplicationWindow):
         self.refresh_btn = pointer(
             Gtk.Button(
                 child=ui.vector("Reboot", 15),
-                tooltip_text="Refresh catalog & package status",
+                tooltip_text="Refresh packages",
                 css_classes=["close"],
             )
         )
-        self.refresh_btn.connect("clicked", lambda *_: self.reload_catalog(refresh_remote=True))
+        self.refresh_btn.connect("clicked", lambda *_: self.reload_catalog())
         controls.append(self.refresh_btn)
 
         min_btn = pointer(Gtk.Button(child=control_icon(False), tooltip_text="Minimize", css_classes=["close"]))
@@ -487,7 +487,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
         search_row = Gtk.Box(spacing=8, css_classes=["search-box"])
         search_row.append(ui.vector("search", 17))
         self.search_entry = Gtk.Entry(
-            placeholder_text="Search official Arch packages & Soopr apps…",
+            placeholder_text=self.search_placeholder(),
             hexpand=True,
             max_length=128,
             css_classes=["search"],
@@ -560,7 +560,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
         footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, css_classes=["footer"])
         status_row = Gtk.Box(spacing=10)
         self.status_label = make_label(
-            "Loading software catalog…", "meta", hexpand=True, ellipsize=Pango.EllipsizeMode.END
+            "Loading packages…", "meta", hexpand=True, ellipsize=Pango.EllipsizeMode.END
         )
         status_row.append(self.status_label)
 
@@ -694,24 +694,22 @@ class SoopyWindow(Gtk.ApplicationWindow):
 
         queue.put((task, done))
 
-    def reload_catalog(self, *, refresh_remote: bool = False):
+    def reload_catalog(self):
         self.refresh_btn.set_sensitive(False)
-        self._start_pulse("Refreshing Soopr & Pacman catalogs…" if refresh_remote else "Loading catalog…")
+        self._start_pulse("Loading packages…")
 
         def load_task():
             desktop_idx = build_desktop_index()
-            soopr_items, catalog_src = store.load_soopr_apps(
-                self.paths, refresh_remote=refresh_remote, detect_system=True
-            )
+            soopr_items = store.installed_utilities(self.paths, detect_system=True)
             pacman_items = store.query_pacman_apps()
-            return soopr_items, pacman_items, desktop_idx, catalog_src
+            return soopr_items, pacman_items, desktop_idx
 
         def on_loaded(payload):
             self._stop_pulse()
             self.refresh_btn.set_sensitive(not self.busy_action)
-            self.soopr_apps, self.pacman_apps, self.desktop_index, catalog_src = payload
+            self.soopr_apps, self.pacman_apps, self.desktop_index = payload
             self.detail_cache.clear()
-            self.refresh_view(reset_scroll=False, catalog_src=catalog_src)
+            self.refresh_view(reset_scroll=False)
 
         def on_failed(_err):
             self._stop_pulse()
@@ -719,10 +717,15 @@ class SoopyWindow(Gtk.ApplicationWindow):
 
         self.submit(load_task, on_loaded, on_error=on_failed)
 
+    def search_placeholder(self):
+        return "Search installed applications…" if self.active_tab == "installed" else "Search Pacman packages…"
+
     def set_tab(self, tab_key: str):
         if tab_key not in self.tab_buttons:
             return
         self.active_tab = tab_key
+        self.search_entry.set_placeholder_text(self.search_placeholder())
+        self.close_drawer()
         for key, btn in self.tab_buttons.items():
             if key == tab_key:
                 btn.add_css_class("selected")
@@ -759,7 +762,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
     def all_apps(self) -> list[store.StoreApp]:
         return self.soopr_apps + self.pacman_apps
 
-    def refresh_view(self, *, reset_scroll: bool = False, catalog_src: str = ""):
+    def refresh_view(self, *, reset_scroll: bool = False):
         all_items = self.all_apps()
         updates_count = sum(1 for a in self.pacman_apps if a.has_update)
         self.upgrade_all_btn.set_visible(updates_count > 0)
@@ -787,9 +790,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
         if not self.busy_action:
             installed_total = sum(1 for a in all_items if a.installed)
             note = f"Showing {min(len(self.filtered_apps), self.display_limit)} of {len(self.filtered_apps)} matches"
-            note += f" · {len(self.soopr_apps)} Soopr · {len(self.pacman_apps)} Pacman · {installed_total} installed"
-            if catalog_src == "offline-fallback":
-                note += " (offline catalog fallback)"
+            note += f" · {len(self.pacman_apps)} Pacman · {installed_total} installed"
             self.set_status(note, error=False)
 
     def _app_icon_widget(self, app: store.StoreApp, size: int) -> Gtk.Widget:
@@ -829,7 +830,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
             return False
         if self._find_desktop_app(app) is not None:
             return True
-        local_bin = self.paths.bin_dir / app.pkg_name
+        local_bin = self.paths.bin_dir / app.extra.get("executable", app.pkg_name)
         if local_bin.is_file() and os.access(local_bin, os.X_OK):
             return True
         return app.source == "soopr" and bool(shutil.which(app.pkg_name))
@@ -844,7 +845,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
                     desktop_app.launch([], self.get_display().get_app_launch_context())
                 self.set_status(f"Opened {app.name}")
                 return
-            local_bin = self.paths.bin_dir / app.pkg_name
+            local_bin = self.paths.bin_dir / app.extra.get("executable", app.pkg_name)
             target = str(local_bin) if (local_bin.is_file() and os.access(local_bin, os.X_OK)) else shutil.which(app.pkg_name)
             if not target:
                 raise RuntimeError(f"No desktop launcher found for {app.name}.")
@@ -875,7 +876,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
             empty.append(make_label("No matching applications found", "app-title"))
             empty.append(
                 make_label(
-                    "Try clearing the search query or switching between All, Soopr, Pacman, and Installed.",
+                    "Clear the search or select All categories to see more results.",
                     "summary",
                     wrap=True,
                 )
@@ -978,9 +979,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
         box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
         sensitive = not self.busy_action
 
-        if app.status == "coming_soon" and not app.installed:
-            soon = Gtk.Button(label="Soon" if compact else "Coming Soon", sensitive=False)
-            box.append(soon)
+        if app.source != "pacman" and not app.installed:
             return box
 
         if app.installed:
@@ -988,18 +987,21 @@ class SoopyWindow(Gtk.ApplicationWindow):
                 open_btn = pointer(Gtk.Button(label="Open", sensitive=sensitive))
                 open_btn.connect("clicked", lambda _b, a=app: self.launch_installed_app(a))
                 box.append(open_btn)
+            if app.source != "pacman":
+                return box
             if app.has_update:
                 upd_btn = pointer(
                     Gtk.Button(label="Update", sensitive=sensitive, css_classes=["primary"])
                 )
                 upd_btn.connect("clicked", lambda _b, a=app: self.trigger_install_or_update(a, update=True))
                 box.append(upd_btn)
-            if not app.extra.get("bundled_system"):
-                rem_btn = pointer(
-                    Gtk.Button(label="Remove", sensitive=sensitive, css_classes=["danger"])
-                )
-                rem_btn.connect("clicked", lambda _b, a=app: self.trigger_remove(a))
-                box.append(rem_btn)
+            if app.pkg_name in store.SESSION_PACKAGES:
+                return box
+            rem_btn = pointer(
+                Gtk.Button(label="Remove", sensitive=sensitive, css_classes=["danger"])
+            )
+            rem_btn.connect("clicked", lambda _b, a=app: self.trigger_remove(a))
+            box.append(rem_btn)
         else:
             inst_btn = pointer(
                 Gtk.Button(label="Install", sensitive=sensitive, css_classes=["primary"])
@@ -1071,10 +1073,10 @@ class SoopyWindow(Gtk.ApplicationWindow):
         )
         homepage = app.homepage or extra.get("URL") or ""
         fields = [
-            ("Source", "Soopr Ecosystem" if app.source == "soopr" else f"Pacman ({app.repo or 'official'})"),
+            ("Source", "SooprDE" if app.source == "soopr" else f"Pacman ({app.repo or 'official'})"),
             ("Category", app.category),
             ("Version", f"{app.installed_version} → {app.update_version}" if app.has_update else (app.version or "—")),
-            ("Status", "Installed" if app.installed else ("Coming Soon" if app.status == "coming_soon" else "Available")),
+            ("Status", "Installed" if app.installed else "Available"),
             ("Size", size_val),
         ]
         if app.source == "soopr":
@@ -1141,60 +1143,14 @@ class SoopyWindow(Gtk.ApplicationWindow):
     def trigger_install_or_update(self, app: store.StoreApp, *, update: bool = False):
         if self.busy_action:
             return
-        if app.source == "soopr":
-            self._run_soopr_install(app, update=update)
-        elif app.source == "pacman":
+        if app.source == "pacman":
             self.run_pacman_action("upgrade" if update else "install", [app.pkg_name])
 
     def trigger_remove(self, app: store.StoreApp):
         if self.busy_action:
             return
-        if app.source == "soopr":
-            self._run_soopr_remove(app)
-        elif app.source == "pacman":
+        if app.source == "pacman" and app.pkg_name not in store.SESSION_PACKAGES:
             self.run_pacman_action("remove", [app.pkg_name])
-
-    def _run_soopr_install(self, app: store.StoreApp, *, update: bool = False):
-        verb = "Updating" if update else "Installing"
-        self.log_view.get_buffer().set_text("")
-        self._set_busy(True, f"{verb} {app.name} (verifying SHA256)…")
-        self.append_log(f"==> Downloading {app.download_url}\n==> Expected SHA256: {app.sha256}\n")
-
-        def task():
-            return store.install_soopr_app(app, self.paths)
-
-        def done(record):
-            self.append_log(f"==> SHA256 verified ({record['sha256']})\n==> Installed {len(record['files'])} file(s).\n")
-            self._set_busy(False)
-            self.set_status(f"{app.name} ({app.version}) installed cleanly.")
-            self.reload_catalog(refresh_remote=False)
-
-        def failed(err):
-            self.append_log(f"ERROR: {err}\n")
-            self._set_busy(False)
-            self.set_status(f"Could not install {app.name}: {err}", error=True)
-
-        self.submit(task, done, transaction=True, on_error=failed)
-
-    def _run_soopr_remove(self, app: store.StoreApp):
-        self.log_view.get_buffer().set_text("")
-        self._set_busy(True, f"Removing {app.name}…")
-
-        def task():
-            return store.remove_soopr_app(app.pkg_name, self.paths)
-
-        def done(removed):
-            self.append_log(f"==> Removed {len(removed)} file(s) for {app.pkg_name}.\n")
-            self._set_busy(False)
-            self.set_status(f"Removed {app.name}.")
-            self.reload_catalog(refresh_remote=False)
-
-        def failed(err):
-            self.append_log(f"ERROR: {err}\n")
-            self._set_busy(False)
-            self.set_status(f"Could not remove {app.name}: {err}", error=True)
-
-        self.submit(task, done, transaction=True, on_error=failed)
 
     def run_pacman_action(self, action: str, packages: list[str]):
         if self.busy_action:
@@ -1244,7 +1200,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
         def done(_ok):
             self._set_busy(False)
             self.set_status(f"Completed {action} for {target_desc}.")
-            self.reload_catalog(refresh_remote=False)
+            self.reload_catalog()
 
         def failed(err):
             self._set_busy(False)
@@ -1259,7 +1215,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tab", choices=[k for k, _ in store.TABS], default="all")
+    parser.add_argument("--tab", choices=[k for k, _ in store.TABS], default="pacman")
     parser.add_argument("--search", default="")
     parser.add_argument("--smoke-close-ms", type=int, default=0, help=argparse.SUPPRESS)
     return parser.parse_args(argv)

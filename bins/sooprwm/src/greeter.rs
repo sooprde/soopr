@@ -72,6 +72,10 @@ impl Greeter {
         let mut cmd = Command::new(program);
         cmd.env("WAYLAND_DISPLAY", &state.core.wayland_socket_name)
             .env("GDK_BACKEND", "wayland")
+            .env(
+                "XCURSOR_SIZE",
+                crate::render::cursor_size(state.core.config.theme.cursor_size).to_string(),
+            )
             .env("SOOPR_GREETER_CONFIG", &state.core.config_path)
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_SOCKET")

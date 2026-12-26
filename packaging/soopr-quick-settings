@@ -516,6 +516,7 @@ class QuickSettings(WifiPanel):
         )
         self.subpanel_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
                                     css_classes=["subpanel"])
+        self.window.soopr_motion.register(self.subpanel_revealer)
         self.subpanel_revealer.set_child(self.subpanel_box)
         card.append(self.subpanel_revealer)
 
