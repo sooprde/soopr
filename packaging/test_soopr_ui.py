@@ -29,12 +29,12 @@ class ShellTests(unittest.TestCase):
         return window
 
     @staticmethod
-    def present(window):
+    def present(window, ready=lambda: True):
         import time
         window.present()
         ctx = ui.GLib.MainContext.default()
         deadline = time.monotonic() + 0.5
-        while window.get_width() <= 0 and time.monotonic() < deadline:
+        while (window.get_width() <= 0 or not ready()) and time.monotonic() < deadline:
             ctx.iteration(False)
             time.sleep(0.002)
         while ctx.pending():
@@ -214,20 +214,78 @@ class ShellTests(unittest.TestCase):
 
     def test_launcher_yields_to_picker_and_returns_after_cancel_or_selection(self):
         view, root = self.launcher_view([])
+        (root / "soopr.toml").write_text('[default_apps]\nfile_picker = "gtk"\n')
         self.present(view.window)
         for folder in (True, False):
-            picker = Mock()
-            with patch.object(Gtk, "FileDialog", return_value=picker):
+            with patch.object(ui.Gio.Subprocess, "new") as spawn:
                 view.choose(Mock(), folder)
                 self.assertFalse(view.window.get_visible())
-                request = picker.select_folder if folder else picker.open
-                parent, _, selected = request.call_args.args
-                self.assertIsNone(parent)
-                picker.select_folder_finish.return_value = None
-                picker.open_finish.return_value.get_path.return_value = str(root / "file")
-                selected(picker, Mock())
+                self.assertEqual(spawn.call_args.args[0][:2], ["soopr-files",
+                                 "--pick-folder" if folder else "--pick-file"])
+                picker = spawn.return_value
+                picker.get_successful.return_value = not folder
+                picker.get_exit_status.return_value = 1 if folder else 0
+                picker.communicate_utf8_finish.return_value = True, "" if folder else str(root / "file"), None
+                picker.communicate_utf8_async.call_args.args[-1](picker, None)
                 self.assertTrue(view.window.get_visible())
                 self.assertEqual(len(view.shortcuts), 0 if folder else 1)
+
+    def test_shortcut_picker_reopens_after_icon_choice(self):
+        view, root = self.launcher_view([])
+        self.present(view.window)
+        (root / "soopr.toml").write_text('[default_apps]\nfile_picker = "gtk"\n')
+        view.dropdown.popup()
+        icon = root / "custom.svg"
+        icon.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>')
+        options = list(view.dropdown.get_child())
+        self.assertFalse(any(isinstance(widget, Gtk.Entry) for widget in options))
+        button = options[2]
+        self.assertEqual(button.get_label(), "Choose Icon Image...")
+        with patch.object(ui.Gio.Subprocess, "new") as spawn:
+            picker = spawn.return_value
+            button.emit("clicked")
+            self.assertEqual(spawn.call_args.args[0][:2], ["soopr-files", "--pick-image"])
+            picker.communicate_utf8_finish.return_value = True, str(icon), None
+            picker.communicate_utf8_async.call_args.args[-1](picker, None)
+            self.present(view.window, lambda: bool(view.shortcut_icon))
+            self.assertEqual(view.shortcut_icon, str(icon))
+            view.dropdown.get_child().get_first_child().get_next_sibling().emit("clicked")
+            picker.communicate_utf8_finish.return_value = True, str(root), None
+            picker.communicate_utf8_async.call_args.args[-1](picker, None)
+        self.assertEqual(view.icons, {"path:" + str(root): str(icon)})
+
+    def test_icon_overrides_and_reset(self):
+        app = launcher["Item"]("Editor", "org.test.Editor")
+        view, root = self.launcher_view([app])
+        path = root / "Docs"
+        path.mkdir()
+        svg = root / "custom.svg"
+        svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">'
+                       '<circle cx="12" cy="12" r="10" fill="red"/></svg>')
+        view.update(path, "Docs", view.validate_icon(str(svg)))
+        key = view.matches[0].key
+        view.update(path, "Renamed")
+        view.apply_icon(Mock(), app, "folder")
+        icons = launcher["read_icons"](view.icon_file)
+        self.assertEqual(icons, {key: str(svg), app.key: "folder"})
+        self.assertEqual(launcher["custom_icon"](icons[key], 48, 2).get_overflow(), Gtk.Overflow.HIDDEN)
+        view.apply_icon(Mock(), app, "")
+        self.assertEqual(launcher["read_icons"](view.icon_file), {key: str(svg)})
+        view.update(path, None)
+        self.assertEqual(launcher["read_icons"](view.icon_file), {})
+
+    def test_electron_shortcut(self):
+        view, root = self.launcher_view([])
+        target = root / "antigravity-app"
+        target.write_bytes(b"\x7fELF")
+        target.chmod(0o755)
+        (root / "chrome-sandbox").touch()
+        view.update(target, "Demo")
+        with patch.object(subprocess, "Popen") as spawn, patch.object(view.window, "close"):
+            view.launch(view.matches[0])
+        self.assertEqual(spawn.call_args.args[0], [str(target), "--no-sandbox"])
+        self.assertEqual(spawn.call_args.kwargs["cwd"], str(root))
+        self.assertTrue(spawn.call_args.kwargs["start_new_session"])
 
     def test_launcher_catalog(self):
         entries = []
@@ -316,6 +374,15 @@ class ShellTests(unittest.TestCase):
             ("Path", str(desktop)), ("Terminal", "Yes"), ("Categories", "Utility;"),
         ], overflow=True)
 
+    def test_frameless_builtin_icons(self):
+        view, _ = self.launcher_view([])
+        for ident in ("soopr-settings", "soopr-files", "soopy", "soopr-wallpaper-picker"):
+            tile = view.tile(launcher["Item"](ident, ident))
+            icon = tile.get_child().get_child().get_first_child()
+            self.assertIsInstance(icon, Gtk.DrawingArea)
+            self.assertFalse(icon.has_css_class("system-icon"))
+        self.assertNotIn("system-icon", launcher["CSS"])
+
     def test_launcher_tiles_and_menus(self):
         apps = [launcher["Item"]("Editor", "editor"), launcher["Item"]("Settings", "soopr-settings")]
         view, root = self.launcher_view(apps)
@@ -326,7 +393,7 @@ class ShellTests(unittest.TestCase):
             self.assertIsInstance(tile, Gtk.Button)
             self.assertTrue(tile.has_css_class("tile"))
             box = tile.get_child().get_child()
-            self.assertEqual(box.get_first_child().has_css_class("system-icon"), index == 1)
+            self.assertFalse(box.get_first_child().has_css_class("system-icon"))
             self.assertTrue(box.get_last_child().has_css_class("caption"))
             self.assertTrue(any(isinstance(g, Gtk.GestureClick) and g.get_button() == 3
                                 for g in tile.observe_controllers()))

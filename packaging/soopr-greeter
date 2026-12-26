@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""One transient greetd conversation, or a safe standalone GTK preview."""
+import argparse
+import os
+import sys
+
+if __name__ == "__main__" and "--preview" not in sys.argv:
+    import ctypes
+    import gi
+    ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell
+
+import greetd_client as ipc
+import soopr_login as login
+from soopr_ui import Gdk, Gio, GLib, Gtk
+
+
+class Greeter:
+    def __init__(self, window, config, preview=False, preset=None):
+        self.window = window
+        self.form, self.power = login.surface(window, config, preview, preset)
+        self.preview = preview
+        self.conversation = ipc.Conversation(ipc.PreviewClient() if preview else ipc.GreetdClient())
+        self.accepted = False
+        users = ipc.human_users() or (["Preview"] if preview else [])
+        self.manual = Gtk.Entry(placeholder_text="Username", text=users[0] if users else "")
+        self.form.append(self.manual)
+        self.prompt = login.Prompt(self.form, self.submit)
+        self.manual.connect("activate", lambda *_: self.prompt.entry.grab_focus())
+        self.manual.connect("changed", lambda *_: self.prompt.entry.set_text(""))
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.key)
+        window.add_controller(keys)
+        self.focus()
+
+    def focus(self):
+        self.prompt.entry.grab_focus()
+
+    def key(self, _, key, *_args):
+        if key != Gdk.KEY_Escape:
+            return False
+        if self.conversation.pending and self.form.get_sensitive():
+            self.form.set_sensitive(False)
+            login.work(self.conversation.cancel, lambda _: self.finished(("reset", "")))
+        elif self.preview:
+            self.window.close()
+        else:
+            self.prompt.entry.set_text("")
+        return True
+
+    def submit(self):
+        if not self.form.get_sensitive():
+            return
+        name = self.manual.get_text().strip()
+        if not name:
+            self.prompt.feedback("Enter your username", True)
+            self.manual.grab_focus()
+            return
+        answer = self.prompt.entry.get_text()
+        self.prompt.entry.set_text("")
+        self.form.set_sensitive(False)
+
+        def notify(kind, text):
+            GLib.idle_add(self.prompt.feedback, text, kind == "error")
+        login.work(lambda: self.conversation.submit(name, answer, ipc.SOOPR_SESSION, notify), self.finished)
+
+    def finished(self, result):
+        kind, text = result
+        if kind == "success":
+            self.accepted = True
+            self.window.get_application().quit()
+            return
+        self.form.set_sensitive(True)
+        pending = kind in ("visible", "secret")
+        self.manual.set_sensitive(not pending)
+        entry = self.prompt.entry
+        entry.set_visibility(kind == "visible")
+        entry.set_input_purpose(Gtk.InputPurpose.FREE_FORM if kind == "visible" else Gtk.InputPurpose.PASSWORD)
+        entry.set_placeholder_text(text if pending else "Password")
+        self.prompt.feedback(text, kind == "error")
+        if not self.power.open:
+            self.focus()
+
+
+def layer(window, monitor, background):
+    shell = Gtk4LayerShell
+    shell.init_for_window(window)
+    shell.set_monitor(window, monitor)
+    shell.set_namespace(window, "soopr-wallpaper" if background else "soopr-greeter")
+    shell.set_layer(window, shell.Layer.BACKGROUND if background else shell.Layer.OVERLAY)
+    shell.set_exclusive_zone(window, -1)
+    for edge in (shell.Edge.TOP, shell.Edge.BOTTOM, shell.Edge.LEFT, shell.Edge.RIGHT):
+        shell.set_anchor(window, edge, True)
+    if not background:
+        shell.set_keyboard_mode(window, shell.KeyboardMode.EXCLUSIVE)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--preset", type=str.lower, choices=[*login.PRESETS, "mocha", "latte"])
+    args = parser.parse_args(argv)
+    preset = {"mocha": "catppuccin-mocha", "latte": "catppuccin-latte"}.get(args.preset, args.preset)
+    if not args.preview and not os.getenv("GREETD_SOCK"):
+        parser.error("GREETD_SOCK is unset. Use --preview outside greetd.")
+    GLib.set_prgname("soopr-greeter")
+    app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
+    config = login.system_config()
+    view = None
+
+    def activate(application):
+        nonlocal view
+        window = Gtk.ApplicationWindow(application=application, decorated=False,
+                                       title="soopr-greeter", css_classes=["shell"])
+        if args.preview:
+            window.fullscreen()
+        else:
+            monitors = window.get_display().get_monitors()
+            for monitor in monitors:
+                background = Gtk.Window(application=application, decorated=False)
+                layer(background, monitor, True)
+                picture = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+                picture.set_filename(login.wallpaper(config))
+                background.set_child(picture)
+                background.present()
+            layer(window, monitors.get_item(0), False)
+            window.connect("close-request", lambda *_: True)
+        view = Greeter(window, config, args.preview, preset)
+        window.present()
+
+    def start(application):
+        try:
+            activate(application)
+        except Exception:
+            application.quit()
+            raise
+
+    app.connect("activate", start)
+    status = app.run([])
+    if view:
+        view.conversation.client.close()
+        if args.preview or view.accepted:
+            return status
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -94,9 +94,10 @@ impl State {
         let win_id = self.core.surface_to_window.get(&surface.id())?;
         let win = self.core.windows.get(*win_id)?;
         let geo = window_geometry_offset(surface);
+        let header = win.header_height(self.core.layout.window_placement(win_id)?);
         Some(Point::from((
             win.render_rect.x.round() - f64::from(geo.x),
-            win.render_rect.y.round() - f64::from(geo.y),
+            win.render_rect.y.round() + f64::from(header) - f64::from(geo.y),
         )))
     }
 
@@ -150,6 +151,7 @@ impl State {
             };
             if inside {
                 constraint.activate();
+                self.core.shake = Default::default();
             }
         });
     }
@@ -242,7 +244,16 @@ impl State {
         delta_unaccel: Point<f64, Logical>,
         time: InputTime,
     ) -> Option<Point<f64, Logical>> {
-        let Some(constraint) = self.active_pointer_constraint() else {
+        let constraint = self.active_pointer_constraint();
+        self.core.clock.sync_live();
+        self.core.shake.motion(
+            self.core.clock.now(),
+            delta.x,
+            delta.y,
+            self.core.config.input.shake_cursor && !self.core.session_lock.is_locked(),
+            constraint.is_some(),
+        );
+        let Some(constraint) = constraint else {
             return Some(target);
         };
         let pointer = self.core.pointer.clone();

@@ -556,17 +556,15 @@ fn reload_notification_daemon(has_mako: bool, has_swaync: bool) -> bool {
         }
     }
     if has_swaync {
-        match Command::new("swaync-client")
-            .args(["-rs", "-sw"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            Ok(st) if st.success() => reloaded = true,
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => {}
+        // Reload positions before styling the new control center.
+        for flag in ["-R", "-rs"] {
+            reloaded |= Command::new("swaync-client")
+                .args([flag, "-sw"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
         }
     }
     reloaded
@@ -606,19 +604,27 @@ fn desktop_payload(palette: &SemanticPalette) -> String {
         .or_else(|| home.as_ref().map(|h| h.join(".local/share")));
     let dirs =
         std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    let installed = std::env::split_paths(&dirs)
-        .chain(data)
+    let roots = || std::env::split_paths(&dirs).chain(data.clone());
+    let installed = roots()
         .map(|d| d.join("themes"))
-        .chain(home.map(|h| h.join(".themes")))
+        .chain(home.as_ref().map(|h| h.join(".themes")))
         .any(|dir| dir.join(theme).join("gtk-3.0/gtk.css").is_file());
-    if installed {
-        payload
-    } else {
-        payload.replace(
+    let mut payload = payload;
+    if !installed {
+        payload = payload.replace(
             &format!("gtk-theme='{theme}'"),
             &format!("gtk-theme='{fallback}'"),
-        )
+        );
     }
+    let icons = resolve_icon_theme_for_polarity(&palette.gtk.icon_theme, palette.polarity);
+    if !roots()
+        .map(|d| d.join("icons"))
+        .chain(home.map(|h| h.join(".icons")))
+        .any(|dir| dir.join(&icons).join("index.theme").is_file())
+    {
+        payload = payload.replace(&format!("icon-theme='{icons}'"), "icon-theme='Adwaita'");
+    }
+    payload
 }
 
 fn load_interface(payload: &str) -> bool {
@@ -684,15 +690,65 @@ fn update_ini(input: &str, section: &str, entries: &[(&str, String)]) -> String 
     result
 }
 
+const BUTTON_LAYOUT: &str = ":minimize,maximize,close";
+
 fn update_gtk_settings(input: &str, polarity: ThemePolarity) -> String {
     update_ini(
         input,
         "Settings",
-        &[(
-            "gtk-application-prefer-dark-theme",
-            u8::from(polarity == ThemePolarity::Dark).to_string(),
-        )],
+        &[
+            (
+                "gtk-application-prefer-dark-theme",
+                u8::from(polarity == ThemePolarity::Dark).to_string(),
+            ),
+            ("gtk-decoration-layout", BUTTON_LAYOUT.into()),
+        ],
     )
+}
+
+/// Publish the same installed theme and icon names as dconf, including when
+/// bootstrapping before the session bus clients and the authentication agent.
+pub fn sync_gtk3_files(
+    root: &Path,
+    cache: &Path,
+    palette: &SemanticPalette,
+) -> Result<(), ThemeError> {
+    let dir = root.join("gtk-3.0");
+    let payload = desktop_payload(palette);
+    let mut settings = vec![
+        (
+            "gtk-application-prefer-dark-theme",
+            u8::from(palette.polarity == ThemePolarity::Dark).to_string(),
+        ),
+        ("gtk-decoration-layout", BUTTON_LAYOUT.into()),
+    ];
+    for (key, value) in gsettings_entries(&payload, false) {
+        let name = match key {
+            "gtk-theme" => "gtk-theme-name",
+            "icon-theme" => "gtk-icon-theme-name",
+            _ => continue,
+        };
+        settings.push((name, value.trim_matches('\'').to_owned()));
+    }
+    update_settings_file(&dir.join("settings.ini"), |s| {
+        update_ini(s, "Settings", &settings)
+    })?;
+    update_settings_file(&dir.join("gtk.css"), |input| {
+        let path = cache
+            .join("gtk3.css")
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let import = format!("@import url(\"{path}\");");
+        const DEFAULT_IMPORT: &str = "@import url(\"../../.cache/soopr/theme/gtk3.css\");";
+        if input.contains(DEFAULT_IMPORT) {
+            input.replace(DEFAULT_IMPORT, &import)
+        } else if input.contains("gtk3.css") {
+            input.to_owned()
+        } else {
+            format!("{import}\n{input}")
+        }
+    })
 }
 
 fn sync_gtk_settings(path: &Path, polarity: ThemePolarity) -> Result<(), ThemeError> {
@@ -968,11 +1024,9 @@ pub fn orchestrate_live_sync(
             let (name, size) = cursor_settings(palette);
             let size = size.to_string();
             if let Some(root) = crate::default_user_config_root() {
-                for version in ["gtk-3.0", "gtk-4.0"] {
-                    let path = root.join(version).join("settings.ini");
-                    if let Err(error) = sync_gtk_settings(&path, palette.polarity) {
-                        tracing::warn!(?path, ?error, "Could not sync GTK color preference");
-                    }
+                let path = root.join("gtk-4.0/settings.ini");
+                if let Err(error) = sync_gtk_settings(&path, palette.polarity) {
+                    tracing::warn!(?path, ?error, "Could not sync GTK color preference");
                 }
             }
             // Publish to future D-Bus/systemd clients without unsafe process-wide setenv.
@@ -993,9 +1047,16 @@ pub fn orchestrate_live_sync(
             }
             let payload = desktop_payload(palette);
             let loaded = load_interface(&payload);
-            for (key, value) in gsettings_entries(&payload, loaded) {
+            let interface = gsettings_entries(&payload, loaded)
+                .map(|(key, value)| ("org.gnome.desktop.interface", key, value));
+            let buttons = (
+                "org.gnome.desktop.wm.preferences",
+                "button-layout",
+                BUTTON_LAYOUT,
+            );
+            for (schema, key, value) in interface.chain([buttons]) {
                 if !Command::new("gsettings")
-                    .args(["set", "org.gnome.desktop.interface", key, value])
+                    .args(["set", schema, key, value])
                     .output()
                     .is_ok_and(|out| out.status.success())
                 {
@@ -1122,11 +1183,48 @@ mod tests {
             assert_eq!(
                 update_gtk_settings("", palette.polarity),
                 format!(
-                    "[Settings]\ngtk-application-prefer-dark-theme={}\n",
+                    "[Settings]\ngtk-application-prefer-dark-theme={}\ngtk-decoration-layout=:minimize,maximize,close\n",
                     u8::from(dark)
                 )
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gtk3_dialog_settings_match_desktop_and_preserve_user_css()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("soopr-gtk-dialog-{}", std::process::id()));
+        let dir = root.join("gtk-3.0");
+        let cache = root.join("cache");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("gtk.css"), "/* user styles */\n")?;
+        fs::write(
+            dir.join("settings.ini"),
+            "[Settings]\ngtk-icon-theme-name=Missing\ngtk-font-name=Inter 11\n",
+        )?;
+        for preset in ["dark", "light", "catppuccin-mocha", "catppuccin-latte"] {
+            let palette = SemanticPalette::load_preset(preset, &[], crate::PolarityPolicy::Auto)?;
+            sync_gtk3_files(&root, &cache, &palette)?;
+            let settings = fs::read_to_string(dir.join("settings.ini"))?;
+            let css = fs::read_to_string(dir.join("gtk.css"))?;
+            assert!(css.contains("/* user styles */"));
+            assert_eq!(css.matches("gtk3.css").count(), 1);
+            assert!(settings.contains("gtk-font-name=Inter 11"));
+            assert_eq!(settings.matches("gtk-icon-theme-name=").count(), 1);
+            for (name, key) in [
+                ("gtk-theme-name", "gtk-theme"),
+                ("gtk-icon-theme-name", "icon-theme"),
+            ] {
+                let value = settings
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("{name}=")))
+                    .ok_or("missing setting")?;
+                assert!(!value.is_empty());
+                assert!(desktop_payload(&palette).contains(&format!("{key}='{value}'")));
+            }
+        }
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -1139,11 +1237,11 @@ mod tests {
             sync_gtk_settings(&path, ThemePolarity::Dark)?;
             assert_eq!(
                 fs::read_to_string(&path)?,
-                "[Settings]\ngtk-application-prefer-dark-theme=1\n"
+                "[Settings]\ngtk-application-prefer-dark-theme=1\ngtk-decoration-layout=:minimize,maximize,close\n"
             );
             fs::write(
                 &path,
-                "# keep\n[Settings]\ngtk-font-name=Inter 11\ngtk-application-prefer-dark-theme = 1\n[Other]\ngtk-application-prefer-dark-theme=42\n",
+                "# keep\n[Settings]\ngtk-font-name=Inter 11\ngtk-decoration-layout=\ngtk-application-prefer-dark-theme = 1\n[Other]\ngtk-application-prefer-dark-theme=42\n",
             )?;
             for (polarity, value) in [(ThemePolarity::Light, 0), (ThemePolarity::Dark, 1)] {
                 sync_gtk_settings(&path, polarity)?;
@@ -1151,7 +1249,7 @@ mod tests {
                 assert_eq!(
                     text,
                     format!(
-                        "# keep\n[Settings]\ngtk-application-prefer-dark-theme={value}\ngtk-font-name=Inter 11\n[Other]\ngtk-application-prefer-dark-theme=42\n"
+                        "# keep\n[Settings]\ngtk-application-prefer-dark-theme={value}\ngtk-decoration-layout=:minimize,maximize,close\ngtk-font-name=Inter 11\n[Other]\ngtk-application-prefer-dark-theme=42\n"
                     )
                 );
                 assert_eq!(update_gtk_settings(&text, polarity), text);

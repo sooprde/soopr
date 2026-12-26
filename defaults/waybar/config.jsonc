@@ -19,14 +19,25 @@
     ],
     "modules-right": [
         "tray",
+        "custom/recording",
         "custom/minimized",
         "custom/ws-mode",
         "custom/control-center",
+        "custom/clipboard",
         "clock",
+        "wireplumber",
         "custom/network",
         "custom/battery",
         "custom/power"
     ],
+    "custom/recording": {
+        "exec": "PATH=/usr/local/bin:$PATH soopr-record status",
+        "interval": "once",
+        "signal": 12,
+        "exec-on-event": false,
+        "hide-empty-text": true,
+        "tooltip-format": "Recording · Shift+Print to stop"
+    },
     "custom/power": {
         "format": "​",
         "tooltip-format": "Power Menu",
@@ -39,6 +50,7 @@
         "tooltip": true
     },
     "temperature": {
+        "on-click": "soopr-monitor",
         "interval": 3,
         "critical-threshold": 85,
         "format": "{temperatureC}°C",
@@ -93,7 +105,12 @@
     "custom/control-center": {
         "format": "󱕂",
         "tooltip-format": "Control Center",
-        "on-click": "swaync-client -t -sw"
+        "on-click": "soopr-panel swaync"
+    },
+    "custom/clipboard": {
+        "format": "󰅌",
+        "tooltip-format": "Clipboard",
+        "on-click": "soopr-clipboard"
     },
     "clock": {
         "format": "{:%a %I:%M %p}",
@@ -101,6 +118,17 @@
         "tooltip": true,
         "tooltip-format": "{:%A, %d %B %Y\n%I:%M:%S %p}",
         "on-click": "soopr-clock"
+    },
+    "wireplumber": {
+        "only-physical": false,
+        "format": "󰕾",
+        "format-muted": "󰖁",
+        "max-volume": 200,
+        "on-click": "soopr-quick-settings --mode sound",
+        "on-click-right": "sooprctl volume mute",
+        "on-click-middle": "sooprctl volume mute",
+        "on-scroll-up": "sooprctl volume up",
+        "on-scroll-down": "sooprctl volume down"
     },
     "custom/network": {
         "exec": "exec sooprctl network --waybar",

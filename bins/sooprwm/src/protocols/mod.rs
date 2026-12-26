@@ -19,6 +19,7 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::LoopHandle,
+        wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDefaultMode,
         wayland_server::{DisplayHandle, protocol::wl_output::WlOutput},
     },
     wayland::{
@@ -57,6 +58,7 @@ use smithay::{
         },
         session_lock::SessionLockManagerState,
         shell::{
+            kde::decoration::KdeDecorationState,
             wlr_layer::WlrLayerShellState,
             xdg::{XdgShellState, decoration::XdgDecorationState, dialog::XdgDialogState},
         },
@@ -111,6 +113,7 @@ pub struct WaylandProtocolStates {
         reason = "Keeps zxdg_decoration_manager_v1 global alive for Display lifetime"
     )]
     pub xdg_decoration_state: XdgDecorationState,
+    pub kde_decoration_state: KdeDecorationState,
     #[expect(
         dead_code,
         reason = "Keeps xdg_wm_dialog_v1 global alive for Display lifetime"
@@ -272,6 +275,9 @@ impl WaylandProtocolStates {
             PresentationState::new::<State>(display_handle, libc::CLOCK_MONOTONIC as u32);
         let xdg_shell_state = XdgShellState::new::<State>(display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<State>(display_handle);
+        // GTK3 checks this global before deciding to build a default titlebar.
+        let kde_decoration_state =
+            KdeDecorationState::new::<State>(display_handle, KdeDefaultMode::Server);
         let xdg_dialog_state = XdgDialogState::new::<State>(display_handle);
         let xdg_activation_state = XdgActivationState::new::<State>(display_handle);
 
@@ -394,6 +400,7 @@ impl WaylandProtocolStates {
                 presentation_state,
                 xdg_shell_state,
                 xdg_decoration_state,
+                kde_decoration_state,
                 xdg_dialog_state,
                 xdg_activation_state,
                 xdg_toplevel_icon_state,

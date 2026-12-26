@@ -44,6 +44,8 @@ uniform vec2 u_geo_size;
 uniform vec2 u_tex_to_geo;
 uniform vec2 u_geo_offset;
 uniform float u_corner_radius;
+uniform vec4 u_bar_tint;
+uniform float u_left_rail;
 uniform float u_scale;
 
 float rounded_box_sdf(vec2 p, vec2 half_size, float r) {
@@ -61,10 +63,37 @@ void main() {
     vec2 half_size = u_geo_size * 0.5;
     float r = min(u_corner_radius, min(half_size.x, half_size.y));
 
+    // The two corners against the bar meet the native concave fillets.
+    if (u_bar_tint.a > 0.0 && (u_left_rail > 0.5 ? local_pos.x < half_size.x : local_pos.y < half_size.y)) {
+        r = 0.0;
+    }
     float dist = rounded_box_sdf(local_pos - half_size, half_size, r);
     float half_px = 0.5 / max(u_scale, 0.5);
     float clip_mask = smoothstep(-half_px, half_px, -dist);
 
+    // Normalize only flat glass, preserving text, widgets, transparent
+    // margins and outer corner coverage. GTK can partially cover the last
+    // column at fractional scale even on the square part of a popup.
+    if (u_bar_tint.a > 0.0 && color.a > 0.0) {
+        vec2 edge = half_size - abs(local_pos - half_size);
+        // Split the square side and the adjacent native sprite at a
+        // single physical pixel boundary. Only the outer curve needs AA.
+        bool rail = u_left_rail > 0.5;
+        float depth = rail ? local_pos.x : local_pos.y;
+        float extent = rail ? u_geo_size.x : u_geo_size.y;
+        float lateral = rail ? edge.y : edge.x;
+        bool square = depth >= 0.0 && depth < extent - 20.0;
+        if (square) {
+            clip_mask = step(0.0, lateral);
+        }
+        bool side = square && min(lateral, depth) * u_scale < 1.0;
+        float coverage = color.a / u_bar_tint.a;
+        vec3 delta = abs(color.rgb - u_bar_tint.rgb * coverage);
+        if ((abs(color.a - u_bar_tint.a) < 1.5 / 255.0 || (side && coverage < 1.0))
+            && all(lessThan(delta, vec3(1.6 / 255.0)))) {
+            color = u_bar_tint;
+        }
+    }
     color *= (alpha * clip_mask);
 
 #if defined(DEBUG_FLAGS)
@@ -468,6 +497,7 @@ uniform vec2 u_clip_size_phys;
 uniform float u_corner_radius_phys;
 uniform float u_alpha;
 uniform float u_has_mask;
+uniform float u_seam;
 uniform float u_ignore_alpha;
 varying vec2 v_screen_uv;
 varying vec2 v_local_phys;
@@ -481,6 +511,9 @@ float rounded_box_sdf(vec2 p, vec2 half_size, float r) {
 void main() {
     vec2 half_size = u_clip_size_phys * 0.5;
     float r = min(u_corner_radius_phys, min(half_size.x, half_size.y));
+    if (u_seam > 0.5 && (u_seam > 1.5 ? v_local_phys.x < half_size.x : v_local_phys.y < half_size.y)) {
+        r = 0.0;
+    }
     float dist = rounded_box_sdf(v_local_phys - half_size, half_size, r);
     float clip_mask = smoothstep(-0.5, 0.5, -dist);
     if (clip_mask <= 0.0) {
@@ -685,6 +718,7 @@ pub struct RawCompositeProgram {
     pub u_blur_tex: ffi::types::GLint,
     pub u_mask_tex: ffi::types::GLint,
     pub u_mask_tex_mat: ffi::types::GLint,
+    pub u_seam: ffi::types::GLint,
     pub u_has_mask: ffi::types::GLint,
     pub u_ignore_alpha: ffi::types::GLint,
 }
@@ -757,6 +791,7 @@ impl KawaseRawPrograms {
                 u_blur_tex: gl.GetUniformLocation(comp_prog, c"u_blur_tex".as_ptr()),
                 u_mask_tex: gl.GetUniformLocation(comp_prog, c"u_mask_tex".as_ptr()),
                 u_mask_tex_mat: gl.GetUniformLocation(comp_prog, c"u_mask_tex_mat".as_ptr()),
+                u_seam: gl.GetUniformLocation(comp_prog, c"u_seam".as_ptr()),
                 u_has_mask: gl.GetUniformLocation(comp_prog, c"u_has_mask".as_ptr()),
                 u_ignore_alpha: gl.GetUniformLocation(comp_prog, c"u_ignore_alpha".as_ptr()),
             };
@@ -819,6 +854,8 @@ impl CompiledShaders {
             CLIPPED_SURFACE_FRAG,
             &[
                 UniformName::new("u_geo_size", UniformType::_2f),
+                UniformName::new("u_bar_tint", UniformType::_4f),
+                UniformName::new("u_left_rail", UniformType::_1f),
                 UniformName::new("u_tex_to_geo", UniformType::_2f),
                 UniformName::new("u_geo_offset", UniformType::_2f),
                 UniformName::new("u_corner_radius", UniformType::_1f),

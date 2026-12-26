@@ -5,6 +5,7 @@
 set -eu
 
 export XDG_CURRENT_DESKTOP=soopr
+export GTK_USE_PORTAL=1
 export XDG_SESSION_DESKTOP=soopr
 export XDG_SESSION_TYPE=wayland
 export XCURSOR_THEME="${XCURSOR_THEME:-catppuccin-mocha-light-cursors}"
@@ -58,36 +59,56 @@ else
     SOOPRWM_BIN="sooprwm"
 fi
 
-# If launched from a bare TTY without an active D-Bus user bus, wrap in `dbus-run-session`
-# so Waybar, SwayNC, portals, and dconf work reliably out of the box.
+# Prefer the same user bus as systemd and WirePlumber on a bare TTY.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+fi
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
     exec dbus-run-session -- "${SELF_PATH}" "$@"
 fi
 
-if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-    dbus-update-activation-environment --systemd \
-        XDG_CURRENT_DESKTOP \
-        XDG_SESSION_DESKTOP \
-        XDG_SESSION_TYPE \
-        MOZ_ENABLE_WAYLAND \
-        QT_QPA_PLATFORM \
-        ${QT_QPA_PLATFORMTHEME:+QT_QPA_PLATFORMTHEME} \
-        SDL_VIDEODRIVER \
-        ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true
-elif command -v systemctl >/dev/null 2>&1; then
-    systemctl --user import-environment \
-        XDG_CURRENT_DESKTOP \
-        XDG_SESSION_DESKTOP \
-        XDG_SESSION_TYPE \
-        MOZ_ENABLE_WAYLAND \
-        QT_QPA_PLATFORM \
-        ${QT_QPA_PLATFORMTHEME:+QT_QPA_PLATFORMTHEME} \
-        SDL_VIDEODRIVER \
-        ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true
+case "${1:-}" in
+    --bluetooth|--session)
+        exec python3 "$SCRIPT_DIR/soopr_equalizer.py" "$@" ;;
+    --session-ready)
+        # sooprwm has now bound the actual socket. Publish before any audio
+        # client starts, including Waybar and the optional filter chain.
+        : "${WAYLAND_DISPLAY:?Missing compositor display}"
+        set -- WAYLAND_DISPLAY GTK_USE_PORTAL XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
+            MOZ_ENABLE_WAYLAND QT_QPA_PLATFORM ${QT_QPA_PLATFORMTHEME:+QT_QPA_PLATFORMTHEME} \
+            SDL_VIDEODRIVER ELECTRON_OZONE_PLATFORM_HINT
+        timeout 3 dbus-update-activation-environment --systemd "$@" || true
+        timeout 3 systemctl --user import-environment "$@" || true
+        timeout 5 systemctl --user start pipewire.service pipewire-pulse.service wireplumber.service || true
+        exit 0 ;;
+esac
+
+# WirePlumber 0.5 policy for devices connected outside the desktop controls.
+# Do not replace an existing user policy or restart a running audio graph.
+policy="${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d"
+rule="$policy/51-soopr-bluetooth-autoswitch.conf"
+if [ ! -e "$rule" ]; then
+    mkdir -p "$policy" && (set -C; cat > "$rule" <<'EOF'
+monitor.bluez.rules = [
+  { matches = [ { device.name = "~bluez_card[.].*" } ]
+    actions = { update-props = { bluez5.auto-connect = [ a2dp_sink ] } } }
+  { matches = [ { node.name = "~bluez_output[.].*" media.class = "Audio/Sink" } ]
+    actions = { update-props = { priority.session = 2000 } } }
+]
+EOF
+    ) || echo "Could not install Bluetooth routing policy" >&2
 fi
+export SOOPR_SESSION_LAUNCHER="$SELF_PATH"
 
 if [ -n "${HOME:-}" ] && [ -d "${HOME}" ]; then
     cd -- "${HOME}" || true
+fi
+
+# The compositor launches the Polkit agent in parallel with its theme daemon.
+# Publish GTK 3 files synchronously before either process can read them.
+if command -v sooprtheme >/dev/null 2>&1; then
+    export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:${XDG_CACHE_HOME:-$HOME/.cache}/soopr/theme"
+    sooprtheme reload --no-sync >/dev/null || echo "Could not prepare soopr GTK settings" >&2
 fi
 
 exec "${SOOPRWM_BIN}" --backend tty "$@"

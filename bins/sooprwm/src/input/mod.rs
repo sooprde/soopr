@@ -1,6 +1,8 @@
 pub mod constraints;
 pub mod grabs;
 pub mod resize;
+pub(crate) mod shake;
+pub mod volume;
 
 use std::{
     borrow::Cow,
@@ -25,7 +27,8 @@ use smithay::{
         Seat, SeatHandler, SeatState,
         dnd::{DndFocus, Source},
         keyboard::{
-            FilterResult, KeyboardTarget, Keysym, KeysymHandle, ModifiersState, keysyms as xkb,
+            FilterResult, KeyboardTarget, Keysym, KeysymHandle, LedState, ModifiersState,
+            keysyms as xkb,
         },
         pointer::{
             AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
@@ -75,13 +78,18 @@ use soopr_ipc::SOOPR_SOCKET_ENV;
 use crate::{
     backend::Backend,
     input::constraints::is_input_grab_escape_hatch,
-    protocols::layer::{hit_test_desktop_layer, surface_has_standard_or_fast_buffer},
+    protocols::layer::{
+        hit_test_desktop_layer, panel_namespace, surface_has_standard_or_fast_buffer,
+    },
     render::window_geometry_offset,
     state::{HeaderAction, HeaderPress, State, header_buttons},
 };
 
 /// Ordered terminal candidates spawned by `Super+Return` (`02_WM_SPEC.md` §4.2 + M1/M2 contract).
 const TERMINAL_CANDIDATES: &[&str] = &["kitty", "foot", "weston-terminal"];
+
+/// Shell-free graphical file manager fallbacks used only if `soopr-files` is missing.
+const FILE_MANAGER_FALLBACKS: &[&str] = &["dolphin", "thunar", "nautilus"];
 
 /// Surface target eligible to hold Wayland keyboard focus.
 #[derive(Debug, Clone, PartialEq)]
@@ -497,6 +505,16 @@ impl SeatHandler for State {
         &mut self.core.protocols.seat_state
     }
 
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, leds: LedState) {
+        if let Backend::Tty(tty) = &mut self.backend {
+            for device in &mut tty.input_devices {
+                if device.has_capability(smithay::reexports::input::DeviceCapability::Keyboard) {
+                    device.led_update(leds.into());
+                }
+            }
+        }
+    }
+
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&Self::KeyboardFocus>) {
         let dh = &self.core.display_handle;
         let client = focused
@@ -607,8 +625,113 @@ pub fn clamp_point_to_monitors(
 
 #[derive(Debug)]
 enum InterceptedKeyAction {
-    Bind(BindAction),
+    Bind(BindAction, bool),
     VtSwitch(i32),
+    Hardware(&'static [&'static str]),
+}
+
+fn media_step(action: &BindAction) -> bool {
+    let BindAction::Spawn(argv) = action else {
+        return false;
+    };
+    let Some((program, args)) = argv.split_first() else {
+        return false;
+    };
+    let name = std::path::Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str());
+    match name {
+        Some("brightnessctl") => args.iter().any(|s| s == "set" || s == "s"),
+        // Only repeat changes handled by the detent. Never synthesize
+        // uncapped volume commands for arbitrary user-defined spawns.
+        Some("wpctl") => volume::Press::from_wpctl(args, true)
+            .is_some_and(|press| press.action != soopr_ipc::VolumeAction::Mute),
+        _ => false,
+    }
+}
+
+fn press_binding(
+    map: &soopr_config::CompiledKeymap,
+    query: KeyLookupQuery<'_>,
+) -> Option<Option<BindAction>> {
+    let action = map.match_key(query).or_else(|| {
+        // Some firmware reports SysRq or KEY_SELECTIVE_SCREENSHOT without Print.
+        matches!(query.raw_keysym, xkb::KEY_Sys_Req | 0x1008127a)
+            .then(|| {
+                map.match_key(KeyLookupQuery {
+                    raw_keysym: xkb::KEY_Print,
+                    ..query
+                })
+            })
+            .flatten()
+    })?;
+    // Also guard user configs where screenshot was placed in a repeatable bind.
+    Some(action.filter(|action| {
+        !(query.is_repeat && matches!(action, BindAction::Spawn(argv)
+            if argv.first().is_some_and(|program| std::path::Path::new(program).ends_with("soopr-screenshot"))))
+    }))
+}
+
+// Never consult user-defined binds (including bindl, release and submaps)
+// on the login seat. Only fixed hardware commands can run before login.
+fn greeter_key(
+    tty: bool,
+    mods: &ModifiersState,
+    sym: Keysym,
+    raw: Keysym,
+) -> Option<InterceptedKeyAction> {
+    if tty && let Some(vt) = extract_vt_switch_target(mods, sym, raw) {
+        return Some(InterceptedKeyAction::VtSwitch(vt));
+    }
+    if mods.logo || mods.alt || mods.ctrl {
+        return None;
+    }
+    let argv: &'static [&str] = match raw.raw() {
+        xkb::KEY_XF86MonBrightnessUp => &["/usr/bin/brightnessctl", "set", "5%+"],
+        xkb::KEY_XF86MonBrightnessDown => &["/usr/bin/brightnessctl", "set", "5%-"],
+        xkb::KEY_XF86AudioMute | xkb::KEY_F10 => &[
+            "/usr/bin/wpctl",
+            "set-mute",
+            "@DEFAULT_AUDIO_SINK@",
+            "toggle",
+        ],
+        xkb::KEY_XF86AudioLowerVolume | xkb::KEY_F11 => &[
+            "/usr/bin/wpctl",
+            "set-volume",
+            "@DEFAULT_AUDIO_SINK@",
+            "5%-",
+        ],
+        xkb::KEY_XF86AudioRaiseVolume | xkb::KEY_F12 => &[
+            "/usr/bin/wpctl",
+            "set-volume",
+            "-l",
+            "1.0",
+            "@DEFAULT_AUDIO_SINK@",
+            "5%+",
+        ],
+        _ => return None,
+    };
+    Some(InterceptedKeyAction::Hardware(argv))
+}
+
+fn scaled_axis_delta(
+    input: &soopr_config::InputConfig,
+    source: AxisSource,
+    amount: Option<f64>,
+    v120: Option<f64>,
+) -> (f64, Option<i32>) {
+    let factor = if source == AxisSource::Finger {
+        input.scroll_factor_touchpad
+    } else {
+        input.scroll_factor
+    };
+    let (delta, units) = axis_delta(source, amount, v120);
+    (
+        delta * factor,
+        units
+            .map(|v| (f64::from(v) * factor).round() as i32)
+            .filter(|v| *v != 0),
+    )
 }
 
 fn axis_delta(source: AxisSource, amount: Option<f64>, v120: Option<f64>) -> (f64, Option<i32>) {
@@ -740,8 +863,70 @@ impl State {
         }
     }
 
+    pub(crate) fn initialize_numlock(&mut self) {
+        if self.core.config.input.numlock_by_default {
+            self.enable_numlock();
+        }
+    }
+
+    /// XKB's eight core modifiers have fixed indices (Shift, Lock, Control, Mod1..5).
+    /// Change only locked Mod2. Smithay broadcasts the mask and invokes led_state_changed.
+    pub(crate) fn enable_numlock(&mut self) {
+        const MOD2: u32 = 1 << 4;
+        let keyboard = self.core.keyboard.clone();
+        let mods = keyboard.modifier_state().serialized;
+        if mods.locked & MOD2 == 0 {
+            keyboard.with_xkb_state(self, |mut context| {
+                context.set_modifier_mask(
+                    mods.depressed,
+                    mods.latched,
+                    mods.locked | MOD2,
+                    mods.layout_effective,
+                );
+            });
+        }
+    }
+
+    pub(crate) fn cancel_media_repeat(&mut self) {
+        if let Some((_, token)) = self.core.media_repeat.take() {
+            self.core.loop_handle.remove(token);
+        }
+    }
+
+    // Intercepted presses never reach a Wayland client to start its own repeat.
+    // Repeat the resolved action without re-injecting a physical key into XKB.
+    fn start_media_repeat(&mut self, key: Keycode, action: BindAction) {
+        use calloop::timer::{TimeoutAction, Timer};
+        use std::time::Duration;
+        let input = &self.core.config.input;
+        if self.is_session_locked() || input.repeat_rate_hz <= 0 {
+            return;
+        }
+        let delay = Duration::from_millis(input.repeat_delay_ms.max(0) as u64);
+        // Cap at 12 steps/sec so the serialized mixer queries can keep up.
+        let period = Duration::from_secs_f64(1. / f64::from(input.repeat_rate_hz.min(12)));
+        match self.core.loop_handle.insert_source(
+            Timer::from_duration(delay),
+            move |_, (), state| {
+                if state.is_session_locked() || state.compositor_shortcuts_inhibited() {
+                    state.core.media_repeat = None;
+                    return TimeoutAction::Drop;
+                }
+                // Never build a backlog of repeats that would outlive release.
+                if !state.core.osd.media_busy() {
+                    state.execute_key_action(action.clone(), true);
+                }
+                TimeoutAction::ToDuration(period)
+            },
+        ) {
+            Ok(token) => self.core.media_repeat = Some((key, token)),
+            Err(error) => tracing::warn!(%error, "Could not start media key repeat"),
+        }
+    }
+
     /// Releases any currently depressed keys on the seat when host window focus or VT session is lost.
     pub fn release_all_pressed_keys(&mut self) {
+        self.cancel_media_repeat();
         let keyboard = self.core.keyboard.clone();
         for keycode in keyboard.pressed_keys() {
             let serial = SERIAL_COUNTER.next_serial();
@@ -767,6 +952,9 @@ impl State {
     }
 
     fn on_device_removed<B: InputBackend>(&mut self, device: B::Device) {
+        if device.has_capability(DeviceCapability::Keyboard) {
+            self.cancel_media_repeat();
+        }
         if device.has_capability(DeviceCapability::TabletTool) {
             let tablet_seat = self.core.seat.tablet_seat();
             tablet_seat.remove_tablet(&TabletDescriptor::from(&device));
@@ -781,11 +969,32 @@ impl State {
         evt: B::KeyboardKeyEvent,
         allow_vt_switch: bool,
     ) {
-        let keycode: Keycode = evt.key_code();
-        let key_state = evt.state();
+        self.handle_key(
+            evt.key_code(),
+            evt.state(),
+            Event::time(&evt),
+            allow_vt_switch,
+        );
+    }
+
+    pub(crate) fn handle_key(
+        &mut self,
+        keycode: Keycode,
+        key_state: KeyState,
+        time: InputTime,
+        allow_vt_switch: bool,
+    ) {
         let serial = SERIAL_COUNTER.next_serial();
-        let time = Event::time(&evt);
         let keyboard = self.core.keyboard.clone();
+        if let Some((held, _)) = self.core.media_repeat {
+            if key_state == KeyState::Pressed && held == keycode {
+                // Nested backends may also supply their own auto-repeat.
+                return;
+            }
+            if key_state == KeyState::Pressed || held == keycode {
+                self.cancel_media_repeat();
+            }
+        }
         let is_tty = allow_vt_switch && matches!(self.backend, Backend::Tty(_));
 
         let matched_action: Option<InterceptedKeyAction> = keyboard
@@ -800,15 +1009,35 @@ impl State {
                     let raw_sym = handle.raw_syms().first().copied().unwrap_or(modified_sym);
                     // Evdev raw code is `xkb_keycode - 8`.
                     let raw_evdev = keycode.raw().saturating_sub(8);
+                    // Always propagate both halves of KEY_NUMLOCK, even in a bind submap.
+                    const KEY_NUMLOCK: u32 = 69;
+                    if raw_evdev == KEY_NUMLOCK
+                        || raw_sym == Keysym::Num_Lock
+                        || modified_sym == Keysym::Num_Lock
+                    {
+                        return FilterResult::Forward;
+                    }
                     let mods_mask = modifiers_to_mask(*modifiers);
 
                     match key_state {
                         KeyState::Pressed => {
                             let is_repeat = state.core.suppressed_keys.contains(&keycode);
 
+                            if state.core.greeter.is_some() {
+                                let Some(action) =
+                                    greeter_key(is_tty, modifiers, modified_sym, raw_sym)
+                                else {
+                                    return FilterResult::Forward;
+                                };
+                                if !is_repeat {
+                                    state.core.suppressed_keys.push(keycode);
+                                }
+                                return FilterResult::Intercept(Some(action));
+                            }
+
                             if raw_sym == Keysym::Escape
                                 && !state.is_session_locked()
-                                && state.dismiss_menu()
+                                && (state.dismiss_menu() || state.fade_preview())
                             {
                                 if !is_repeat {
                                     state.core.suppressed_keys.push(keycode);
@@ -857,11 +1086,24 @@ impl State {
                                 session_locked: state.is_session_locked(),
                             };
 
-                            if let Some(maybe_act) = state.core.keymap.match_key(query) {
+                            if let Some(maybe_act) = press_binding(&state.core.keymap, query) {
                                 if !is_repeat {
                                     state.core.suppressed_keys.push(keycode);
+                                    if maybe_act.as_ref().is_some_and(media_step)
+                                        && let Some(Some(action)) = press_binding(
+                                            &state.core.keymap,
+                                            KeyLookupQuery {
+                                                is_repeat: true,
+                                                ..query
+                                            },
+                                        )
+                                    {
+                                        state.start_media_repeat(keycode, action);
+                                    }
                                 }
-                                FilterResult::Intercept(maybe_act.map(InterceptedKeyAction::Bind))
+                                FilterResult::Intercept(
+                                    maybe_act.map(|a| InterceptedKeyAction::Bind(a, is_repeat)),
+                                )
                             } else {
                                 FilterResult::Forward
                             }
@@ -872,7 +1114,9 @@ impl State {
                                 state.core.suppressed_keys.retain(|&k| k != keycode);
                             }
 
-                            if state.compositor_shortcuts_inhibited() {
+                            if state.core.greeter.is_some()
+                                || state.compositor_shortcuts_inhibited()
+                            {
                                 return if was_suppressed {
                                     FilterResult::Intercept(None)
                                 } else {
@@ -892,7 +1136,9 @@ impl State {
                             };
 
                             if let Some(maybe_act) = state.core.keymap.match_key(query) {
-                                FilterResult::Intercept(maybe_act.map(InterceptedKeyAction::Bind))
+                                FilterResult::Intercept(
+                                    maybe_act.map(|a| InterceptedKeyAction::Bind(a, false)),
+                                )
                             } else if was_suppressed {
                                 FilterResult::Intercept(None)
                             } else {
@@ -905,7 +1151,21 @@ impl State {
             .flatten();
 
         match matched_action {
-            Some(InterceptedKeyAction::Bind(action)) => self.execute_bind_action(action),
+            Some(InterceptedKeyAction::Hardware(argv)) => {
+                if let Some((program, args)) = argv.split_first() {
+                    let mut cmd = Command::new(program);
+                    cmd.args(args)
+                        .env_remove("GREETD_SOCK")
+                        .stdin(Stdio::null());
+                    crate::xwayland::reset_child_signal_mask(&mut cmd);
+                    if let Ok(child) = cmd.spawn() {
+                        self.core.spawned_children.push(child);
+                    }
+                }
+            }
+            Some(InterceptedKeyAction::Bind(action, is_repeat)) => {
+                self.execute_key_action(action, is_repeat)
+            }
             Some(InterceptedKeyAction::VtSwitch(vt_num)) => {
                 if let Backend::Tty(ref mut tty) = self.backend {
                     tty.switch_vt(vt_num);
@@ -916,10 +1176,17 @@ impl State {
     }
 
     pub fn execute_bind_action(&mut self, action: BindAction) {
+        self.execute_key_action(action, false);
+    }
+
+    fn execute_key_action(&mut self, action: BindAction, is_repeat: bool) {
+        if self.core.greeter.is_some() {
+            return;
+        }
         match action {
             BindAction::SpawnDefaultTerminal => self.spawn_default_terminal(),
             BindAction::Spawn(argv) => {
-                if !self.media_bind(&argv) {
+                if !self.media_bind(&argv, is_repeat) {
                     self.spawn_command(&argv);
                 }
             }
@@ -929,15 +1196,8 @@ impl State {
                 if self.core.dismiss_launcher() {
                     return;
                 }
-                if let Some(win_id) = self.core.focused_window
-                    && let Some(win) = self.core.windows.get(win_id)
-                {
-                    tracing::info!(
-                        app_id = %win.app_id,
-                        title = %win.title,
-                        "Sending xdg_toplevel.close to focused window"
-                    );
-                    win.toplevel.send_close();
+                if let Some(id) = self.core.focused_window {
+                    self.request_window_close(id);
                 }
             }
             BindAction::ToggleFullscreen => {
@@ -1078,10 +1338,37 @@ impl State {
     }
 
     pub fn spawn_command(&mut self, argv: &[String]) {
+        // Older installations retain the original Super+N binding.
+        if argv == ["swaync-client", "-t", "-sw"] {
+            self.try_spawn_command(&["soopr-panel".into(), "swaync".into()], false);
+            return;
+        }
+        if argv == ["soopr-files"] {
+            let manager = self.core.config.default_apps.file_manager.clone();
+            if FILE_MANAGER_FALLBACKS.contains(&manager.as_str())
+                && self.try_spawn_command(&[manager], true)
+            {
+                return;
+            }
+            if self.try_spawn_command(argv, true) {
+                return;
+            }
+            for &fallback in FILE_MANAGER_FALLBACKS {
+                let candidate = [String::from(fallback)];
+                if self.try_spawn_command(&candidate, true) {
+                    return;
+                }
+            }
+            tracing::warn!("Failed to spawn soopr-files or any fallback file manager");
+            return;
+        }
         self.try_spawn_command(argv, false);
     }
 
     pub(crate) fn try_spawn_command(&mut self, argv: &[String], optional: bool) -> bool {
+        if self.core.greeter.is_some() {
+            return false;
+        }
         self.core.reap_children();
         let Some((program, args)) = argv.split_first() else {
             return false;
@@ -1179,6 +1466,9 @@ impl State {
     }
 
     fn update_edge(&mut self, id: OutputId, pos: Point<f64, Logical>) {
+        if self.core.greeter.is_some() {
+            return;
+        }
         self.dock_motion(id, pos.x, pos.y);
         let Some(mon) = self.core.layout.monitors.get(&id) else {
             return;
@@ -1260,7 +1550,7 @@ impl State {
         self.resume_header_drag(pos);
         let serial = SERIAL_COUNTER.next_serial();
         let scene_hit = self.hit_test_decorated_scene(output_id, pos);
-        self.update_header_hover(scene_hit.as_ref());
+        self.update_hover(scene_hit.as_ref(), pos);
 
         // `input.follow_mouse` policy (`02_WM_SPEC.md` §3.2):
         // - While locked (`ext-session-lock-v1`), moving onto another monitor focuses its `LockSurface`.
@@ -1321,7 +1611,9 @@ impl State {
             self.try_activate_pointer_constraint(kb_surface.as_ref());
         }
 
-        if matches!(self.core.cursor_status, CursorImageStatus::Surface(_))
+        // Winit hides the host cursor. Repaint named sprites on real motion
+        // even after the final shake frame has stopped the animation timer.
+        if !matches!(self.core.cursor_status, CursorImageStatus::Hidden)
             || self.core.dnd_icon.is_some()
             || matches!(self.backend, Backend::Tty(_))
         {
@@ -1423,7 +1715,7 @@ impl State {
         self.resume_header_drag(pos);
         let serial = SERIAL_COUNTER.next_serial();
         let scene_hit = self.hit_test_decorated_scene(output_id, pos);
-        self.update_header_hover(scene_hit.as_ref());
+        self.update_hover(scene_hit.as_ref(), pos);
 
         if self.is_session_locked() {
             if self.core.layout.focused_output != Some(output_id) {
@@ -1620,6 +1912,18 @@ impl State {
                 self.core
                     .layout
                     .apply(LayoutOp::FocusWindow { window: win_id });
+            }
+            // The trigger runs on release. Clearing focus on press would let
+            // GTK dismiss the owner before a second click can toggle it off.
+            Some(SceneHitOwner::Layer(layer))
+                if panel_namespace(layer.namespace()) == "waybar"
+                    && self
+                        .core
+                        .focused_window
+                        .and_then(|id| self.core.windows.get(id))
+                        .is_some_and(|w| w.top_anchor.is_some()) =>
+            {
+                return;
             }
             Some(SceneHitOwner::Layer(layer))
                 if layer.cached_state().keyboard_interactivity
@@ -1904,18 +2208,38 @@ impl State {
     }
 
     fn follow_window_hover(&self) -> bool {
-        // Crossing the gap below Waybar must not dismiss the dock before the click.
+        // Keep search and bar panels active while the pointer crosses other windows.
         self.core.config.input.follow_mouse == FollowMouseMode::Hover
             && !self
                 .core
                 .focused_window
                 .and_then(|id| self.core.windows.get(id))
                 .is_some_and(|w| {
-                    w.top_anchor.is_some() && w.tier == soopr_config::schema::WindowTier::Popup
+                    (w.top_anchor.is_some() || crate::protocols::xdg::is_search_panel(&w.app_id))
+                        && w.tier == soopr_config::schema::WindowTier::Popup
                 })
     }
 
-    fn update_header_hover(&mut self, hit: Option<&SceneHit>) {
+    fn update_hover(&mut self, hit: Option<&SceneHit>, pos: Point<f64, Logical>) {
+        // Waybar custom modules have no enter/leave hook. The first target
+        // spans 28px below 6px panel padding and a 2px margin (left.css).
+        let logo = match hit {
+            Some((SceneHitOwner::Layer(layer), Some((target, origin))))
+                if self.core.config.appearance.bar_position == soopr_config::BarPosition::Left
+                    && panel_namespace(layer.namespace()) == "waybar"
+                    && layer.wl_surface() == &target.0
+                    && (8.0..36.0).contains(&(pos.y - origin.y)) =>
+            {
+                Some(target.0.id())
+            }
+            _ => None,
+        };
+        if logo != self.core.logo_hover {
+            self.core.logo_hover = logo;
+            if self.core.logo_hover.is_some() {
+                self.refresh_logo();
+            }
+        }
         if !self.core.pointer.is_grabbed() {
             let edge = match hit {
                 Some((SceneHitOwner::Resize(_, edge), _)) => Some(*edge),
@@ -1944,7 +2268,7 @@ impl State {
         let hit = self
             .output_at_or_focused(location)
             .and_then(|output| self.hit_test_decorated_scene(output, location));
-        self.update_header_hover(hit.as_ref());
+        self.update_hover(hit.as_ref(), location);
         pointer.motion(
             self,
             hit.and_then(|(_, focus)| focus),
@@ -1972,9 +2296,7 @@ impl State {
                 self.refresh_pointer_target();
             }
             HeaderAction::Close => {
-                if let Some(win) = self.core.windows.get(id) {
-                    win.toplevel.send_close();
-                }
+                self.request_window_close(id);
             }
             HeaderAction::Drag => {}
         }
@@ -1997,9 +2319,9 @@ impl State {
             return;
         }
         self.core.header_button = None;
-        if self.restore_snap(id, Some((start.location.x, start.location.y))) {
-            self.start_pointer_move_grab(id, start, serial);
-        }
+        self.core.last_header_click = None;
+        self.restore_snap(id, Some((start.location.x, start.location.y)));
+        self.start_pointer_move_grab(id, start, serial);
     }
 
     fn on_pointer_button<B: InputBackend>(
@@ -2007,11 +2329,24 @@ impl State {
         output_id: OutputId,
         evt: B::PointerButtonEvent,
     ) {
+        self.handle_pointer_button(output_id, evt.button_code(), evt.state(), evt.time());
+    }
+
+    pub(crate) fn handle_pointer_button(
+        &mut self,
+        output_id: OutputId,
+        button: u32,
+        btn_state: ButtonState,
+        time: InputTime,
+    ) {
         let serial = SERIAL_COUNTER.next_serial();
-        let button = evt.button_code();
-        let btn_state = evt.state();
         let pointer = self.core.pointer.clone();
 
+        let previous_click = if btn_state == ButtonState::Pressed {
+            self.core.last_header_click.take()
+        } else {
+            None
+        };
         let resizing = self.core.resize_edge.is_some();
         if btn_state == ButtonState::Released {
             match self.core.header_button {
@@ -2042,19 +2377,46 @@ impl State {
             {
                 self.core.header_button = Some(HeaderPress::Control(button));
                 self.core.edge.shown = false;
+                self.dismiss_preview();
                 self.schedule_output_redraw(output_id);
                 self.spawn_command(&["soopr-launcher".to_owned()]);
                 return;
             }
             let scene_hit = self.hit_test_decorated_scene(output_id, pos);
-            self.update_header_hover(scene_hit.as_ref());
+            self.update_hover(scene_hit.as_ref(), pos);
 
             if let Some((SceneHitOwner::Dock(hit), _)) = scene_hit {
+                if !matches!(
+                    hit,
+                    crate::shell::dock::Hit::Preview(..) | crate::shell::dock::Hit::Scroll(_)
+                ) && let Some(id) = self.core.focused_window
+                    && self
+                        .core
+                        .windows
+                        .get(id)
+                        .is_some_and(|w| crate::protocols::xdg::is_monitor(&w.app_id))
+                {
+                    self.request_window_close(id);
+                }
                 self.core.header_button = Some(HeaderPress::Control(button));
                 self.dock_click(output_id, button, hit);
                 return;
             }
-            if !self.is_session_locked() && self.dismiss_menu() {
+            self.fade_preview();
+            // A panel can map or move under a stationary pointer. Use the current
+            // hit (including layer subsurfaces) for both the press and implicit grab.
+            let panel = match &scene_hit {
+                Some((SceneHitOwner::Window(id), _)) => self
+                    .core
+                    .windows
+                    .get(*id)
+                    .is_some_and(|w| crate::protocols::xdg::is_search_panel(&w.app_id)),
+                Some((SceneHitOwner::Layer(layer), _)) => {
+                    crate::protocols::xdg::is_search_panel(layer.namespace())
+                }
+                _ => false,
+            };
+            if !panel && !self.is_session_locked() && self.dismiss_menu() {
                 self.core.header_button = Some(HeaderPress::Control(button));
                 return;
             }
@@ -2073,7 +2435,7 @@ impl State {
                         &MotionEvent {
                             location: pos,
                             serial,
-                            time: evt.time(),
+                            time,
                         },
                     );
                     pointer.button(
@@ -2082,7 +2444,7 @@ impl State {
                             button,
                             state: btn_state,
                             serial,
-                            time: evt.time(),
+                            time,
                         },
                     );
                     pointer.frame(self);
@@ -2108,14 +2470,25 @@ impl State {
                 }
                 self.focus_pressed_owner(output_id, Some(SceneHitOwner::Window(id)));
                 if action == HeaderAction::Drag {
-                    self.core.header_button = None;
+                    let click = crate::state::HeaderClick {
+                        window: id,
+                        pos,
+                        time_ms: time.millis(),
+                    };
+                    if click.follows(previous_click) {
+                        self.activate_header_button(id, HeaderAction::ToggleMaximize);
+                        return;
+                    }
+                    self.core.last_header_click = Some(click);
+                    // Wait for real movement so click jitter cannot alter the saved rect.
+                    self.core.header_button = Some(HeaderPress::PendingDrag(id, serial));
                     pointer.motion(
                         self,
                         None,
                         &MotionEvent {
                             location: pos,
                             serial,
-                            time: evt.time(),
+                            time,
                         },
                     );
                     pointer.button(
@@ -2124,23 +2497,10 @@ impl State {
                             button,
                             state: btn_state,
                             serial,
-                            time: evt.time(),
+                            time,
                         },
                     );
                     pointer.frame(self);
-                    if self.core.windows.get(id).is_some_and(|w| w.snap.is_some()) {
-                        self.core.header_button = Some(HeaderPress::PendingDrag(id, serial));
-                        return;
-                    }
-                    self.start_pointer_move_grab(
-                        id,
-                        GrabStartData {
-                            focus: None,
-                            button,
-                            location: pos,
-                        },
-                        serial,
-                    );
                 } else {
                     self.activate_header_button(id, action);
                 }
@@ -2168,7 +2528,7 @@ impl State {
                             button,
                             state: btn_state,
                             serial,
-                            time: evt.time(),
+                            time,
                         },
                     );
                     pointer.frame(self);
@@ -2190,6 +2550,19 @@ impl State {
                     }
                 }
             }
+            if let Some((owner, Some(focus))) = &scene_hit
+                && (panel || matches!(owner, SceneHitOwner::Layer(_)))
+            {
+                pointer.motion(
+                    self,
+                    Some(focus.clone()),
+                    &MotionEvent {
+                        location: pos,
+                        serial,
+                        time,
+                    },
+                );
+            }
             self.focus_pressed_owner(output_id, scene_hit.map(|(owner, _)| owner));
         }
 
@@ -2199,10 +2572,33 @@ impl State {
                 button,
                 state: btn_state,
                 serial,
-                time: evt.time(),
+                time,
             },
         );
         pointer.frame(self);
+        // Leave time for a second Waybar trigger to toggle the same panel.
+        // An unrelated bar click must still dismiss it, even without a focus change.
+        if btn_state == ButtonState::Released
+            && let Some(id) = self.core.focused_window
+            && self
+                .core
+                .windows
+                .get(id)
+                .is_some_and(|w| crate::protocols::xdg::is_monitor(&w.app_id))
+            && matches!(self.hit_test_decorated_scene(output_id, pointer.current_location()),
+                Some((SceneHitOwner::Layer(layer), _)) if panel_namespace(layer.namespace()) == "waybar")
+        {
+            use calloop::timer::{TimeoutAction, Timer};
+            let _ = self.core.loop_handle.insert_source(
+                Timer::from_duration(std::time::Duration::from_millis(300)),
+                move |_, (), state| {
+                    if state.core.focused_window == Some(id) {
+                        state.request_window_close(id);
+                    }
+                    TimeoutAction::Drop
+                },
+            );
+        }
         if btn_state == ButtonState::Released && resizing {
             self.refresh_pointer_target();
         }
@@ -2213,7 +2609,12 @@ impl State {
         let mut frame = AxisFrame::new(evt.time()).source(source);
         for axis in [Axis::Horizontal, Axis::Vertical] {
             let amount = evt.amount(axis);
-            let (value, units) = axis_delta(source, amount, evt.amount_v120(axis));
+            let (value, units) = scaled_axis_delta(
+                &self.core.config.input,
+                source,
+                amount,
+                evt.amount_v120(axis),
+            );
             if value != 0.0 {
                 frame = frame
                     .relative_direction(axis, evt.relative_direction(axis))
@@ -2227,6 +2628,24 @@ impl State {
         }
 
         let pointer = self.core.pointer.clone();
+        let pos = pointer.current_location();
+        if !self.is_session_locked()
+            && !pointer.is_grabbed()
+            && !self.core.keyboard.is_grabbed()
+            && let Some(output) = self.core.dock.output
+            && self.core.dock.preview.contains((pos.x, pos.y))
+        {
+            let (dx, dy) = frame.axis;
+            if self
+                .core
+                .dock
+                .preview
+                .scroll(if dx.abs() > dy.abs() { dx } else { dy })
+            {
+                self.schedule_output_redraw(output);
+            }
+            return;
+        }
         pointer.axis(self, frame);
         pointer.frame(self);
     }
@@ -2308,10 +2727,18 @@ impl State {
 
         let output_opt = self.core.outputs.get(output_id).map(|rt| rt.output.clone());
 
+        let output_right = self
+            .core
+            .layout
+            .monitors
+            .get(&output_id)
+            .map_or(f64::INFINITY, |mon| {
+                mon.logical_rect.x + mon.logical_rect.width
+            });
         if !tiers.overlays.is_empty() {
             return self
-                .hit_test_window_group(tiers.overlays, true, pos)
-                .or_else(|| self.hit_test_window_group(tiers.overlays, false, pos));
+                .hit_test_window_group(tiers.overlays, true, pos, output_right)
+                .or_else(|| self.hit_test_window_group(tiers.overlays, false, pos, output_right));
         }
 
         // 1. `Layer::Overlay` (always frontmost client layer).
@@ -2337,7 +2764,7 @@ impl State {
 
         for tier in [tiers.popups, tiers.workspace] {
             for special in [true, false] {
-                if let Some(hit) = self.hit_test_window_group(tier, special, pos) {
+                if let Some(hit) = self.hit_test_window_group(tier, special, pos, output_right) {
                     return Some(hit);
                 }
             }
@@ -2361,6 +2788,7 @@ impl State {
         visible: &[soopr_core::layout::PositionedWindow<WindowId>],
         special_pass: bool,
         pos: Point<f64, Logical>,
+        output_right: f64,
     ) -> Option<SceneHit> {
         // First pass: popups belonging to windows in this group (front-to-back).
         for item in visible {
@@ -2414,7 +2842,11 @@ impl State {
             }
             let wl_surface = win.toplevel.wl_surface();
             let header = win.header_height(item.placement);
-            let header_action = header_hit(item.render_rect, header, pos);
+            let header_action = header_hit(
+                crate::state::visible_header(item.render_rect, output_right),
+                header,
+                pos,
+            );
             // Give SSD buttons and popups priority over the invisible border.
             if item.placement == WindowPlacement::Floating
                 && win.tier == soopr_config::schema::WindowTier::Workspace
@@ -2465,7 +2897,7 @@ fn header_hit(rect: LogicalRect, height: i32, pos: Point<f64, Logical>) -> Optio
     if x < 0. || x >= rect.width || y < 0. || y >= f64::from(height) {
         return None;
     }
-    let radius = (rect.width / 6.).min(10.);
+    let radius = crate::state::header_button_radius(rect.width);
     for (action, cx) in header_buttons(rect.width) {
         if (x - cx).hypot(y - f64::from(height) / 2.) <= radius {
             return Some(action);
@@ -2513,7 +2945,21 @@ fn hit_test_wlr_layer_level(
         list
     };
 
-    for (layer, local_loc) in candidates {
+    for (layer, mut local_loc) in candidates {
+        if layer.namespace() == "swaync-control-center" {
+            let bar = {
+                let map = layer_map_for_output(output);
+                map.layers()
+                    .find(|l| panel_namespace(l.namespace()) == "waybar")
+                    .cloned()
+            };
+            if let Some(bar) = bar {
+                let rect = crate::protocols::layer::main_layer_surface_logical_rect(output, &bar);
+                if rect.height > rect.width {
+                    local_loc.x = (rect.x + rect.width) as i32 - output.current_location().x;
+                }
+            }
+        }
         if !layer.alive() || !surface_has_standard_or_fast_buffer(layer.wl_surface()) {
             continue;
         }
@@ -2615,6 +3061,153 @@ pub(crate) fn user_home_dir() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn brightness_repeat_cancels_on_other_press_and_seat_reset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{InputTime, KeyState, Keycode, State};
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        let config = include_str!("../../../../defaults/soopr.toml")
+            .replace("\"brightnessctl\"", "\"/dev/null/brightnessctl\"");
+        state.core.keymap = soopr_config::schema::parse_and_validate_str(
+            &config,
+            std::path::Path::new("soopr.toml"),
+        )?
+        .keymap;
+        for code in [224, 225] {
+            state.handle_key(
+                Keycode::new(code + 8),
+                KeyState::Pressed,
+                InputTime::now(),
+                false,
+            );
+            assert!(state.core.media_repeat.is_some());
+            if code == 224 {
+                state.handle_key(Keycode::new(38), KeyState::Pressed, InputTime::now(), false);
+                assert!(state.core.media_repeat.is_none());
+            }
+            // Both session lock and VT pause release the seat via this path.
+            state.release_all_pressed_keys();
+            assert!(state.core.media_repeat.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn screenshot_keys_toggle_once_per_press() -> Result<(), soopr_config::schema::ConfigError> {
+        use soopr_config::{BindAction, KeyLookupQuery, ModifiersMask};
+        let cfg =
+            soopr_config::schema::parse_and_validate_str("", std::path::Path::new("soopr.toml"))?;
+        for (sym, mode) in [
+            (xkb::KEY_s, "region"),
+            (xkb::KEY_Print, "full"),
+            (xkb::KEY_Sys_Req, "full"),
+            (0x1008127a, "full"),
+        ] {
+            let mut query = KeyLookupQuery {
+                submap: "default",
+                mods: ModifiersMask {
+                    logo: mode == "region",
+                    shift: mode == "region",
+                    ..Default::default()
+                },
+                modified_keysym: sym,
+                raw_keysym: sym,
+                raw_keycode: 0,
+                on_release: false,
+                is_repeat: false,
+                session_locked: false,
+            };
+            assert_eq!(
+                super::press_binding(&cfg.keymap, query),
+                Some(Some(BindAction::Spawn(vec![
+                    "soopr-screenshot".into(),
+                    mode.into()
+                ])))
+            );
+            if sym == xkb::KEY_Print {
+                query.mods.shift = true;
+                assert_eq!(
+                    super::press_binding(&cfg.keymap, query),
+                    Some(Some(BindAction::Spawn(vec![
+                        "soopr-record".into(),
+                        "toggle".into()
+                    ])))
+                );
+            }
+            query.is_repeat = true;
+            assert_eq!(super::press_binding(&cfg.keymap, query), Some(None));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seat_numlock_toggle_leds_and_login_keypad() -> Result<(), String> {
+        use super::{FilterResult, InputTime, KeyState, Keycode, LedState, SERIAL_COUNTER, State};
+        use smithay::reexports::input::Led;
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        let keyboard = state.core.keyboard.clone();
+        let tap = |state: &mut State, code: u32| {
+            let mut sym = Keysym::NoSymbol;
+            for edge in [KeyState::Pressed, KeyState::Released] {
+                keyboard.input(
+                    state,
+                    Keycode::new(code + 8),
+                    edge,
+                    SERIAL_COUNTER.next_serial(),
+                    InputTime::now(),
+                    |_, mods, key| {
+                        if edge == KeyState::Pressed {
+                            sym = key.modified_sym();
+                            assert!(super::greeter_key(true, mods, sym, sym).is_none());
+                        }
+                        FilterResult::Forward::<()>
+                    },
+                );
+            }
+            sym
+        };
+        std::sync::Arc::make_mut(&mut state.core.config)
+            .input
+            .numlock_by_default = false;
+        state.initialize_numlock();
+        assert!(!keyboard.modifier_state().num_lock);
+        std::sync::Arc::make_mut(&mut state.core.config)
+            .input
+            .numlock_by_default = true;
+        state.initialize_numlock();
+        for (n, code) in [82, 79, 80, 81, 75, 76, 77, 71, 72, 73]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(tap(&mut state, code).raw(), xkb::KEY_KP_0 + n as u32);
+        }
+        assert_eq!(tap(&mut state, 96), Keysym::KP_Enter);
+        for on in [false, true, false] {
+            assert_eq!(tap(&mut state, 69), Keysym::Num_Lock);
+            assert_eq!(keyboard.modifier_state().num_lock, on);
+            assert_eq!(keyboard.modifier_state().serialized.locked & 16 != 0, on);
+            assert_eq!(Led::from(keyboard.led_state()).contains(Led::NUMLOCK), on);
+            assert_eq!(
+                tap(&mut state, 79),
+                if on { Keysym::KP_1 } else { Keysym::KP_End }
+            );
+        }
+        tap(&mut state, 58);
+        state.initialize_numlock();
+        assert_eq!(
+            Led::from(keyboard.led_state()),
+            Led::CAPSLOCK | Led::NUMLOCK
+        );
+        assert_eq!(
+            Led::from(LedState {
+                scroll: Some(true),
+                ..Default::default()
+            }),
+            Led::SCROLLLOCK
+        );
+        Ok(())
+    }
+
+    #[test]
     fn only_floating_ssd_intercepts_header_and_all_controls() {
         use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
         use super::{header_hit, HeaderAction, WindowPlacement};
@@ -2641,6 +3234,32 @@ mod tests {
                     None
                 );
             }
+        }
+        for scale in [1.0_f64, 1.2, 1.25, 1.5] {
+            for (action, cx) in super::header_buttons(rect.width) {
+                let x = rect.x + cx;
+                let physical = |v: f64| (v * scale).round() / scale;
+                assert_eq!(
+                    header_hit(rect, height, (physical(x), physical(214.)).into()),
+                    Some(action)
+                );
+                assert_eq!(
+                    header_hit(rect, height, (x + 9.5, 214.).into()),
+                    Some(action)
+                );
+                assert_eq!(
+                    header_hit(rect, height, (x + 9.51, 214.).into()),
+                    Some(HeaderAction::Drag)
+                );
+            }
+        }
+        let clipped = crate::state::visible_header(rect, 440.);
+        for (x, action) in [
+            (374., HeaderAction::Minimize),
+            (399., HeaderAction::ToggleMaximize),
+            (424., HeaderAction::Close),
+        ] {
+            assert_eq!(header_hit(clipped, height, (x, 214.).into()), Some(action));
         }
         assert_eq!(header_hit(rect, height, (484., 228.).into()), None);
         assert_eq!(header_hit(rect, height, (99., 214.).into()), None);
@@ -2678,7 +3297,20 @@ mod tests {
 
     #[test]
     fn wheel_axis_uses_one_delta_per_detent() {
-        use super::{AxisSource, axis_delta};
+        use super::{AxisSource, axis_delta, scaled_axis_delta};
+        let input = soopr_config::InputConfig {
+            scroll_factor: 0.5,
+            scroll_factor_touchpad: 2.,
+            ..Default::default()
+        };
+        assert_eq!(
+            scaled_axis_delta(&input, AxisSource::Wheel, None, Some(-120.)),
+            (-7.5, Some(-60))
+        );
+        assert_eq!(
+            scaled_axis_delta(&input, AxisSource::Finger, Some(4.), None),
+            (6., None)
+        );
         assert_eq!(
             axis_delta(AxisSource::Finger, Some(0.), Some(120.)),
             (0., None)
@@ -2703,6 +3335,57 @@ mod tests {
             axis_delta(AxisSource::Continuous, Some(4.0), None),
             (3.0, None)
         );
+    }
+
+    #[test]
+    fn login_never_dispatches_desktop_keys() {
+        for mods in [
+            ModifiersState::default(),
+            ModifiersState {
+                logo: true,
+                ..Default::default()
+            },
+        ] {
+            for key in [
+                xkb::KEY_Return,
+                xkb::KEY_space,
+                xkb::KEY_d,
+                xkb::KEY_e,
+                xkb::KEY_1,
+                xkb::KEY_Print,
+                xkb::KEY_XF86PowerOff,
+            ] {
+                assert!(
+                    super::greeter_key(true, &mods, Keysym::new(key), Keysym::new(key)).is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn login_preserves_hardware_and_emergency_vt_priority() {
+        let mods = ModifiersState {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        for key in xkb::KEY_F1..=xkb::KEY_F12 {
+            let sym = Keysym::new(key);
+            assert!(matches!(super::greeter_key(true, &mods, sym, sym),
+                Some(super::InterceptedKeyAction::VtSwitch(n)) if n as u32 == key - xkb::KEY_F1 + 1));
+            assert!(super::greeter_key(false, &mods, sym, sym).is_none());
+        }
+        for key in [
+            xkb::KEY_XF86MonBrightnessUp,
+            xkb::KEY_XF86AudioLowerVolume,
+            xkb::KEY_XF86AudioMute,
+        ] {
+            let sym = Keysym::new(key);
+            assert!(matches!(
+                super::greeter_key(true, &ModifiersState::default(), sym, sym),
+                Some(super::InterceptedKeyAction::Hardware(_))
+            ));
+        }
     }
 
     #[test]

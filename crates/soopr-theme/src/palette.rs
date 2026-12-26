@@ -771,6 +771,22 @@ impl SemanticPalette {
         }
     }
 
+    /// The attached shell uses one straight sRGB tint. Resolve CSS precision
+    /// here so native surfaces receive exactly the same alpha over IPC.
+    #[must_use]
+    pub fn bar_surface(&self) -> (RgbColor, f64) {
+        let alpha = self.glass.cc_bg_alpha;
+        let alpha = if alpha.is_finite() && alpha > 0. {
+            alpha.min(1.)
+        } else {
+            GlassTokens::glass_alpha(self.polarity)
+        };
+        (
+            self.effective_bar_bg_rgb(),
+            (f64::from(alpha) * 10_000.).round() / 10_000.,
+        )
+    }
+
     /// Resolve surface opacity by style and theme polarity after loading a palette.
     /// Wallpaper contrast estimates never override the user's surface choice.
     pub fn set_surface_style(&mut self, style: &str, opacity: Option<f32>) {
@@ -1333,11 +1349,12 @@ impl SemanticPalette {
         } else {
             0.65
         };
+        let (bar_bg, bar_alpha) = self.bar_surface();
         ThemeGpuUniforms {
+            bar_alpha: Some(bar_alpha),
             theme_name: self.name.clone(),
             bar_colors: Some(
-                [self.effective_bar_bg_rgb(), self.effective_bar_fg_rgb()]
-                    .map(|rgb| [rgb.r, rgb.g, rgb.b]),
+                [bar_bg, self.effective_bar_fg_rgb()].map(|rgb| [rgb.r, rgb.g, rgb.b]),
             ),
             is_dark,
             active_border_start_srgb: self.borders.active_start.to_srgb_f32_rgba(1.0),

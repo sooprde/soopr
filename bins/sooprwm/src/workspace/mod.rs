@@ -19,6 +19,14 @@ use std::time::Duration;
 
 use crate::state::{CoreState, State, WindowCore, WindowMode};
 
+#[derive(Clone, Copy)]
+pub struct MinimizedWindow {
+    info: soopr_core::layout::ElementInfo,
+    // Preserve a manual float only on the original, unchanged workspace.
+    pub origin: WorkspaceId,
+    floating: Option<(WorkspaceMode, LogicalRect)>,
+}
+
 #[derive(Default)]
 struct WorkspaceState {
     mode_override: Option<WorkspaceMode>,
@@ -159,11 +167,19 @@ impl CoreState {
                     &self.config.animations,
                 );
             }
-            // Standalone popups stay on their output. Parent-owned dialogs must
-            // never be detached from the application that owns them.
+            // Older configs label Settings and Soopy as popups. Fixed-size
+            // hints can also promote an app to Popup after its first commit.
             for (wid, win) in &self.windows {
                 if win.is_mapped
-                    && (win.sticky || (win.tier == WindowTier::Popup && win.parent.is_none()))
+                    && !crate::protocols::xdg::workspace_picker(&win.app_id)
+                    && !crate::protocols::xdg::is_monitor(&win.app_id)
+                    && (win.sticky
+                        || (win.tier == WindowTier::Popup
+                            && win.parent.is_none()
+                            && !matches!(
+                                win.app_id.as_str(),
+                                "soopr-settings" | "soopy" | "soopr-files" | "org.soopr.files"
+                            )))
                     && !self.minimized.contains_key(&wid)
                     && self.layout.window_workspace(&wid) == Some(prev.0)
                 {
@@ -272,7 +288,14 @@ impl CoreState {
             .map(|entry| entry.raw_local_rect);
         let refocus = self.layout.focused_window() == Some(id);
         self.layout.apply(LayoutOp::RemoveWindow { window: id });
-        self.minimized.insert(id, info);
+        self.minimized.insert(
+            id,
+            MinimizedWindow {
+                info,
+                origin: ws_id,
+                floating: rect.map(|r| (self.workspace_mode(ws_id), r)),
+            },
+        );
         self.ipc.pending.minimized_dirty = true;
         if refocus && let Some(output) = workspace_output(&self.layout, ws_id) {
             let mut visible = self.layout.visible_windows_for_output(output);
@@ -304,50 +327,68 @@ impl CoreState {
         tier: WindowTier,
         saved: Option<LogicalRect>,
     ) -> Result<(), String> {
-        let destination = self.active_workspace_id().ok_or("no active workspace")?;
-        let mode = self.workspace_mode(destination);
-        let info = self
+        let MinimizedWindow {
+            info,
+            origin,
+            floating,
+        } = self
             .minimized
             .get(&id)
             .copied()
             .ok_or("window is not minimized")?;
+        let picker = self
+            .windows
+            .get(id)
+            .is_some_and(|w| crate::protocols::xdg::workspace_picker(&w.app_id));
+        let destination = floating
+            .map(|_| origin)
+            .filter(|ws| picker && self.layout.workspaces.contains_key(*ws))
+            .or_else(|| self.active_workspace_id())
+            .ok_or("no active workspace")?;
+        let mode = self.workspace_mode(destination);
         let target_ws = Some(destination);
-        let op = if tier == WindowTier::Popup || mode == WorkspaceMode::Floating {
-            let restored = saved.map(|mut rect| {
-                if let Some(mon) = workspace_output(&self.layout, destination)
-                    .and_then(|out| self.layout.monitors.get(&out))
-                {
-                    rect.x += mon.logical_rect.x;
-                    rect.y += mon.logical_rect.y;
+        let original =
+            floating.filter(|(previous, _)| origin == destination && (picker || *previous == mode));
+        let op =
+            if original.is_some() || tier == WindowTier::Popup || mode == WorkspaceMode::Floating {
+                let restored = original.map(|(_, rect)| rect).or(saved).map(|mut rect| {
+                    if let Some(mon) = workspace_output(&self.layout, destination)
+                        .and_then(|out| self.layout.monitors.get(&out))
+                    {
+                        rect.x += mon.logical_rect.x;
+                        rect.y += mon.logical_rect.y;
+                    }
+                    rect
+                });
+                let rect = restored.or_else(|| {
+                    let ws = self.layout.workspaces.get(destination)?;
+                    let index = ws
+                        .floating
+                        .entries()
+                        .iter()
+                        .filter(|e| self.is_workspace_window(e.window))
+                        .count();
+                    self.cascade_rect(destination, index)
+                });
+                LayoutOp::InsertFloating {
+                    window: id,
+                    info,
+                    target_ws,
+                    rect,
+                    center: false,
                 }
-                rect
-            });
-            let rect = restored.or_else(|| {
-                let ws = self.layout.workspaces.get(destination)?;
-                let index = ws
-                    .floating
-                    .entries()
-                    .iter()
-                    .filter(|e| self.is_workspace_window(e.window))
-                    .count();
-                self.cascade_rect(destination, index)
-            });
-            LayoutOp::InsertFloating {
-                window: id,
-                info,
-                target_ws,
-                rect,
-                center: false,
-            }
-        } else {
-            LayoutOp::InsertTiled {
-                window: id,
-                info,
-                target_ws,
-            }
-        };
+            } else {
+                LayoutOp::InsertTiled {
+                    window: id,
+                    info,
+                    target_ws,
+                }
+            };
         // An explicit restore must expose the target even over an unrelated fullscreen client.
         self.layout.apply(op);
+        if original.is_some() {
+            self.keep_floating_on_destination(id, destination);
+        }
         self.layout.apply(LayoutOp::FocusWindow { window: id });
         self.forget_minimized(id);
         Ok(())
@@ -468,7 +509,8 @@ impl CoreState {
             {
                 resize_floating(&mut self.layout, id, rect);
             }
-            if win.tier == WindowTier::Popup {
+            if win.tier == WindowTier::Popup || crate::protocols::xdg::workspace_picker(&win.app_id)
+            {
                 if !matches!(
                     self.layout.window_placement(&id),
                     Some(WindowPlacement::Floating)
@@ -522,6 +564,7 @@ impl CoreState {
                 if mode == WorkspaceMode::Tiling && win.snap.is_some() {
                     win.saved_floating_rect = before_maximize;
                     win.is_maximized = false;
+                    win.restore_tiled = false;
                     win.snap = None;
                 }
                 win.applied_workspace_mode = Some(mode);
@@ -560,7 +603,31 @@ impl State {
             if self.core.windows.get(id).is_some_and(|w| w.is_maximized) {
                 return false;
             }
-            self.place_floating(id, soopr_ipc::SnapTarget::Top).is_ok()
+            // A tiled Settings window exposes the same maximize control as
+            // a float. Remember to put it back in the tiling layout on restore.
+            let tiled = self.core.layout.window_placement(&id) == Some(WindowPlacement::Tiled)
+                && self
+                    .core
+                    .windows
+                    .get(id)
+                    .is_some_and(|w| w.app_id == "soopr-settings");
+            if tiled {
+                self.core.layout.apply(LayoutOp::SetMode {
+                    window: id,
+                    mode: TargetMode::Floating,
+                });
+            }
+            let placed = self.place_floating(id, soopr_ipc::SnapTarget::Top).is_ok();
+            if tiled && !placed {
+                self.core.layout.apply(LayoutOp::SetMode {
+                    window: id,
+                    mode: TargetMode::Tiled,
+                });
+            }
+            if let Some(win) = self.core.windows.get_mut(id) {
+                win.restore_tiled = tiled && placed;
+            }
+            placed
         } else if self.core.windows.get(id).is_some_and(|w| w.is_maximized) {
             self.restore_snap(id, None)
         } else {
@@ -576,6 +643,11 @@ impl State {
     pub fn toggle_window_flag_for(&mut self, id: WindowId, sticky: bool) -> Result<(), String> {
         let win = self.core.windows.get_mut(id).ok_or("missing window")?;
         if sticky {
+            if crate::protocols::xdg::workspace_picker(&win.app_id)
+                || crate::protocols::xdg::is_monitor(&win.app_id)
+            {
+                return Err("this window cannot be pinned".into());
+            }
             win.sticky = !win.sticky;
         } else {
             win.always_on_top = !win.always_on_top;
@@ -602,6 +674,7 @@ impl State {
                 win.saved_floating_rect = Some(entry.raw_local_rect);
             }
             win.is_maximized = false;
+            win.restore_tiled = false;
             win.snap = None;
         }
         self.core.layout.apply(LayoutOp::SetMode {
@@ -646,6 +719,7 @@ impl State {
             && let Some(win) = self.core.windows.get_mut(id)
         {
             win.is_maximized = false;
+            win.restore_tiled = false;
             win.snap = None;
         }
         self.core.focused_on_demand_layer = None;
@@ -799,7 +873,9 @@ pub fn prepare_scene<'a>(
     for item in visible.iter_mut() {
         if item.placement == WindowPlacement::Floating
             && let Some(win) = windows.get(item.window)
-            && (win.top_anchor.is_some() || win.is_overlay())
+            && (win.top_anchor.is_some()
+                || win.is_overlay()
+                || crate::protocols::xdg::is_search_panel(&win.app_id))
         {
             item.render_rect = win.render_rect;
             item.configure_size = (
@@ -1188,6 +1264,49 @@ mod tests {
                 .ok_or("missing restored window")?
                 .render_rect,
             rect
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn left_exclusive_zone_insets_tiles_maximize_snap_and_dock() -> Result<(), String> {
+        use soopr_ipc::SnapTarget;
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        let (mut layout, output, mut ids) = setup();
+        let zone = LogicalRect::new(1254., 30., 946., 800.);
+        layout.apply(LayoutOp::UpdateOutputExclusiveZone {
+            id: output,
+            non_exclusive_rect: Some(zone),
+        });
+        let tiled = ids.insert(());
+        layout.apply(LayoutOp::InsertTiled {
+            window: tiled,
+            info: ElementInfo::default(),
+            target_ws: None,
+        });
+        let area = layout.output_working_area(output).ok_or("working area")?;
+        assert!(area.x >= zone.x);
+        let tile = layout
+            .visible_windows_for_output(output)
+            .first()
+            .ok_or("tile")?
+            .render_rect;
+        assert!(tile.x >= zone.x && tile.x + tile.width <= 2200.);
+        let floating = ids.insert(());
+        insert(&mut layout, floating, area);
+        state.core.layout = layout;
+        let snap = |target| state.core.snap_rect(floating, output, target).ok_or("snap");
+        assert_eq!(snap(SnapTarget::Top)?, area);
+        assert_eq!(snap(SnapTarget::Left)?.x, area.x);
+        assert_eq!(snap(SnapTarget::Right)?.x, area.center().0.round());
+        let monitor = state.core.layout.monitors.get(&output).ok_or("output")?;
+        assert_eq!(
+            monitor
+                .non_exclusive_rect
+                .unwrap_or(monitor.logical_rect)
+                .center()
+                .0,
+            1727.
         );
         Ok(())
     }

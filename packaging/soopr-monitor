@@ -2,7 +2,6 @@
 """Transient system monitor for soopr. --self-test includes GTK smoke tests with a display."""
 from collections import deque
 from dataclasses import dataclass
-import fcntl
 import json
 from math import pi
 import os
@@ -11,7 +10,7 @@ import platform
 import re
 import shlex
 import signal
-import socket
+import subprocess
 import sys
 import tempfile
 from threading import Thread
@@ -25,8 +24,9 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkWayland", "4.0")
 from gi.repository import Gdk, GdkWayland, Gio, GLib, Gtk, Pango
+import soopr_ui as ui
 
-APP_ID = "soopr-monitor"
+APP_ID = "soopr-sysmon" if Path(sys.argv[0]).name == "soopr-sysmon" else "soopr-monitor"
 CONFIG = Path(GLib.get_user_config_dir())
 THEME = Path(GLib.get_user_cache_dir()) / "soopr/theme"
 PROC = Path("/proc")
@@ -193,8 +193,18 @@ def temperature(paths):
     for path in paths:
         value = number(path)
         if value is not None and 0 < value <= 150000:
-            return f"{value / 1000:.0f} °C"
-    return ""
+            return value / 1000
+    return None
+
+
+def temperature_label(value):
+    return f"{value:.0f} °C" if value is not None else "—"
+
+
+def temperatures(sample):
+    def valid(value):
+        return value if isinstance(value, (int, float)) and 0 < value <= 150 else None
+    return valid(sample.get("cpu_temp_c")), valid(sample.get("gpu_temp_c"))
 
 
 def cpu_sensors():
@@ -208,6 +218,7 @@ def cpu_sensors():
 
 def gpu_info():
     cards = []
+    utilization = gpu_temp = None
     for dev in sorted((SYS / "class/drm").glob("card[0-9]*/device")):
         if "-" in dev.parent.name:
             continue
@@ -219,14 +230,20 @@ def gpu_info():
         fields = [f"{vendor} {device} ({driver})"]
         busy = number(dev / "gpu_busy_percent")
         if busy is not None:
+            if utilization is None:
+                utilization = busy
             fields.append(f"{busy}% busy")
         vram = number(dev / "mem_info_vram_total")
         used = number(dev / "mem_info_vram_used")
         if vram and used is not None:
             fields.append(f"VRAM {amount(used)} / {amount(vram)}")
         temp = temperature(dev.glob("hwmon/hwmon*/temp1_input"))
-        cards.append("   ·   ".join(filter(None, fields + [temp])))
-    return "   /   ".join(cards) or "Telemetry unavailable"
+        if temp is not None:
+            if gpu_temp is None:
+                gpu_temp = temp
+            fields.append(temperature_label(temp))
+        cards.append("   ·   ".join(fields))
+    return "   /   ".join(cards) or "Telemetry unavailable", utilization, gpu_temp
 
 
 def system_info(model, cores, mem, zram, gpu):
@@ -308,9 +325,10 @@ class Sampler:
         active = {n: values for n, values in net.items()
                   if read(SYS / "class/net" / n / "operstate") in ("up", "unknown")}
         network = self.net.update(active, seconds)
-        gpu = gpu_info()
-        result = dict(cpu=usage, load=load, cores=cores, freq=freq, temp=temperature(self.sensors),
-                      memory=mem, zram=zram, gpu=gpu, disk=disk, network=network,
+        gpu, gpu_busy, gpu_temp = gpu_info()
+        result = dict(cpu=usage, load=load, cores=cores, freq=freq,
+                      cpu_temp_c=temperature(self.sensors), gpu_temp_c=gpu_temp,
+                      memory=mem, zram=zram, gpu=gpu, gpu_busy=gpu_busy, disk=disk, network=network,
                       interfaces=", ".join(active) or "Offline", drives=", ".join(sorted(devices)))
         if page == "Processes":
             self.tasks = process_table(self.tasks, max(0.001, now - self.last_process))
@@ -554,11 +572,12 @@ class StartupFiles:
 
 
 CSS = """
-window.monitor { background: transparent; border: none; box-shadow: none;
+window.monitor { background: transparent; border: none; border-radius: 0; margin: 0; padding: 0; box-shadow: none;
     color: @window_fg_color; font-family: Inter, "Noto Sans", sans-serif;
     font-size: 13px; font-variant-numeric: tabular-nums; }
 .monitor .panel { background: @soopr_bar_bg; border-radius: 0 0 18px 18px;
-    border: none; }
+    border: none; box-shadow: none; margin: 0; }
+window.monitor.panel-left .panel { border-radius: 0 18px 18px 0; }
 .monitor .header { padding: 0 16px 0 20px; min-height: 52px;
     border-bottom: 1px solid @soopr_panel_border; }
 .monitor .sidebar { background: @soopr_card_bg; padding: 16px 10px;
@@ -605,7 +624,7 @@ FALLBACK = """
 @define-color destructive_bg_color #f38ba8;
 @define-color destructive_fg_color #11111b;
 @define-color soopr_panel_bg alpha(@window_bg_color, .48);
-@define-color soopr_bar_bg @soopr_panel_bg;
+@define-color soopr_bar_bg rgba(17, 17, 27, 0.48);
 @define-color soopr_card_bg rgba(255,255,255,.08);
 @define-color soopr_panel_border rgba(255,255,255,.16);
 """
@@ -653,13 +672,32 @@ def color(widget):
     return rgb.red, rgb.green, rgb.blue
 
 
+WINDOW = 300
+
+
+def sysmon_history():
+    """Fetch the compositor ring once. Older compositors can still sample locally."""
+    try:
+        output = subprocess.check_output(["sooprctl", "sysmon", "history", "--json"],
+                                         stderr=subprocess.DEVNULL, timeout=2)
+        samples = json.loads(output)
+        if not isinstance(samples, list):
+            return []
+        cutoff = time.time() * 1000 - WINDOW * 1000
+        return [s for s in samples[-WINDOW:] if isinstance(s, dict)
+                and s.get("timestamp_ms", cutoff) >= cutoff]
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return []
+
+
 class Chart(Gtk.DrawingArea):
     __gtype_name__ = "SooprMonitorChart"
 
-    def __init__(self, dual=False, height=48):
+    def __init__(self, dual=False, height=48, thermal=False):
         super().__init__(content_height=height, hexpand=True, vexpand=True, css_classes=["plot"])
-        self.data = deque(maxlen=60)
-        self.dual = dual
+        self.data = deque(maxlen=WINDOW)
+        self.dual = dual or thermal
+        self.thermal = thermal
         self.set_draw_func(self.paint)
 
     def update(self, point):
@@ -678,15 +716,37 @@ class Chart(Gtk.DrawingArea):
         cr.stroke()
         if not self.data:
             return
-        peak = max(1, max(map(max, self.data)) * 1.12) if self.dual else 100
+        if self.thermal:
+            peak = 150 if any((v or 0) > 100 for point in self.data for v in point) else 100
+            cr.set_source_rgba(*ink, .65)
+            cr.set_font_size(10)
+            for level in (peak, peak // 2, 0):
+                cr.move_to(1, 10 + (height - 12) * (1 - level / peak))
+                cr.show_text(f"{level}°")
+            cr.translate(32, 0)
+            width = max(1, width - 32)
+        else:
+            peak = max(1, max(map(max, self.data)) * 1.12) if self.dual else 100
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         for index, rgb in enumerate((accent, ink) if self.dual else (accent,)):
-            x0 = (60 - len(self.data)) * width / 59
+            x0 = (WINDOW - len(self.data)) * width / (WINDOW - 1)
+            first = True
             for i, point in enumerate(self.data):
-                x = x0 + i * width / 59
+                if point[index] is None:
+                    first = True
+                    continue
+                x = x0 + i * width / (WINDOW - 1)
                 y = height - 2 - (height - 4) * point[index] / peak
+                if first:
+                    cr.move_to(x, y)
+                    first = False
                 cr.line_to(x, y)
+            if self.thermal:
+                cr.set_source_rgba(*rgb, 1 if index == 0 else .8)
+                cr.set_line_width(2 if index == 0 else 1.5)
+                cr.stroke()
+                continue
             path = cr.copy_path()
             cr.line_to(width, height)
             cr.line_to(x0, height)
@@ -748,7 +808,8 @@ class Bars(Gtk.DrawingArea):
 class Performance:
     def __init__(self):
         self.charts = {k: Chart(k in ("disk", "network"), h) for k, h in
-                       (("cpu", 56), ("memory", 38), ("disk", 48), ("network", 48))}
+                       (("cpu", 56), ("memory", 38), ("disk", 48), ("network", 48), ("gpu", 40))}
+        self.charts["temperature"] = Chart(thermal=True, height=76)
         self.stats = {}
         self.cores = Bars(True)
         self.ram = Bars()
@@ -770,24 +831,65 @@ class Performance:
                         field(key + "_rate", "bold"), self.charts[key], field(key + "_total"))
 
         io = box(traffic("disk", "Disk"), traffic("network", "Network"), homogeneous=True)
-        self.widget = scroll(box(cpu, memory_card, io, box(label("GPU", "bold"), field("gpu")),
+        gpu = card(box(label("GPU", "bold"), field("gpu")), self.charts["gpu"])
+        thermal = card(box(label("Temperature", "bold"), field("cpu_temp", "plot"),
+                           field("gpu_temp", "bold"), label("5 min", "small")),
+                       self.charts["temperature"])
+        self.widget = scroll(box(cpu, memory_card, io, gpu, thermal,
                                  vertical=True, gap=10, css_classes=["page"]))
 
+    def hydrate(self, samples):
+        for s in samples:
+            if isinstance(s, dict):
+                self.charts["temperature"].data.append(temperatures(s))
+            try:
+                used = s["ram_used_bytes"]
+                total = used + s["ram_cached_bytes"] + s["ram_free_bytes"]
+                points = {
+                    "cpu": (s["cpu_percent"],),
+                    "memory": (100 * used / max(total, 1),),
+                    "disk": (s["disk_read_bytes_per_sec"], s["disk_write_bytes_per_sec"]),
+                    "network": (s["net_rx_bytes_per_sec"], s["net_tx_bytes_per_sec"]),
+                }
+                if s.get("gpu_busy_percent") is not None:
+                    points["gpu"] = (s["gpu_busy_percent"],)
+                if all(isinstance(v, (float, int)) and 0 <= v < float("inf")
+                       for point in points.values() for v in point):
+                    for name, point in points.items():
+                        self.charts[name].data.append(point)
+            except (TypeError, KeyError, OverflowError):
+                continue
+        for chart in self.charts.values():
+            chart.queue_draw()
+
     def update(self, sample):
+        # The initial local counter read establishes a baseline, not a zero-rate point.
+        if sample.get("history"):
+            self.hydrate(sample["history"])
+
+        def plot(key, point):
+            if not sample.get("history") or not self.charts[key].data:
+                self.charts[key].update(point)
+
         def show(name, text):
             self.stats[name].set_text(text)
             self.stats[name].set_tooltip_text(text)
 
         usage = sample["cpu"]
         total = usage.get("cpu", 0)
-        self.charts["cpu"].update((total,))
+        plot("cpu", (total,))
         self.cores.update([v for k, v in usage.items() if k != "cpu"])
         show("cpu", f"{total:.1f}%")
-        show("clock", "   ·   ".join(filter(None, (sample["freq"], sample["temp"]))))
+        cpu_temp, gpu_temp = temperatures(sample)
+        plot("temperature", (cpu_temp, gpu_temp))
+        show("cpu_temp", "CPU package   " + temperature_label(cpu_temp))
+        show("gpu_temp", "GPU   " + temperature_label(gpu_temp))
+        show("clock", "   ·   ".join(filter(None, (sample["freq"],
+                                                  temperature_label(cpu_temp) if cpu_temp else ""))))
         show("load", f"{sample['cores']}      Load  1 / 5 / 15 min     {sample['load']}")
         used, cache, free, swap, capacity = sample["memory"]
         size = used + cache + free
-        self.charts["memory"].update((100 * used / max(size, 1),))
+        plot("memory", (100 * used / max(size, 1),))
         self.ram.update((used, cache, free))
         show("ram", f"{used/GIB:.2f} / {size/GIB:.2f} GiB")
         show("swap", f"Swap  {swap/GIB:.1f} / {capacity/GIB:.1f} GiB{sample['zram']}")
@@ -795,11 +897,13 @@ class Performance:
                          f"       Free   {free/GIB:.2f} GiB")
         for name, a, b, device in (("disk", "Read", "Write", "drives"), ("network", "Down", "Up", "interfaces")):
             rate, session = sample[name]
-            self.charts[name].update(rate)
+            plot(name, rate)
             show(name + "_device", sample[device])
             show(name + "_rate", f"{a}  {amount(rate[0])}/s     {b}  {amount(rate[1])}/s")
             show(name + "_total", f"Session   {a} {amount(session[0])}   {b} {amount(session[1])}")
         show("gpu", sample["gpu"])
+        if sample.get("gpu_busy") is not None:
+            plot("gpu", (sample["gpu_busy"],))
 
 
 class Processes:
@@ -1091,6 +1195,7 @@ class Monitor(Gtk.ApplicationWindow):
     def __init__(self, app, files=None, theme=THEME, polling=True):
         super().__init__(application=app, title="System Monitor", decorated=False,
                          default_width=860, default_height=580, css_classes=["monitor"])
+        ui.dismiss_on_focus_loss(self)
         self.closed = self.busy = False
         self.polling = polling
         self.page = "Performance"
@@ -1114,12 +1219,16 @@ class Monitor(Gtk.ApplicationWindow):
         handle.set_child(box(outline_icon("cpu"),
                              label("System Monitor", "bold", width_chars=17), self.title_label))
         header = box(handle, gap=6, css_classes=["header"])
+        controls = []
         for tooltip, action in (("Minimize", self.minimize), ("Close", self.close)):
             control = button("", action, "circle")
             control.set_child(control_icon(tooltip == "Close"))
             control.set_tooltip_text(tooltip)
             header.append(control)
+            controls.append(control)
+        ui.watch_window_controls(self, *controls)
         self.sampler = Sampler()
+        self.preload = True
         self.performance = Performance()
         self.process = Processes(self)
         self.startup = StartupPage(self, files or StartupFiles())
@@ -1138,11 +1247,12 @@ class Monitor(Gtk.ApplicationWindow):
             sidebar.append(nav)
         self.notice = label("", "notice", True, visible=False, margin_start=16, margin_end=16)
         sidebar.append(Gtk.Box(vexpand=True))
-        sidebar.append(label("  Live   ·   1 second", "small", margin_bottom=4))
+        sidebar.append(label("  5 min window · 1s", "small", margin_bottom=4))
         content = box(self.notice, self.stack, vertical=True, gap=0, hexpand=True)
         panel = box(header, box(sidebar, content, gap=0), vertical=True, gap=0,
                     css_classes=["panel"], overflow=Gtk.Overflow.HIDDEN)
         self.set_child(panel)
+        ui.fit_bar_popup(self, 860, 580)
         self.show_page(self.page)
         if polling:
             self.timer = GLib.timeout_add(1000, self.poll)
@@ -1194,7 +1304,7 @@ class Monitor(Gtk.ApplicationWindow):
         if name != "Processes":
             self.process.tasks = {}
             self.process.refresh()
-        if self.polling:
+        if self.polling and not self.timer:
             self.poll()
 
     def poll(self):
@@ -1205,7 +1315,10 @@ class Monitor(Gtk.ApplicationWindow):
 
         def work():
             try:
+                history = sysmon_history() if self.preload else []
+                self.preload = False
                 result = self.sampler.sample(page)
+                result["history"] = history
                 GLib.idle_add(self.update_data, result)
             except (OSError, ValueError, IndexError, KeyError) as error:
                 GLib.idle_add(self.update_data, None, str(error))
@@ -1240,6 +1353,8 @@ class Monitor(Gtk.ApplicationWindow):
                 value.set_tooltip_text(text)
 
     def shutdown(self, *_):
+        if self.closed:
+            return False
         self.closed = True
         for timer in (self.timer, self.notice_timer):
             if timer:
@@ -1250,45 +1365,12 @@ class Monitor(Gtk.ApplicationWindow):
 
 
 def run_monitor():
+    import soopr_panel
     GLib.set_prgname(APP_ID)
-    runtime = Path(GLib.get_user_runtime_dir())
-    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
-    address = str(runtime / f"{APP_ID}.sock")
-    # Keep a stable lock inode. A stale PID is never used as a signal target.
-    with (runtime / f"{APP_ID}.pid").open("a+") as lock, socket.socket(
-            socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            for _ in range(20):
-                try:
-                    channel.sendto(b"close", address)
-                    return 0
-                except (FileNotFoundError, ConnectionRefusedError):
-                    time.sleep(.01)
-            return 1
-        Path(address).unlink(missing_ok=True)
-        channel.bind(address)
-        lock.truncate(0)
-        lock.write(str(os.getpid()))
-        lock.flush()
-        app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
-        app.connect("activate", lambda app: Monitor(app).present())
-
-        def toggle(*_):
-            if channel.recv(32) == b"close":
-                for window in app.get_windows():
-                    window.close()
-                app.quit()
-                return GLib.SOURCE_REMOVE
-            return GLib.SOURCE_CONTINUE
-
-        GLib.io_add_watch(channel.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, toggle)
-        try:
-            return app.run([])
-        finally:
-            Path(address).unlink(missing_ok=True)
-            lock.truncate(0)
+    app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
+    app.connect("activate", lambda app: Monitor(app).present())
+    # Both the logo alias and the top metrics toggle the same transient.
+    return soopr_panel.run(app, "soopr-monitor", [])
 
 
 def self_test():

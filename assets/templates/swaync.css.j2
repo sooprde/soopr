@@ -24,9 +24,16 @@
 @define-color status_info {{ colors.status_info.hex }};
 
 @define-color cc_bar_bg {{ bar_bg_base | alpha(surface_opacity) }};
-@define-color cc_button_bg {{ colors.bg_surface0 | alpha(surface_opacity) }};
-@define-color cc_button_hover {{ colors.bg_surface1 | alpha(surface_opacity) }};
-@define-color cc_button_active {{ colors.accent_primary | alpha(surface_opacity) }};
+{% if bar_is_dark %}
+@define-color cc_button_bg rgba(255, 255, 255, 0.10);
+@define-color cc_button_hover rgba(255, 255, 255, 0.17);
+@define-color cc_button_border rgba(255, 255, 255, 0.20);
+{% else %}
+@define-color cc_button_bg rgba(255, 255, 255, 0.48);
+@define-color cc_button_hover rgba(255, 255, 255, 0.64);
+@define-color cc_button_border rgba(255, 255, 255, 0.72);
+{% endif %}
+@define-color cc_button_active {{ colors.accent_primary | alpha(0.88) }};
 @define-color cc_panel_bg {{ cc_bg }};
 @define-color cc_card_bg {{ cc_card_bg }};
 @define-color cc_panel_border {{ cc_border | alpha(cc_border_alpha) }};
@@ -41,22 +48,55 @@
 @define-color cc_accent {{ colors.accent_primary.hex }};
 @define-color cc_accent_hover {{ (colors.accent_primary | lighten(0.05)).hex }};
 @define-color cc_accent_fg {{ colors.on_accent.hex }};
-{% if surface_opacity >= 0.65 %}
 @define-color cc_button_ink @cc_accent_fg;
-{% else %}
-@define-color cc_button_ink @cc_fg;
-{% endif %}
 @define-color cc_urgent {{ colors.border_urgent.hex }};
 @define-color cc_error_text {{ colors.error_text.hex }};
 @define-color cc_shadow {{ colors.shadow | alpha(0.36) }};
 
 .control-center {
+    border-radius: 0 0 18px 18px;
     background: transparent;
+    border: none;
+    box-shadow: none;
+    margin: 0;
+    padding: 0;
+    color: @cc_fg;
+}
+
+.control-center > viewport,
+.control-center .widgets {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    margin: 0;
+    padding: 0;
     color: @cc_fg;
 }
 
 .control-center .widgets > * {
-    background-color: @cc_bar_bg;
+    background: @cc_bar_bg;
+    border: none;
+    border-radius: 0;
+    margin: 0;
+    box-shadow: none;
+}
+
+.control-center .widgets > .widget-notifications,
+.control-center .widgets > *:last-child {
+    border-radius: 0 0 18px 18px;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button {
+    background: @cc_button_bg;
+    background-image: none;
+    color: @cc_fg;
+    border: 1px solid @cc_button_border;
+    box-shadow: none;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button:hover {
+    background: @cc_button_hover;
+    background-image: none;
 }
 
 .widget-backlight > box,

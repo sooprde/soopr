@@ -48,7 +48,12 @@ search_pill = true
 liquid_fluid_level = "full" # off | subtle | full, capped by performance profile
 pinned_apps = ["kitty", "firefox", "soopr-files", "soopr-settings", "soopy"]
 
+[default_apps]
+file_manager = "soopr-files"
+file_picker = "soopr-files"
+
 [appearance]
+bar_position = "top" # top | left
 activate_linux_watermark = false
 
 [osd]
@@ -59,6 +64,7 @@ duration_ms = 1500
 # Preferences only. Apply in Settings to change the running system.
 mode = "zram" # zram | zswap
 zram_size_mb = 4096
+# Last applied pool preference. The system memory profile sets the live limit.
 zswap_max_pool_percent = 20
 swapfile_size_mb = 8192
 
@@ -121,6 +127,9 @@ curve = "smooth"
 duration_ms = 150
 
 [input]
+shake_cursor = true
+shake_cursor_max_size = 300 # 96–320 px
+numlock_by_default = true
 kb_layout = "us"
 kb_variant = ""
 kb_model = ""
@@ -128,6 +137,13 @@ kb_options = ""
 repeat_delay_ms = 220
 repeat_rate_hz = 35
 follow_mouse = "hover"
+# Unsuffixed pointer values are for the mouse.
+accel_speed = 0.0
+scroll_factor = 1.0
+natural_scroll = false
+accel_speed_touchpad = 0.0
+scroll_factor_touchpad = 1.0
+accel_profile_touchpad = "adaptive"
 natural_scroll_touchpad = true
 tap_to_click = true
 accel_profile = "adaptive"
@@ -195,6 +211,23 @@ exec sooprtheme wallpaper
 # ------------------------------------------------------------------------------
 # Window & Layer Rules
 # ------------------------------------------------------------------------------
+# Authentication agents may publish only a title. Match either property.
+[[window_rule]]
+match_app_id = '^(polkit-gnome-authentication-agent-1|lxpolkit|xfce-polkit|hyprpolkitagent|org\.kde\.polkit-kde-authentication-agent-1)$'
+tier = "popup"
+float = true
+center = true
+blur = "live"
+rounding = 18.0
+
+[[window_rule]]
+match_title = '^Authenticate$'
+tier = "popup"
+float = true
+center = true
+blur = "live"
+rounding = 18.0
+
 # The power grid reports its natural size, including any status message.
 [[window_rule]]
 match_app_id = "^soopr-power$"
@@ -234,7 +267,8 @@ rounding = 0.0
 border_color = [0.0, 0.0, 0.0, 0.0]
 
 [[window_rule]]
-match_app_id = "^soopr-monitor$"
+match_app_id = "^soopr-(monitor|sysmon)$"
+decoration = "csd"
 tier = "popup"
 float = true
 anchor = "top-left"
@@ -256,7 +290,8 @@ border_color = [0.0, 0.0, 0.0, 0.0]
 
 [[window_rule]]
 match_app_id = "^soopr-wallpaper-picker$"
-tier = "popup"
+decoration = "csd"
+tier = "workspace"
 float = true
 center = true
 blur = true
@@ -276,8 +311,8 @@ rounding = 0.0
 
 [[window_rule]]
 match_app_id = "^soopr-settings$"
-tier = "popup"
-float = true
+decoration = "csd"
+tier = "workspace"
 center = true
 blur = true
 size = [840, 560]
@@ -285,11 +320,30 @@ rounding = 18.0
 
 [[window_rule]]
 match_app_id = "^soopy$"
-tier = "popup"
+decoration = "csd"
+tier = "workspace"
 float = true
 center = true
 blur = true
 size = [920, 620]
+rounding = 18.0
+
+[[window_rule]]
+match_app_id = "^(soopr-files|org\\.soopr\\.files)$"
+decoration = "ssd"
+tier = "workspace"
+blur = true
+size = [980, 640]
+center = true
+
+[[window_rule]]
+match_app_id = "^soopr-files-picker$"
+decoration = "ssd"
+tier = "workspace"
+float = true
+center = true
+blur = "live"
+size = [980, 640]
 rounding = 18.0
 
 [[window_rule]]
@@ -298,18 +352,37 @@ opacity = { active = 0.94, inactive = 0.88 }
 blur = "xray"
 
 [[window_rule]]
-match_app_id = "^(org\\.pulseaudio\\.pavucontrol|nm-connection-editor|blueman-manager|xdg-desktop-portal-gtk)$"
+match_app_id = "^(org\\.pulseaudio\\.pavucontrol|nm-connection-editor|blueman-manager)$"
 tier = "popup"
 float = true
 center = true
 size = [860.0, 580.0]
 blur = "live"
+rounding = 18.0
 
 [[window_rule]]
-match_title = "^(Picture-in-Picture|Open File|Save File|Save As)$"
+match_app_id = "^(xdg-desktop-portal-gtk|org\\.freedesktop\\.(impl\\.)?portal\\.desktop\\.gtk)$"
+decoration = "csd"
 tier = "popup"
 float = true
 center = true
+size = [860.0, 580.0]
+blur = "live"
+rounding = 18.0
+
+[[window_rule]]
+match_title = "^Picture-in-Picture$"
+tier = "popup"
+float = true
+center = true
+
+[[window_rule]]
+match_title = "^(Open File|Open Files|Save File|Save As|Select File|Choose File|Select Folder)$"
+tier = "popup"
+float = true
+center = true
+blur = "live"
+rounding = 18.0
 
 # Keep the mask threshold below the minimum adaptive scrim alpha (0.07).
 [[layer_rule]]
@@ -324,7 +397,7 @@ rounding = 12.0
 match_namespace = "^swaync-control-center$"
 blur = "live"
 ignore_alpha = 0.02
-geometry_corner_radius = 0.0
+geometry_corner_radius = 18.0
 
 [[layer_rule]]
 match_namespace = "^swaync-notification-window$"
@@ -395,7 +468,7 @@ action = { spawn = ["soopr-launcher"] }
 [[bind]]
 mods = ["SUPER"]
 key = "e"
-action = { spawn = ["sh", "-c", "thunar || nautilus || dolphin || kitty -e yazi || kitty"] }
+action = { spawn = ["soopr-files"] }
 
 [[bind]]
 mods = ["SUPER"]
@@ -463,7 +536,7 @@ action = "toggle_fullscreen"
 [[bind]]
 mods = ["SUPER"]
 key = "l"
-action = { spawn = ["hyprlock"] }
+action = { spawn = ["soopr-lock"] }
 
 [[bind]]
 mods = ["SUPER", "CTRL"]
@@ -473,7 +546,7 @@ action = { spawn = ["sh", "-c", "pkill -x waybar || waybar"] }
 [[bind]]
 mods = ["SUPER"]
 key = "n"
-action = { spawn = ["swaync-client", "-t", "-sw"] }
+action = { spawn = ["soopr-panel", "swaync"] }
 
 [[bind]]
 mods = ["SUPER", "SHIFT"]
@@ -507,6 +580,11 @@ action = { spawn = ["soopr-screenshot", "region"] }
 mods = []
 key = "Print"
 action = { spawn = ["soopr-screenshot", "full"] }
+
+[[bind]]
+mods = ["SHIFT"]
+key = "Print"
+action = { spawn = ["soopr-record", "toggle"] }
 
 [[bind]]
 mods = ["ALT"]
@@ -863,12 +941,12 @@ action = { spawn = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"] }
 [[bindel]]
 mods = []
 key = "XF86AudioRaiseVolume"
-action = { spawn = ["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%+"] }
+action = { spawn = ["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"] }
 
 [[bindel]]
 mods = []
 key = "F12"
-action = { spawn = ["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%+"] }
+action = { spawn = ["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"] }
 
 [[bindl]]
 mods = []

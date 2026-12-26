@@ -15,13 +15,17 @@ import soopr_swap as swap
 
 SYSTEM = Path("/etc/systemd/system")
 GENERATOR = Path("/etc/systemd/zram-generator.conf.d/99-soopr.conf")
+GENERATOR_BIN = Path("/usr/lib/systemd/system-generators/zram-generator")
+GENERATED_RAM = Path("/run/systemd/generator/dev-zram0.swap")
 PARAMS = SYSTEM / "soopr-zswap.service"
 ORDER = SYSTEM / "dev-zram0.swap.d/90-soopr.conf"
 DISK_UNIT = SYSTEM / "var-lib-soopr-swapfile.swap"
 FILE = Path(swap.DISK)
 RAM_UNIT = "dev-zram0.swap"
 SETUP = "systemd-zram-setup@zram0.service"
-MARK = "# Managed by soopr-swap-helper\n"
+MARK = swap.MARK
+SYSCTL = Path("/etc/sysctl.d/99-soopr-memory.conf")
+TMPFILES = Path("/etc/tmpfiles.d/soopr-zswap.conf")
 
 
 def run(*args):
@@ -30,9 +34,11 @@ def run(*args):
     return proc.stdout.strip()
 
 
-def artifacts(mode, size, pool):
+def artifacts(mode, size):
     ram = mode == "zram"
-    setting = "echo N > enabled" if ram else f"echo {pool} > max_pool_percent && echo Y > enabled"
+    if mode == "none":
+        return {GENERATOR: MARK + "[zram0]\nzram-size = 0\n",
+                PARAMS: None, ORDER: None, DISK_UNIT: None}
     service = f"""[Unit]
 Description=Configure Zswap before swap activation
 DefaultDependencies=no
@@ -40,10 +46,11 @@ Before=swap.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/sh -ec 'cd {swap.ZSWAP} && {setting}'
+StandardOutput=file:{swap.ZSWAP}/enabled
+ExecStart=/usr/bin/echo {"N" if ram else "Y"}
 """
     if ram:
-        service = service.replace("ExecStart=", f"ExecCondition=/usr/bin/test -e {swap.ZSWAP}/enabled\nExecStart=")
+        service = service.replace("[Unit]\n", f"[Unit]\nConditionPathExists={swap.ZSWAP}/enabled\n")
     dependency = "[Unit]\nRequires=soopr-zswap.service\nAfter=soopr-zswap.service\n"
     disk = dependency + f"\n[Swap]\nWhat={FILE}\n\n[Install]\nWantedBy=swap.target\n"
     return {
@@ -68,6 +75,76 @@ def publish(path, text):
             os.replace(tmp.name, path)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
+
+
+def snapshot(changes):
+    old = {}
+    for path in changes:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Refusing to replace unmanaged {path}")
+        old[path] = path.read_text() if path.exists() else None
+        if old[path] is not None and not old[path].startswith(MARK):
+            raise ValueError(f"Refusing to replace unmanaged {path}")
+    return old
+
+
+def tuning(kind, profile):
+    vm, params = swap.profile_settings(kind, profile, (swap.ZSWAP / "shrinker_enabled").exists())
+    sysctl = "".join(f"vm.{key} = {value}\n" for key, value in vm.items())
+    rules = "".join(f"w {swap.ZSWAP / key} - - - - {value}\n" for key, value in params.items())
+    changes = {SYSCTL: MARK + sysctl if vm else None,
+               TMPFILES: MARK + rules if params else None, swap.STATE: MARK + profile + "\n"}
+    old = snapshot(changes)
+    # Retain the original values only while we own each knob. Restore dropped
+    # overrides (including ZRAM swappiness on disable) without guessing defaults.
+    saved = dict(line.split("=", 1) for line in (old[swap.STATE] or "").splitlines()[2:])
+    live, original = {}, {}
+    for base, values, keys in (
+        (swap.VM, vm, ("swappiness", "page-cluster", "watermark_boost_factor", "watermark_scale_factor")),
+        (swap.ZSWAP, params, ("max_pool_percent", "shrinker_enabled")),
+    ):
+        for key in keys:
+            path = base / key
+            if key not in values and (key not in saved or not path.exists()):
+                continue
+            original[path] = path.read_text().strip()
+            if key in values:
+                changes[swap.STATE] += f"{key}={saved.get(key, original[path])}\n"
+                live[path] = str(values[key])
+            else:
+                live[path] = saved[key]
+    return changes, old, live, original
+
+
+def commit(changes, live):
+    for path, value in live.items():
+        if path.read_text().strip() != value:
+            path.write_text(value)
+    for path, text in changes.items():
+        if (path.read_text() if path.exists() else None) != text:
+            publish(path, text)
+
+
+def set_profile(profile):
+    kind = swap.backend(swap.devices(), swap.enabled())
+    if kind == "none":
+        raise ValueError("Enable swap before choosing a memory profile.")
+    changes, old, live, original = tuning(kind, profile)
+    # Upgrade a previously installed service that also wrote a fixed pool
+    # limit. Otherwise it could override tmpfiles on the next activation.
+    if kind == "zswap" and PARAMS.is_file() and PARAMS.read_text().startswith(MARK):
+        old.update(snapshot([PARAMS]))
+        changes[PARAMS] = artifacts("zswap", 0)[PARAMS]
+    try:
+        commit(changes, live)
+        if PARAMS in changes and changes[PARAMS] != old[PARAMS]:
+            run("systemctl", "daemon-reload")
+        if swap.backend(swap.devices(), swap.enabled()) != kind:
+            raise ValueError("Swap backend changed. Retry.")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        commit(old, original)
+        raise
+    return f"{profile.title()} memory profile applied"
 
 
 def check():
@@ -111,19 +188,18 @@ def guidance():
             "Enable resume in your initramfs and reboot. Recheck the offset after resizing.")
 
 
-def apply(mode, ram_size, pool, disk_size):
+def apply(mode, ram_size, _pool, disk_size):
     previous = check()
-    changes = artifacts(mode, ram_size, pool)
-    old = {}
-    for path in changes:
-        if path.is_symlink() or (path.exists() and not path.read_text().startswith(MARK)):
-            raise ValueError(f"Refusing to replace unmanaged {path}")
-        old[path] = path.read_text() if path.exists() else None
+    # The legacy numeric pool argument remains validated for sooprctl clients.
+    # Only the system-wide profile determines the actual pool limit.
+    profile = swap.saved_profile()
+    changes = artifacts(mode, ram_size)
+    old = snapshot(changes)
     if mode == "zswap" and not (swap.ZSWAP / "enabled").exists():
         raise ValueError("This kernel does not expose Zswap.")
-    if not Path("/usr/lib/systemd/system-generators/zram-generator").is_file():
+    if not GENERATOR_BIN.is_file():
         raise ValueError("Install zram-generator before changing modes.")
-    if swap.ZRAM in previous and not Path("/run/systemd/generator/dev-zram0.swap").exists():
+    if swap.ZRAM in previous and not GENERATED_RAM.exists():
         raise ValueError("Only generator-managed ZRAM can be resized.")
     if FILE.is_symlink() or (FILE.exists() and (not old[DISK_UNIT] or not FILE.is_file()
                                                 or FILE.stat().st_uid != 0 or FILE.stat().st_nlink != 1)):
@@ -131,13 +207,16 @@ def apply(mode, ram_size, pool, disk_size):
     ram = mode == "zram"
     target = RAM_UNIT if ram else DISK_UNIT.name
     before = swap.enabled()
-    old_pool = (swap.ZSWAP / "max_pool_percent").read_text() if (swap.ZSWAP / "enabled").exists() else None
+    disk = mode == "zswap"
     with tempfile.TemporaryDirectory(dir=FILE.parent) as tmp:
         staged, backup = Path(tmp) / "new", Path(tmp) / "old"
-        if not ram and (not FILE.exists() or FILE.stat().st_size != disk_size << 20):
+        if disk and (not FILE.exists() or FILE.stat().st_size != disk_size << 20):
             prepare(staged, disk_size)
         if check() != previous:
             raise ValueError("Swap devices changed. Retry.")
+        tune, undo, live, original = tuning(mode, profile)
+        changes.update(tune)
+        old.update(undo)
         try:
             if swap.ZRAM in previous:
                 run("systemctl", "stop", RAM_UNIT, SETUP)
@@ -145,37 +224,44 @@ def apply(mode, ram_size, pool, disk_size):
                 run("systemctl", "stop", DISK_UNIT.name)
             if swap.devices():
                 raise ValueError("Swap is still active. Refusing to resize.")
-            if ram and old[DISK_UNIT]:
+            if not disk and old[DISK_UNIT]:
                 run("systemctl", "disable", DISK_UNIT.name)
-            if FILE.exists() and (ram or staged.exists()):
+            if FILE.exists() and (not disk or staged.exists()):
                 FILE.rename(backup)
             if staged.exists():
                 staged.rename(FILE)
-            for path, text in changes.items():
-                publish(path, text)
+            # Retune while drained so a disk swapfile never starts with ZRAM policy.
+            commit(changes, live)
             run("systemctl", "daemon-reload")
-            if not ram:
+            if disk:
                 run("systemctl", "enable", DISK_UNIT.name)
+            if mode == "none":
+                if before:
+                    (swap.ZSWAP / "enabled").write_text("N")
+                return "Swap disabled. Memory profile saved."
             run("systemctl", "start", target)
-            if swap.devices() != [swap.ZRAM if ram else swap.DISK] or swap.enabled() == ram:
+            paths = swap.devices()
+            cached = swap.enabled()
+            actual = swap.backend(paths, cached)
+            if paths != [swap.ZRAM if ram else swap.DISK] or actual != mode or cached == ram:
+                if actual != "none" and actual != mode:
+                    set_profile(profile)
                 raise ValueError("Kernel swap mode did not match the requested profile.")
         except (OSError, ValueError, subprocess.SubprocessError):
             # Never move or remove a live swapfile. If activation succeeded but the
             # post-check failed, leave it in place for manual inspection.
             if not swap.devices():
-                if not ram and not old[DISK_UNIT] and DISK_UNIT.exists():
+                if disk and not old[DISK_UNIT] and DISK_UNIT.exists():
                     run("systemctl", "disable", DISK_UNIT.name)
                 if backup.exists():
                     backup.replace(FILE)
                 elif not old[DISK_UNIT]:
                     FILE.unlink(missing_ok=True)
-                for path, text in old.items():
-                    publish(path, text)
+                commit(old, original)
                 run("systemctl", "daemon-reload")
                 if old[DISK_UNIT]:
                     run("systemctl", "enable", DISK_UNIT.name)
-                if old_pool:
-                    (swap.ZSWAP / "max_pool_percent").write_text(old_pool.strip())
+                if (swap.ZSWAP / "enabled").exists():
                     (swap.ZSWAP / "enabled").write_text("Y" if before else "N")
                 if previous:
                     run("systemctl", "start", RAM_UNIT if swap.ZRAM in previous else DISK_UNIT.name)
@@ -184,7 +270,14 @@ def apply(mode, ram_size, pool, disk_size):
 
 
 def main(args):
-    values = swap.validate(args)
+    if args and args[0] == "set-profile":
+        if len(args) != 2 or args[1] not in swap.PROFILES:
+            raise ValueError("Choose conservative, balanced or aggressive.")
+        action, values = set_profile, (args[1],)
+    elif args == ["disable"]:
+        action, values = apply, ("none", 0, 0, 0)
+    else:
+        action, values = apply, swap.validate(args)
     if os.geteuid() != 0 or not os.environ.get("PKEXEC_UID", "").isdecimal():
         raise ValueError("Use Apply in Settings to request administrator authorization.")
     os.environ.clear()
@@ -197,7 +290,7 @@ def main(args):
     lock = os.open(FILE.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        print(apply(*values))
+        print(action(*values))
     finally:
         os.close(lock)
 

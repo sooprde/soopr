@@ -1,0 +1,12 @@
+[Unit]
+Description=Soopr concurrent Wi-Fi hotspot
+After=NetworkManager.service
+
+[Service]
+Type=notify
+ExecStartPre=/usr/lib/soopr/soopr-hotspot-helper cleanup
+ExecStart=/usr/lib/soopr/soopr-hotspot-helper serve
+ExecStopPost=/usr/lib/soopr/soopr-hotspot-helper cleanup
+TimeoutStartSec=60
+TimeoutStopSec=35
+UMask=0077

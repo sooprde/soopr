@@ -18,54 +18,58 @@ if __name__ == "__main__":
     gi.require_version("Gtk4LayerShell", "1.0")
     from gi.repository import Gtk4LayerShell
 
+import soopr_files_core as files
 import soopr_ui as ui
 from soopr_ui import Gdk, GLib, Gtk
-from gi.repository import Pango
+from gi.repository import GdkPixbuf, Pango
 
 CONFIG = Path(GLib.get_user_config_dir()) / "soopr"
 SHORTCUTS = CONFIG / "launcher_shortcuts.json"
 STATE = CONFIG / "launcher_state.json"
 VISIBLE_TOOLS = {"soopr-settings", "soopr-wallpaper-picker"}
+DESKTOP_TOOLS = {"soopr-files"}
 CSS = """
+/* One tint in the layer buffer. The compositor fades this and the grid
+   together above its full-output blur, including the closing snapshot. */
 window.shell.launcher {
-    background: transparent; margin: 0; border: none; border-radius: 0; box-shadow: none;
+    color: white;
+    background: @soopr_launcher_scrim; margin: 0; border: none; border-radius: 0; box-shadow: none;
 }
 .launcher .pill, .launcher .plus {
-    border-radius: 999px; background: @soopr_panel_bg;
+    border-radius: 999px; background: rgba(10, 12, 24, .52);
     border: 1px solid @soopr_panel_border; padding: 4px 14px;
 }
 .launcher .plus { padding: 0; min-width: 44px; min-height: 44px; }
 .launcher entry.search {
-    background: transparent; border: none; color: @window_fg_color; box-shadow: none;
+    background: transparent; border: none; color: white; box-shadow: none;
     outline: none; font-size: 15px; min-height: 34px; padding: 0;
 }
-.launcher .search placeholder { color: alpha(@window_fg_color, .8); }
+.launcher .search text, .launcher .search placeholder {
+    color: white; caret-color: white; text-shadow: 0 1px 2px rgba(0,0,0,.85);
+}
+.launcher .search placeholder { opacity: .88; }
 .launcher .pill:focus-within { border-color: alpha(@accent_bg_color, .75); }
 .launcher .tile {
     background: transparent; padding: 8px; border-radius: 16px;
     transition: transform 150ms ease-out, background-color 150ms ease-out;
 }
 .launcher .tile:hover, .launcher .tile:focus-visible, .launcher .plus:hover {
-    background: alpha(@window_fg_color, .12); transform: scale(1.045);
+    background: rgba(255,255,255,.08); transform: scale(1.045);
 }
-.launcher .system-icon {
-    border-radius: 24%; padding: 7px; background: @soopr_panel_bg;
-    border: 1px solid @soopr_panel_border;
-    box-shadow: 0 5px 15px rgba(0,0,0,.10);
-}
+.launcher .custom-icon { border-radius: 22%; }
 .launcher .caption {
     font-size: 13px; font-weight: 600; padding: 2px 7px;
-    background: transparent; text-shadow: 0 1px 3px alpha(@window_bg_color, .88);
+    color: white; background: transparent; text-shadow: 0 1px 3px rgba(0,0,0,.9);
 }
-.launcher .pin { color: @window_fg_color; }
+.launcher .pin { color: white; }
 .launcher .info-key { font-size: .9em; font-weight: 600; color: alpha(@window_fg_color, .76); }
 .launcher .tile:focus-visible { outline: 1px solid @soopr_panel_border; }
 .launcher .dot {
     min-height: 8px; min-width: 8px; padding: 0; margin: 6px;
-    border-radius: 999px; background: alpha(@window_fg_color,.40);
+    border-radius: 999px; background: alpha(white,.40);
 }
-.launcher .dot.current, .launcher .dot:hover { background: @window_fg_color; }
-.launcher .pages { padding: 2px 6px; border-radius: 999px; background: @soopr_panel_bg; }
+.launcher .dot.current, .launcher .dot:hover { background: white; }
+.launcher .pages { padding: 2px 6px; border-radius: 999px; background: rgba(10, 12, 24, .52); }
 """
 
 
@@ -103,7 +107,7 @@ def catalog():
         executable = Path(app.get_executable() or "").name
         names = [name.casefold().replace("org.soopr.", "soopr-") for name in (ident, executable)]
         tool = next((key for key in names if key.startswith("soopr-")), None)
-        if tool and (tool not in VISIBLE_TOOLS or tool in installed):
+        if tool and (tool not in (VISIBLE_TOOLS | DESKTOP_TOOLS) or tool in installed):
             continue
         key = tool or ident
         items.append(Item(ui.SYSTEM.get(key, app.get_display_name()), key, app))
@@ -169,6 +173,41 @@ def write_json(file, rows):
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def read_icons(file):
+    try:
+        data = json.loads(file.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: value for key, value in data.items()
+            if isinstance(value, str) and value and "\0" not in value}
+
+
+def custom_icon(value, size, scale):
+    if os.path.isabs(value):
+        path = Path(value)
+        if path.suffix.lower() not in files.THUMBNAIL_EXTENSIONS or not path.is_file():
+            raise ValueError("Choose a PNG, JPEG, SVG, WebP or ICO file.")
+        pixels = size * scale
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(value, pixels, pixels, True)
+        fmt = Gdk.MemoryFormat.R8G8B8A8 if pixbuf.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+        texture = Gdk.MemoryTexture.new(pixbuf.get_width(), pixbuf.get_height(), fmt,
+                                        pixbuf.read_pixel_bytes(), pixbuf.get_rowstride())
+        image = Gtk.Image.new_from_paintable(texture)
+    else:
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        if not theme.has_icon(value) and theme.has_icon(value + "-symbolic"):
+            value += "-symbolic"
+        if "/" in value or not theme.has_icon(value):
+            raise ValueError("Enter an installed icon name or an absolute image path.")
+        image = Gtk.Image.new_from_icon_name(value)
+    image.set_pixel_size(size)
+    clip = Gtk.Box(overflow=Gtk.Overflow.HIDDEN, css_classes=["custom-icon"])
+    clip.append(image)
+    return clip
+
+
 def layout(width, height):
     return (max(1, min(7, width // 215)), max(1, min(5, (height - 160) // 152)),
             max(32, min(68, height // 15, width // 24)))
@@ -180,6 +219,8 @@ class Launcher:
         window.add_css_class("launcher")
         ui.style(window, CSS)
         self.apps = catalog()
+        self.icon_file = CONFIG / "launcher-icons.json"
+        self.icons = read_icons(self.icon_file)
         self.shortcuts = read_shortcuts(SHORTCUTS)
         self.hidden, self.pinned = read_state(STATE)
         self.page = 0
@@ -241,39 +282,53 @@ class Launcher:
         self.stack.set_margin_end(max(0, width // 12))
         self.show_page(0, reset=True)
 
-    def choose(self, menu, folder):
-        menu.popdown()
-        dialog = Gtk.FileDialog(title="Select Folder" if folder else "Open File",
-                                accept_label="Add", modal=True)
+    def choose(self, menu, folder, icon=""):
+        try:
+            icon = self.validate_icon(icon)
+        except (GLib.Error, ValueError, OSError) as error:
+            self.error(str(error))
+            return
+        self.pick_path(menu, "Select Folder" if folder else "Open File",
+                       lambda path: self.update(path, path.name, icon), folder=folder)
 
-        # An XDG dialog cannot stack above an exclusive layer. Unmap only
-        # our own surface and release its keyboard grab until the picker exits.
+    def pick_path(self, menu, title, callback, *, folder=False, image=False):
+        menu.popdown()
+        # Release the exclusive layer grab until the picker exits.
         self.window.set_visible(False)
 
-        def selected(chooser, result):
-            try:
-                file = (chooser.select_folder_finish(result) if folder
-                        else chooser.open_finish(result))
-                if file and file.get_path():
-                    path = Path(file.get_path())
-                    self.update(path, path.name)
-            except GLib.Error as error:
-                if not error.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
-                    self.error(error.message)
-            finally:
-                self.window.present()
-                self.search.grab_focus()
-
-        try:
-            (dialog.select_folder if folder else dialog.open)(None, None, selected)
-        except GLib.Error as error:
+        def selected(path, error):
             self.window.present()
-            self.error(error.message)
+            self.search.grab_focus()
+            if error:
+                self.error(error)
+            elif path:
+                callback(path)
 
-    def update(self, path, name):
+        mode = "folder" if folder else "image" if image else "file"
+        ui.pick_path(None, mode, title, selected)
+
+    def validate_icon(self, value):
+        value = os.path.expanduser(value.strip())
+        if value:
+            custom_icon(value, self.size, self.window.get_scale_factor())
+        return value
+
+    def save_icon(self, key, value):
+        icons = self.icons.copy()
+        if value:
+            icons[key] = value
+        else:
+            icons.pop(key, None)
+        if icons != self.icons:
+            write_json(self.icon_file, icons)
+            self.icons = icons
+
+    def update(self, path, name, icon=""):
         try:
             self.shortcuts = save_shortcut(SHORTCUTS, path, name)
             key = "path:" + str(path)
+            if icon or name is None:
+                self.save_icon(key, icon)
             if name is None and key in self.pinned:
                 self.pinned.remove(key)
                 write_json(STATE, dict(hidden_apps=sorted(self.hidden), pinned_apps=self.pinned))
@@ -293,8 +348,22 @@ class Launcher:
 
     def options(self, menu):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, width_request=240)
-        self.option(box, "Add file or script", lambda: self.choose(menu, False))
-        self.option(box, "Add folder", lambda: self.choose(menu, True))
+        self.shortcut_icon = ""
+        self.option(box, "Add file or script", lambda: self.choose(menu, False, self.shortcut_icon))
+        self.option(box, "Add folder", lambda: self.choose(menu, True, self.shortcut_icon))
+
+        def chosen(path):
+            # Wait for the layer surface to be mapped again before opening a popup.
+            def reopen(window, _clock):
+                if not window.get_width():
+                    return GLib.SOURCE_CONTINUE
+                menu.popup()
+                self.shortcut_icon = str(path)
+                return GLib.SOURCE_REMOVE
+
+            self.window.add_tick_callback(reopen)
+
+        self.option(box, "Choose Icon Image...", lambda: self.pick_path(menu, "Choose Icon", chosen, image=True))
         box.append(Gtk.Separator())
         self.option(box, f"Hidden apps ({len(self.hidden)})",
                     lambda: self.hidden_menu(menu)).set_sensitive(bool(self.hidden))
@@ -350,20 +419,45 @@ class Launcher:
                     lambda: self.save_state(menu, self.hidden, pins))
         if item.path:
             self.option(box, "Rename", lambda: self.rename(menu, item))
-            self.option(box, "Info", lambda: self.info(menu, item))
 
             def remove():
                 menu.popdown()
                 self.update(Path(item.path), None)
 
-            self.option(box, "Remove", remove)
         else:
             self.option(box, "Hide", lambda: self.save_state(menu, self.hidden | {item.key},
                                                               self.pinned))
-            self.option(box, "App Info", lambda: self.info(menu, item))
+        self.option(box, "Change Icon...", lambda: self.icon_form(menu, item))
+        self.option(box, "Reset Icon", lambda: self.apply_icon(menu, item, "")).set_sensitive(
+            item.key in self.icons)
+        self.option(box, "Info" if item.path else "App Info", lambda: self.info(menu, item))
+        if item.path:
+            self.option(box, "Remove", remove)
         menu.set_child(box)
         menu.popup()
         return menu
+
+    def apply_icon(self, menu, item, value):
+        try:
+            self.save_icon(item.key, self.validate_icon(value))
+        except (GLib.Error, ValueError, OSError) as error:
+            self.error(str(error))
+            return
+        menu.popdown()
+        self.show_page(self.page, reset=True)
+        self.search.grab_focus()
+
+    def icon_form(self, menu, item):
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=290)
+        form.append(Gtk.Label(label="PNG, JPEG, SVG, WebP, ICO or theme name"))
+        entry = Gtk.Entry(text=self.icons.get(item.key, ""), placeholder_text="~/Pictures/icon.png")
+        form.append(entry)
+        self.option(form, "Choose Image...", lambda: self.pick_path(
+            menu, "Choose Icon", lambda path: self.apply_icon(menu, item, str(path)), image=True))
+        entry.connect("activate", lambda _: self.apply_icon(menu, item, entry.get_text()))
+        self.option(form, "Apply", lambda: self.apply_icon(menu, item, entry.get_text()))
+        menu.set_child(form)
+        entry.grab_focus()
 
     def rename(self, menu, item):
         form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -403,14 +497,14 @@ class Launcher:
     def launch(self, item):
         try:
             if item.path:
-                subprocess.Popen(["xdg-open", item.path], start_new_session=True)
+                files.open_with_default_app(Path(item.path))
             elif item.app and item.app.get_boolean("Terminal"):
                 ui.launch_terminal(item.app, CONFIG / "soopr.toml")
             elif item.app:
                 item.app.launch([], self.window.get_display().get_app_launch_context())
             else:
                 subprocess.Popen([item.ident], start_new_session=True)
-        except (GLib.Error, OSError, ValueError) as error:
+        except (GLib.Error, OSError, RuntimeError, ValueError) as error:
             self.error(str(error))
             return
         self.window.close()
@@ -421,11 +515,16 @@ class Launcher:
 
     def tile(self, item):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
-        image = (ui.vector(item.ident, self.size) if item.path
-                 else ui.icon(item.ident, item.app, self.size))
+        image = None
+        if override := self.icons.get(item.key):
+            try:
+                image = custom_icon(override, self.size, self.window.get_scale_factor())
+            except (GLib.Error, ValueError, OSError):
+                pass  # A removed image or theme falls back to the original tile.
+        if image is None:
+            image = (ui.vector(item.ident, self.size) if item.path
+                     else ui.icon(item.ident, item.app, self.size))
         image.set_halign(Gtk.Align.CENTER)
-        if item.ident in VISIBLE_TOOLS:
-            image.add_css_class("system-icon")
         box.append(image)
         box.append(Gtk.Label(label=item.name, ellipsize=Pango.EllipsizeMode.END,
                              max_width_chars=15, single_line_mode=True, halign=Gtk.Align.CENTER,

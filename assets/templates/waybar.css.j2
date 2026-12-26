@@ -52,7 +52,12 @@ tooltip.background {
 }
 
 /* The compositor draws the two outer fillets against the top edge. */
-tooltip, tooltip.background { margin: 0; border-radius: 0 0 12px 12px; }
+tooltip, tooltip.background {
+    margin: 0;
+    border: none;
+    border-radius: 0 0 12px 12px;
+    padding: 7px 12px;
+}
 
 tooltip > box,
 tooltip box,
@@ -61,4 +66,7 @@ tooltip decoration {
     background-color: transparent;
     background: transparent;
     box-shadow: none;
+    border: none;
+    margin: 0;
+    padding: 0;
 }

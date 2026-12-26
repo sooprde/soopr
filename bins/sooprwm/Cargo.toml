@@ -42,3 +42,6 @@ tracing-subscriber.workspace = true
 tracy-client = { workspace = true, optional = true }
 xcursor = "0.3.11"
 zbus.workspace = true
+
+[dev-dependencies]
+soopr-theme.workspace = true

@@ -10,8 +10,10 @@ compile_error!(
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod audio;
 mod backend;
 mod clock;
+mod greeter;
 mod input;
 mod ipc_server;
 mod performance;
@@ -19,6 +21,7 @@ mod protocols;
 mod render;
 mod shell;
 mod state;
+mod sysmon;
 mod workspace;
 mod xwayland;
 
@@ -125,6 +128,10 @@ struct Cli {
     /// Optional explicit path to `soopr.toml` (defaults to `~/.config/soopr/soopr.toml`).
     #[arg(short = 'c', long = "config")]
     config: Option<PathBuf>,
+
+    /// Run only this login executable on a restricted seat, exiting with it.
+    #[arg(long, value_name = "COMMAND", conflicts_with = "config")]
+    greeter: Option<PathBuf>,
 }
 
 fn resolve_crash_log_path() -> PathBuf {
@@ -196,58 +203,66 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     let has_x11_env = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
     let resolved_backend = resolve_backend_choice(cli.backend, has_wayland_env, has_x11_env);
 
-    let explicit_custom_config = cli.config.is_some();
-    let raw_config_path = cli.config.unwrap_or_else(default_config_path);
-    let config_path = if raw_config_path.is_absolute() {
-        raw_config_path
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(raw_config_path)
+    let login = cli.greeter.is_some();
+    let (config_path, initial_validated) = if login {
+        greeter::config()?
     } else {
-        raw_config_path
-    };
-    if !explicit_custom_config && !config_path.exists() {
-        match bootstrap_for_config_path(&config_path, BootstrapOptions::default()) {
-            Ok(report) => {
+        let explicit_custom_config = cli.config.is_some();
+        let raw_config_path = cli.config.unwrap_or_else(default_config_path);
+        let config_path = if raw_config_path.is_absolute() {
+            raw_config_path
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(raw_config_path)
+        } else {
+            raw_config_path
+        };
+        if !explicit_custom_config && !config_path.exists() {
+            match bootstrap_for_config_path(&config_path, BootstrapOptions::default()) {
+                Ok(report) => {
+                    tracing::info!(
+                        config = %config_path.display(),
+                        created_count = report.created_files.len(),
+                        defaults_dir = ?report.defaults_source_dir,
+                        "First-run bootstrap seeded portable default configuration"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        config = %config_path.display(),
+                        error = %err,
+                        "First-run config bootstrap failed; falling back to in-memory defaults"
+                    );
+                }
+            }
+        }
+        let _ = ensure_initial_theme_cache_rendered("catppuccin-mocha", false);
+
+        let initial_validated = match load_and_validate_config(&config_path) {
+            Ok(validated) => {
                 tracing::info!(
-                    config = %config_path.display(),
-                    created_count = report.created_files.len(),
-                    defaults_dir = ?report.defaults_source_dir,
-                    "First-run bootstrap seeded portable default configuration"
+                    path = %config_path.display(),
+                    included_files = validated.source_files.len(),
+                    "Loaded configuration"
                 );
+                validated
             }
             Err(err) => {
                 tracing::warn!(
-                    config = %config_path.display(),
+                    path = %config_path.display(),
+                    line = ?err.line(),
+                    column = ?err.column(),
                     error = %err,
-                    "First-run config bootstrap failed; falling back to in-memory defaults"
+                    "Initial configuration failed validation; booting with built-in safe defaults"
                 );
+                ValidatedConfig::default()
             }
-        }
-    }
-    let _ = ensure_initial_theme_cache_rendered("catppuccin-mocha", false);
+        };
 
-    let initial_validated = match load_and_validate_config(&config_path) {
-        Ok(validated) => {
-            tracing::info!(
-                path = %config_path.display(),
-                included_files = validated.source_files.len(),
-                "Loaded configuration"
-            );
-            validated
-        }
-        Err(err) => {
-            tracing::warn!(
-                path = %config_path.display(),
-                line = ?err.line(),
-                column = ?err.column(),
-                error = %err,
-                "Initial configuration failed validation; booting with built-in safe defaults"
-            );
-            ValidatedConfig::default()
-        }
+        (config_path, initial_validated)
     };
 
-    if let Some(home) = input::user_home_dir()
+    if !login
+        && let Some(home) = input::user_home_dir()
         && let Err(err) = std::env::set_current_dir(&home)
     {
         tracing::warn!(
@@ -279,63 +294,69 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         });
     }
 
-    // Register atomic hot-reload channel fed by parent-directory `notify-debouncer-full` worker.
-    let (cfg_tx, cfg_rx) = channel::<ConfigWatchEvent>();
-    let _ = loop_handle.insert_source(cfg_rx, |evt, (), state| {
-        if let ChannelEvent::Msg(watch_evt) = evt {
-            match watch_evt {
-                ConfigWatchEvent::Reloaded(validated) => {
-                    if state.core.pending_config_write.take().as_ref() == Some(&validated.config) {
-                        return;
+    let config_watcher = if login {
+        None
+    } else {
+        // Register atomic hot-reload channel fed by parent-directory `notify-debouncer-full` worker.
+        let (cfg_tx, cfg_rx) = channel::<ConfigWatchEvent>();
+        let _ = loop_handle.insert_source(cfg_rx, |evt, (), state| {
+            if let ChannelEvent::Msg(watch_evt) = evt {
+                match watch_evt {
+                    ConfigWatchEvent::Reloaded(validated) => {
+                        if state.core.pending_config_write.take().as_ref()
+                            == Some(&validated.config)
+                        {
+                            return;
+                        }
+                        let gaps_in = validated.config.general.gaps_in;
+                        let gaps_out = validated.config.general.gaps_out;
+                        let border_width = validated.config.general.border_width;
+                        state.core.ephemeral_config_toml = None;
+                        state.apply_validated_config(*validated);
+                        state.core.ipc.mark_config_reloaded();
+                        tracing::info!(
+                            path = %state.core.config_path.display(),
+                            gaps_in,
+                            gaps_out,
+                            border_width,
+                            "Applied atomic configuration hot-reload"
+                        );
                     }
-                    let gaps_in = validated.config.general.gaps_in;
-                    let gaps_out = validated.config.general.gaps_out;
-                    let border_width = validated.config.general.border_width;
-                    state.core.ephemeral_config_toml = None;
-                    state.apply_validated_config(*validated);
-                    state.core.ipc.mark_config_reloaded();
-                    tracing::info!(
-                        path = %state.core.config_path.display(),
-                        gaps_in,
-                        gaps_out,
-                        border_width,
-                        "Applied atomic configuration hot-reload"
-                    );
-                }
-                ConfigWatchEvent::ReloadFailed(err) => {
-                    state.core.ipc.mark_config_reload_failed(err.to_string());
-                    tracing::warn!(
-                        path = %state.core.config_path.display(),
-                        line = ?err.line(),
-                        column = ?err.column(),
-                        error = %err,
-                        "Atomic config hot-reload rejected; active configuration preserved"
-                    );
+                    ConfigWatchEvent::ReloadFailed(err) => {
+                        state.core.ipc.mark_config_reload_failed(err.to_string());
+                        tracing::warn!(
+                            path = %state.core.config_path.display(),
+                            line = ?err.line(),
+                            column = ?err.column(),
+                            error = %err,
+                            "Atomic config hot-reload rejected; active configuration preserved"
+                        );
+                    }
                 }
             }
-        }
-    });
+        });
 
-    let config_watcher = match ConfigWatcher::start(
-        config_path.clone(),
-        &initial_validated.watched_dirs,
-        move |watch_evt| {
-            let _ = cfg_tx.send(watch_evt);
-        },
-    ) {
-        Ok(watcher) => {
-            tracing::info!(
-                watched_dirs = ?watcher.watched_directories(),
-                "Started parent-directory configuration hot-reload watcher"
-            );
-            Some(watcher)
-        }
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "Failed to start filesystem config watcher; live reload disabled"
-            );
-            None
+        match ConfigWatcher::start(
+            config_path.clone(),
+            &initial_validated.watched_dirs,
+            move |watch_evt| {
+                let _ = cfg_tx.send(watch_evt);
+            },
+        ) {
+            Ok(watcher) => {
+                tracing::info!(
+                    watched_dirs = ?watcher.watched_directories(),
+                    "Started parent-directory configuration hot-reload watcher"
+                );
+                Some(watcher)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to start filesystem config watcher; live reload disabled"
+                );
+                None
+            }
         }
     };
 
@@ -363,6 +384,12 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
 
     loop_handle
         .insert_source(listening_socket, |client_stream, (), state| {
+            if let Some(child) = &state.core.greeter
+                && rustix::net::sockopt::socket_peercred(&client_stream).map(|c| c.pid)
+                    != Ok(child.pid())
+            {
+                return;
+            }
             if let Err(err) = state
                 .core
                 .display_handle
@@ -376,26 +403,28 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     // Lazy X11: sockets are bound and watched now; `xwayland-satellite` itself is only spawned
     // when the first X11 client connects (0 processes / 0 MB while idle).
     let satellite_cfg = SatelliteConfig::system_default(wayland_socket_name.clone());
-    let mut xwayland_satellite = match XWaylandSatelliteSupervisor::bind(satellite_cfg.clone()) {
-        Ok(mut supervisor) => {
-            if let Err(err) = supervisor.register(&loop_handle) {
-                tracing::warn!(error = %err, "Failed to watch X11 sockets; X11 clients disabled");
+    let xwayland_satellite = if login {
+        XWaylandSatelliteSupervisor::disabled(satellite_cfg)
+    } else {
+        match XWaylandSatelliteSupervisor::bind(satellite_cfg.clone()) {
+            Ok(mut supervisor) => {
+                if let Err(err) = supervisor.register(&loop_handle) {
+                    tracing::warn!(error = %err, "Failed to watch X11 sockets; X11 clients disabled");
+                    XWaylandSatelliteSupervisor::disabled(satellite_cfg)
+                } else {
+                    tracing::info!(
+                        DISPLAY = ?supervisor.display_env(),
+                        "X11 sockets ready; xwayland-satellite will start lazily on first X11 client"
+                    );
+                    supervisor
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to bind X11 sockets; X11 clients disabled");
                 XWaylandSatelliteSupervisor::disabled(satellite_cfg)
-            } else {
-                tracing::info!(
-                    DISPLAY = ?supervisor.display_env(),
-                    "X11 sockets ready; xwayland-satellite will start lazily on first X11 client"
-                );
-                supervisor
             }
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "Failed to bind X11 sockets; X11 clients disabled");
-            XWaylandSatelliteSupervisor::disabled(satellite_cfg)
-        }
     };
-    // Keep the binding explicit so the `mut` above documents that `register` mutated it.
-    let _ = &mut xwayland_satellite;
 
     let (mut protocols, initialized_seat) = WaylandProtocolStates::new(
         &display_handle,
@@ -403,7 +432,11 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         &initial_validated.config.input,
     )?;
     let ipc_socket_path = compute_ipc_socket_path(&wayland_socket_name);
-    let ipc = IpcServerState::bind_and_register(ipc_socket_path, &loop_handle)?;
+    let ipc = if login {
+        IpcServerState::disabled()
+    } else {
+        IpcServerState::bind_and_register(ipc_socket_path, &loop_handle)?
+    };
     let mut outputs = SlotMap::with_key();
     let mut layout = Layout::new(initial_validated.config.to_layout_params());
     let (backend, initial_winit_output, initial_tty_devices) = match resolved_backend {
@@ -425,8 +458,19 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         }
     };
 
-    let autostart_cmds = initial_validated.config.autostart.commands.clone();
-    let initial_theme = ThemeGpuUniforms::default();
+    // The stylesheet can predate this session. Seed only the attached
+    // surface tokens, preserving the configured fallback desktop color.
+    let mut initial_theme = ThemeGpuUniforms::default();
+    if !login {
+        let cache = soopr_config::default_xdg_cache_root().join("soopr/theme/uniforms.json");
+        if let Ok(bytes) = fs::read(cache)
+            && let Ok(cached) = serde_json::from_slice::<ThemeGpuUniforms>(&bytes)
+        {
+            initial_theme.bar_colors = cached.bar_colors;
+            initial_theme.bar_alpha = cached.bar_alpha;
+            initial_theme.is_dark = cached.is_dark;
+        }
+    }
     let initial_palette =
         theme_to_anim_palette(&initial_theme, initial_validated.config.background_color);
 
@@ -443,6 +487,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             pending_config_write: None,
             night_light: Default::default(),
             performance: Default::default(),
+            sysmon: Default::default(),
             config: initial_validated.config,
             rules: initial_validated.rules,
             placement_rules: initial_validated.placement_rules,
@@ -473,6 +518,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             keyboard: initialized_seat.keyboard,
             pointer: initialized_seat.pointer,
             touch: initialized_seat.touch,
+            shake: Default::default(),
             cursor_status: CursorImageStatus::default_named(),
             edge: Default::default(),
             dock: Default::default(),
@@ -483,15 +529,19 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             pending_resize: None,
             snap_preview: None,
             preview_visual: Default::default(),
+            logo_hover: None,
             header_hover: None,
             header_button: None,
+            last_header_click: None,
             dnd_icon: None,
             suppressed_keys: Vec::with_capacity(8),
+            media_repeat: None,
             clipboard_suppression_counter: 0,
             clipboard_effective_changes: 0,
             last_host_pointer_pos: None,
             cursor_position_hint: None,
             active_shortcut_inhibitor: None,
+            greeter: None,
             spawned_children: Vec::new(),
             outputs,
             session_lock: SessionLockRuntimeState::default(),
@@ -503,6 +553,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         },
     };
 
+    state.initialize_numlock();
     if resolved_backend == ResolvedBackend::Tty {
         initialize_tty_gpus_and_globals(&mut state, initial_tty_devices)?;
     }
@@ -511,13 +562,30 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     state.core.performance.configure(&mut state.core.config);
 
     // Nested test sessions must leave the host desktop's frame policy alone.
-    let _decorations = (resolved_backend == ResolvedBackend::Tty
-        && std::env::var("XDG_CURRENT_DESKTOP").as_deref() == Ok("soopr"))
-    .then(shell::decorations::SessionFrames::start);
+    if !login
+        && resolved_backend == ResolvedBackend::Tty
+        && std::env::var("XDG_CURRENT_DESKTOP").as_deref() == Ok("soopr")
+    {
+        shell::decorations::clear_legacy_style(
+            &soopr_config::default_xdg_config_root().join("soopr/gtk-frame.css"),
+        );
+    }
 
-    // Launch non-blocking parallel `[autostart]` commands when present in `soopr.toml`.
-    for argv in &autostart_cmds {
-        state.spawn_command(argv);
+    if let Some(program) = cli.greeter {
+        state.core.greeter = Some(greeter::Greeter::start(&mut state, program)?);
+    } else {
+        sysmon::start(&state.core.loop_handle)?;
+
+        if resolved_backend == ResolvedBackend::Tty
+            && let Ok(launcher) = std::env::var("SOOPR_SESSION_LAUNCHER")
+        {
+            if let Err(error) = audio::start(&mut state, launcher) {
+                tracing::warn!(%error, "Starting desktop without Bluetooth monitor");
+                audio::autostart(&mut state);
+            }
+        } else {
+            audio::autostart(&mut state);
+        }
     }
 
     state.core.clock.sync_live();
@@ -528,7 +596,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         config = %state.core.config_path.display(),
         theme = %state.core.active_theme.theme_name,
         startup_elapsed_ms = state.core.clock.now().as_millis(),
-        "Wayland & NDJSON IPC sockets ready; Super+Return=terminal, Super+Shift+Space=float, Super+F=fullscreen, Super+S=scratchpad"
+        login, "Wayland compositor ready"
     );
 
     // Seed the per-output workspace before the first keyboard or IPC switch.
@@ -551,6 +619,13 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         .map_err(|err| format!("calloop event loop exited with error: {err}"))?;
 
     state.core.reap_children();
+    if login {
+        // A hardware key may have been pressed during the final PAM exchange.
+        for mut helper in state.core.spawned_children.drain(..) {
+            let _ = helper.kill();
+            let _ = helper.wait();
+        }
+    }
     state
         .core
         .xwayland_satellite
@@ -605,6 +680,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         Backend::Headless => {}
     }
 
+    if let Some(child) = &mut state.core.greeter {
+        child.finish()?;
+    }
     tracing::info!("sooprwm shut down cleanly");
     Ok(())
 }
@@ -643,6 +721,19 @@ mod tests {
     use clap::Parser;
 
     use super::{BackendChoice, Cli, ResolvedBackend, resolve_backend_choice};
+
+    #[test]
+    fn greeter_requires_one_executable_and_system_config() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["sooprwm", "--greeter", "/bin/login-ui"])?;
+        assert_eq!(
+            cli.greeter.as_deref(),
+            Some(std::path::Path::new("/bin/login-ui"))
+        );
+        assert!(Cli::try_parse_from(["sooprwm", "--greeter"]).is_err());
+        assert!(Cli::try_parse_from(["sooprwm", "--greeter", "ui", "-c", "user.toml"]).is_err());
+        assert!(Cli::try_parse_from(["sooprwm", "--greeter", "ui", "args"]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn backend_auto_detects_nested_vs_bare_metal_tty() {

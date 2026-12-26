@@ -2,8 +2,8 @@
 <policyconfig>
   <vendor>Soopr</vendor>
   <action id="org.soopr.swap.apply">
-    <description>Change the system swap profile</description>
-    <message>Authentication is required to change swap devices and boot settings</message>
+    <description>Change system swap or memory settings</description>
+    <message>Authentication is required to change swap devices, memory profiles and boot settings</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>

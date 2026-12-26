@@ -44,6 +44,9 @@ tooltip decoration {
     background-color: transparent;
     background: transparent;
     box-shadow: none;
+    border: none;
+    margin: 0;
+    padding: 0;
 }
 
 tooltip label {
@@ -128,7 +131,7 @@ window#waybar > box {
     opacity: 1.0;
 }
 
-/* Right clean status area: tray, macOS Control Center toggle, local clock, battery */
+/* Uniform horizontal spacing, including both sides of the clock. */
 #tray {
     background-color: transparent;
     padding: 0;
@@ -148,16 +151,18 @@ window#waybar > box {
     padding: 4px;
 }
 
+#wireplumber,
 #custom-network,
 #custom-battery,
 #custom-power,
 #custom-minimized,
 #custom-ws-mode,
+#custom-clipboard,
 #custom-control-center {
     min-width: 24px;
     min-height: 21px;
     padding: 0;
-    margin: 3px 4px 3px 0;
+    margin: 3px 4px;
     border-radius: 6px;
     color: @bar_fg;
     font-size: 13px;
@@ -170,7 +175,6 @@ window#waybar > box {
 
 #custom-power {
     background-image: url("../../.cache/soopr/theme/icons/power.svg");
-    margin: 3px 5px 3px 7px;
 }
 
 #custom-minimized {
@@ -185,11 +189,13 @@ window#waybar > box {
     background-image: url("../../.cache/soopr/theme/icons/ws-floating.svg");
 }
 
+#wireplumber:hover,
 #custom-network:hover,
 #custom-battery:hover,
 #custom-power:hover,
 #custom-minimized:hover,
 #custom-ws-mode:hover,
+#custom-clipboard:hover,
 #custom-control-center:hover {
     background-color: @bar_hover;
 }
@@ -198,20 +204,18 @@ window#waybar > box {
     background-color: transparent;
     color: @bar_fg;
     padding: 0;
-    margin: 0 0 0 8px;
+    margin: 0 4px;
 }
 
+#wireplumber,
+#custom-clipboard,
 #custom-network,
 #custom-battery {
     font-family: "JetBrainsMono Nerd Font";
     font-size: 15px;
-    margin: 2px 0 2px 4px;
 }
 
-#custom-network {
-    margin-left: 8px;
-}
-
+#wireplumber.muted,
 #custom-network.disconnected,
 #custom-network.disabled {
     color: @bar_fg_dim;

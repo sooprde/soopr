@@ -4,6 +4,9 @@ import json
 import os
 from pathlib import Path
 import runpy
+import signal
+import sys
+import time
 import subprocess
 import tempfile
 import unittest
@@ -14,12 +17,49 @@ HERE = Path(__file__).resolve().parent
 script = runpy.run_path(str(HERE / "soopr-screenshot"))
 
 
+class ToggleTest(unittest.TestCase):
+    def test_toggle_and_signals_reap_selection_and_recover_stale_pid(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            env = dict(os.environ, XDG_RUNTIME_DIR=root, HOME=root,
+                       PATH=root + os.pathsep + os.environ["PATH"])
+            command = [sys.executable, str(HERE / "soopr-screenshot"), "region"]
+            slurp = folder / "slurp"
+            slurp.write_text('#!/bin/sh\necho $$ > "$HOME/child"\nexec sleep 15\n')
+            slurp.chmod(0o700)
+            pidfile = folder / "soopr-screenshot.pid"
+            lock = pidfile.with_suffix(".lock")
+            child = folder / "child"
+            for sig in (None, signal.SIGUSR1, signal.SIGTERM):
+                lock.touch()
+                pidfile.write_text(str(os.getpid()))
+                with subprocess.Popen(command, env=env) as owner:
+                    try:
+                        for _ in range(200):
+                            if child.exists() and child.read_text().strip():
+                                break
+                            time.sleep(.01)
+                        child_pid = int(child.read_text())
+                        self.assertEqual(int(pidfile.read_text()), owner.pid)
+                        if sig is None:
+                            subprocess.run(command[:-1] + ["full"], env=env, check=True, timeout=3)
+                        else:
+                            owner.send_signal(sig)
+                        self.assertEqual(owner.wait(timeout=2), 0)
+                        self.assertFalse(Path(f"/proc/{child_pid}").exists())
+                        self.assertFalse(lock.exists() or pidfile.exists())
+                        child.unlink()
+                    finally:
+                        if owner.poll() is None:
+                            owner.terminate()
+
+
 class ScreenshotTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        self.enterContext(patch.dict(os.environ, HOME=str(root), XDG_CACHE_HOME=str(root)))
+        self.enterContext(patch.dict(os.environ, HOME=str(root), XDG_RUNTIME_DIR=str(root), XDG_CACHE_HOME=str(root)))
         self.folder = root / "Pictures/Screenshots"
         theme = root / "soopr/theme"
         theme.mkdir(parents=True)

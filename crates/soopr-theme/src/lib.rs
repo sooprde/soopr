@@ -3,9 +3,11 @@
 
 pub mod contrast;
 pub mod extract;
+mod logo;
 pub mod palette;
 pub mod sync;
 pub mod template;
+pub mod waybar;
 
 use std::{
     fmt, fs,
@@ -31,6 +33,7 @@ pub use extract::{
     extract_palette_uncached, extract_weighted_clusters, sample_top_strip_luminance,
     sample_wallpaper_bar_alpha, sample_wallpaper_bar_alpha_for,
 };
+pub use logo::soopr_logo_svg;
 pub use palette::{
     AnsiColors, GlassTokens, GpuBorderTokens, GtkThemeSettings, SemanticColors, SemanticPalette,
 };
@@ -900,6 +903,11 @@ mod tests {
             let files = render_templates_to_cache(&pal, None, &[], &out_dir)?;
             assert_eq!(files.len(), THEME_OUTPUTS.len());
 
+            let logo = fs::read_to_string(out_dir.join("icons/soopr.svg"))
+                .map_err(|e| ThemeError::Io(e.to_string()))?;
+            assert!(logo.contains(&format!("stroke=\"{}\"", pal.colors.fg_primary.hex())));
+            assert_eq!(logo, crate::soopr_logo_svg(pal.colors.fg_primary));
+
             let gtk3 = fs::read_to_string(out_dir.join("gtk3.css"))
                 .map_err(|e| ThemeError::Io(e.to_string()))?;
             assert!(
@@ -1152,6 +1160,8 @@ mod tests {
             .map_err(|e| ThemeError::Io(e.to_string()))?;
         assert!(waybar_body.contains("@define-color bar_bg rgba("));
         assert!(waybar_body.contains("@define-color bar_fg #"));
+        assert!(waybar_body.contains("window#waybar.soopr-left #workspaces button"));
+        assert!(waybar_body.contains("window#waybar.soopr-left #custom-clipboard"));
 
         let swaync_body = fs::read_to_string(out_dir.join("swaync.css"))
             .map_err(|e| ThemeError::Io(e.to_string()))?;

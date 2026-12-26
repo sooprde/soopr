@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 
-COMMANDS = {"Lock": ("hyprlock",), "Hibernate": ("systemctl", "hibernate"),
+COMMANDS = {"Lock": ("soopr-lock",), "Hibernate": ("systemctl", "hibernate"),
             "Reboot": ("systemctl", "reboot"), "Shutdown": ("systemctl", "poweroff")}
 POPUP_WIDTH, POPUP_HEIGHT = 268, 248
 UNAVAILABLE = "Hibernate requires disk swap with resume configured"
@@ -40,13 +40,8 @@ def actions(locked):
 
 
 def can_hibernate():
-    try:
-        result = subprocess.run(["busctl", "--system", "call", "org.freedesktop.login1",
-                                 "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
-                                 "CanHibernate"], capture_output=True, text=True, timeout=2, check=True)
-        return result.stdout.strip() in ('s "yes"', 's "challenge"')
-    except (OSError, subprocess.SubprocessError):
-        return False
+    from soopr_login import can_hibernate as check
+    return check()
 
 
 def invoke(name):
@@ -74,7 +69,13 @@ def native(mode, name):
     state = Path(os.environ["XDG_RUNTIME_DIR"]) / f"soopr-lock-menu-{pid}"
     if mode == "--native-label":
         if state.is_file():
-            print(state.read_text() if name == "status" else name)
+            if name == "status":
+                print(state.read_text())
+            elif name == "Hibernate" and not can_hibernate():
+                print(" ")
+            else:
+                icons = {"Hibernate": "☾", "Reboot": "↻", "Shutdown": "⏻"}
+                print(f"{icons[name]}  {name}")
         else:
             print(" ")
         return 0
@@ -125,7 +126,7 @@ def build(window, locked=False):
             status.set_text(error)
             status.set_visible(True)
             height = panel.measure(Gtk.Orientation.VERTICAL, POPUP_WIDTH).natural
-            window.set_default_size(POPUP_WIDTH, height)
+            ui.fit_bar_popup(window, POPUP_WIDTH, height)
         else:
             window.close()
 
@@ -167,6 +168,8 @@ def build(window, locked=False):
     keys.connect("key-pressed", keypress)
     window.add_controller(keys)
 
+    if not locked:
+        ui.fit_bar_popup(window, POPUP_WIDTH, POPUP_HEIGHT)
     ui.dismiss_on_focus_loss(window)
     return cards, keypress
 
@@ -177,4 +180,6 @@ if __name__ == "__main__":
     if sys.argv[1:] not in ([], ["--lockscreen"]):
         sys.exit("Usage: soopr-power [--lockscreen]")
     import soopr_ui
-    sys.exit(soopr_ui.run("soopr-power", lambda w: build(w, "--lockscreen" in sys.argv), fullscreen=False))
+    locked = "--lockscreen" in sys.argv
+    sys.exit(soopr_ui.run("soopr-power", lambda w: build(w, locked),
+                          fullscreen=False, panel=not locked))

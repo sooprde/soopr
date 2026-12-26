@@ -22,6 +22,8 @@ const DEFAULT_SWAYNC_STYLE: &str = include_str!("../../../defaults/swaync/style.
 const DEFAULT_GTK3_CSS: &str = include_str!("../../../defaults/gtk-3.0/gtk.css");
 const DEFAULT_GTK4_CSS: &str = include_str!("../../../defaults/gtk-4.0/gtk.css");
 const DEFAULT_KITTY_CONF: &str = include_str!("../../../defaults/kitty/kitty.conf");
+const DEFAULT_FASTFETCH: &str = include_str!("../../../defaults/fastfetch/config.jsonc");
+const DEFAULT_FISH: &str = include_str!("../../../defaults/fish/conf.d/soopr.fish");
 const DEFAULT_FUZZEL_INI: &str = include_str!("../../../defaults/fuzzel/fuzzel.ini");
 const DEFAULT_HYPRIDLE_CONF: &str = include_str!("../../../defaults/hypr/hypridle.conf");
 const DEFAULT_HYPRLOCK_CONF: &str = include_str!("../../../defaults/hypr/hyprlock.conf");
@@ -39,13 +41,15 @@ const COMPANION_DEFAULTS: &[(&str, &str)] = &[
     // Only seed the soopr session. Respect existing portal/backend preferences.
     (
         "xdg-desktop-portal/soopr-portals.conf",
-        "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Settings=gtk\n",
+        include_str!("../../../packaging/soopr-portals.conf"),
     ),
     // The compositor fills this import only for the lifetime of the session.
     ("soopr/gtk-frame.css", ""),
     ("gtk-3.0/gtk.css", DEFAULT_GTK3_CSS),
     ("gtk-4.0/gtk.css", DEFAULT_GTK4_CSS),
     ("kitty/kitty.conf", DEFAULT_KITTY_CONF),
+    ("fastfetch/config.jsonc", DEFAULT_FASTFETCH),
+    ("fish/conf.d/soopr.fish", DEFAULT_FISH),
     ("fuzzel/fuzzel.ini", DEFAULT_FUZZEL_INI),
     ("hypr/hypridle.conf", DEFAULT_HYPRIDLE_CONF),
     ("hypr/hyprlock.conf", DEFAULT_HYPRLOCK_CONF),
@@ -56,9 +60,9 @@ const COMPANION_DEFAULTS: &[(&str, &str)] = &[
 pub struct BootstrapOptions {
     /// Replace soopr.toml and, when included, Waybar, SwayNC and GTK defaults.
     pub force_soopr_toml: bool,
-    /// Safely refresh managed defaults (`soopr.toml`, Waybar, SwayNC, GTK, Hyprlock), creating
+    /// Safely refresh managed defaults (`soopr.toml`, Waybar, SwayNC, GTK, Hyprlock, Kitty and Fastfetch), creating
     /// timestamped `.bak.<YYYYMMDD-HHMMSS>` backups of any modified existing files and preserving
-    /// custom `[swap]`, `[[output]]` and `include` blocks from an existing `soopr.toml`.
+    /// panel and shake settings, custom `[swap]`, `[[output]]` and `include` blocks from an existing `soopr.toml`.
     pub update_configs: bool,
     /// Also seed companion Wayland app configs (`waybar`, `swaync`, `kitty`, `fuzzel`, `hypridle`, `hyprlock`)
     /// preserving existing files unless covered by `force_soopr_toml` or `update_configs`.
@@ -314,7 +318,35 @@ fn merge_preserved_user_sections(default_bytes: Vec<u8>, existing_path: &Path) -
     {
         suffix_doc.insert("output", outputs.clone());
     }
-    let default_raw = if let Some(swap) = old_doc.get("swap") {
+    let mut kept_preferences = false;
+    for (section, key) in [
+        ("appearance", "bar_position"),
+        ("input", "shake_cursor"),
+        ("input", "shake_cursor_max_size"),
+        ("input", "accel_speed"),
+        ("input", "accel_speed_touchpad"),
+        ("input", "accel_profile"),
+        ("input", "accel_profile_touchpad"),
+        ("input", "scroll_factor"),
+        ("input", "scroll_factor_touchpad"),
+        ("input", "natural_scroll"),
+        ("input", "natural_scroll_touchpad"),
+        ("input", "tap_to_click"),
+    ] {
+        if let Some(value) = old_doc.get(section).and_then(|table| table.get(key))
+            && let Some(table) = default_doc.get_mut(section).and_then(|s| s.as_table_mut())
+        {
+            // Replacing the key itself drops its leading comments and creates
+            // a spurious backup on the second refresh.
+            if let Some(item) = table.get_mut(key) {
+                *item = value.clone();
+            } else {
+                table.insert(key, value.clone());
+            }
+            kept_preferences = true;
+        }
+    }
+    if let Some(swap) = old_doc.get("swap") {
         let mut swap = swap.clone();
         if let Some(table) = swap.as_table_mut() {
             table.set_position(
@@ -325,6 +357,9 @@ fn merge_preserved_user_sections(default_bytes: Vec<u8>, existing_path: &Path) -
             );
         }
         default_doc.insert("swap", swap);
+        kept_preferences = true;
+    }
+    let default_raw = if kept_preferences {
         default_doc.to_string()
     } else if prefix_doc.is_empty() && suffix_doc.is_empty() {
         return default_bytes;
@@ -412,12 +447,51 @@ pub fn bootstrap_user_config_dir(
                     | "gtk-4.0/gtk.css"
                     | "hypr/hyprlock.conf"
             );
-            let overwrite = replace_managed && managed;
+            // Migrate only the old stock command, retaining custom idle and DPMS timers.
+            if opts.update_configs && rel_path == "hypr/hypridle.conf" && dest.exists() {
+                if let Ok(old) = std::fs::read_to_string(&dest) {
+                    let updated = old.replace(
+                        "lock_cmd = pidof hyprlock || hyprlock",
+                        "lock_cmd = soopr-lock",
+                    );
+                    if let Some(bak) =
+                        backup_file_if_changed(&dest, updated.as_bytes(), &bak_suffix)?
+                    {
+                        report.backed_up_files.push(bak);
+                        write_file_atomic(&dest, updated.as_bytes())?;
+                        report.created_files.push(dest);
+                        continue;
+                    }
+                }
+                report.skipped_existing.push(dest);
+                continue;
+            }
+            // Migrate the previous stock Fish snippet, preserving user replacements.
+            let old_fish = opts.update_configs
+                && rel_path == "fish/conf.d/soopr.fish"
+                && std::fs::read_to_string(&dest)
+                    .is_ok_and(|text| text == DEFAULT_FISH.replace("set -g fish_greeting\n", ""));
+            // Only the explicit backup-producing refresh may replace personal terminal configs.
+            let old_portal = opts.update_configs
+                && rel_path == "xdg-desktop-portal/soopr-portals.conf"
+                && std::fs::read_to_string(&dest).is_ok_and(|text| {
+                    text == "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Settings=gtk\n"
+                });
+            let overwrite = old_fish
+                || old_portal
+                || (replace_managed && managed)
+                || (opts.update_configs
+                    && matches!(rel_path, "kitty/kitty.conf" | "fastfetch/config.jsonc"));
             if dest.exists() && !overwrite {
                 report.skipped_existing.push(dest);
             } else {
                 let mut bytes =
                     read_default_asset(defaults_source_dir.as_deref(), rel_path, embedded_src);
+                if rel_path == "kitty/kitty.conf" && !Path::new("/usr/bin/fish").is_file() {
+                    bytes = String::from_utf8_lossy(&bytes)
+                        .replace("shell /usr/bin/fish\n", "")
+                        .into_bytes();
+                }
                 if rel_path == "swaync/config.json" {
                     bytes =
                         adapt_swaync_backlight_device(bytes, detect_backlight_device().as_deref());
@@ -461,18 +535,32 @@ pub fn bootstrap_for_config_path(
 #[must_use]
 pub fn ensure_initial_theme_cache_rendered(preset: &str, force: bool) -> bool {
     let theme_cache_dir = default_xdg_cache_root().join("soopr").join("theme");
-    if !force
+    let cached = !force
         && theme_cache_dir.join("waybar.css").is_file()
-        && ["power", "minimized", "ws-tiling", "ws-floating"]
+        && ["power", "minimized", "ws-tiling", "ws-floating", "soopr"]
             .iter()
             .all(|name| theme_cache_dir.join(format!("icons/{name}.svg")).is_file())
         && theme_cache_dir.join("swaync.css").is_file()
         && theme_cache_dir.join("gtk3.css").is_file()
         && theme_cache_dir.join("gtk4.css").is_file()
         && theme_cache_dir.join("hyprlock.conf").is_file()
-        && theme_cache_dir.join("kitty.conf").is_file()
-    {
-        return true;
+        && theme_cache_dir.join("kitty.conf").is_file();
+    let initial = if force {
+        None
+    } else {
+        crate::load_and_validate_config(&crate::default_config_path()).ok()
+    };
+    // Apply an offline panel change before Waybar maps. The live daemon skips
+    // signaling processes that are less than 500 ms old.
+    if cached {
+        let left = initial
+            .as_ref()
+            .is_some_and(|v| v.config.appearance.bar_position == crate::BarPosition::Left);
+        let generated = fs::read_to_string(default_xdg_config_root().join("waybar/config.jsonc"))
+            .is_ok_and(|s| s.starts_with("// Generated by sooprtheme for the left panel."));
+        if left == generated {
+            return true;
+        }
     }
 
     let sibling_bin = std::env::current_exe()
@@ -481,9 +569,9 @@ pub fn ensure_initial_theme_cache_rendered(preset: &str, force: bool) -> bool {
         .filter(|p| p.is_file());
     let program = sibling_bin.unwrap_or_else(|| PathBuf::from("sooprtheme"));
 
-    let run_render = |target: &str| -> bool {
+    let run = |args: &[&str]| -> bool {
         Command::new(&program)
-            .args(["set", target, "--no-sync"])
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -493,19 +581,17 @@ pub fn ensure_initial_theme_cache_rendered(preset: &str, force: bool) -> bool {
 
     // During first-session startup prefer [theme].preset over a caller's
     // fallback. An explicit init --theme still wins when forcing a render.
-    let initial = if force {
-        None
-    } else {
-        crate::load_and_validate_config(&crate::default_config_path())
-            .ok()
-            .map(|validated| validated.config.theme.preset.clone())
-    };
-    let preset = initial.as_deref().unwrap_or(preset);
-    if run_render(preset) {
+    if cached && run(&["reload", "--no-sync"]) {
+        return true;
+    }
+    let preset = initial
+        .as_ref()
+        .map_or(preset, |v| v.config.theme.preset.as_str());
+    if run(&["set", preset, "--no-sync"]) {
         return true;
     }
     if preset != "dark" {
-        return run_render("dark");
+        return run(&["set", "dark", "--no-sync"]);
     }
     false
 }
@@ -527,6 +613,7 @@ mod tests {
             for (key, program) in [
                 ("Space", "soopr-launcher"),
                 ("Return", "kitty"),
+                ("e", "soopr-files"),
                 ("v", "soopr-clipboard"),
             ] {
                 assert!(cfg.bind.iter().any(|b| b.mods == ["SUPER"]
@@ -545,6 +632,14 @@ mod tests {
         )?;
         assert!(legacy.config.bind.iter().any(|b| b.key == "Return"
             && b.action == crate::BindAction::Spawn(vec!["custom-term".into(), "--flag".into()])));
+
+        let custom_fm = crate::parse_and_validate_str(
+            "[[bind]]\nmods = ['SUPER']\nkey = 'e'\naction = { spawn = ['dolphin'] }\n",
+            path,
+        )?;
+        assert!(custom_fm.config.bind.iter().any(|b| b.mods == ["SUPER"]
+            && b.key == "e"
+            && b.action == crate::BindAction::Spawn(vec!["dolphin".into()])));
         Ok(())
     }
 
@@ -558,6 +653,7 @@ mod tests {
                 crate::schema::parse_and_validate_str(source, std::path::Path::new("soopr.toml"))?;
             for (raw_keysym, modified_keysym, mode) in [
                 (KEY_Print, KEY_Print, "full"),
+                (KEY_Print, KEY_Print, "toggle"),
                 (KEY_s, KEY_S, "region"),
                 (KEY_Print, KEY_Sys_Req, "window"),
             ] {
@@ -565,7 +661,7 @@ mod tests {
                     submap: "default",
                     mods: ModifiersMask {
                         logo: mode == "region",
-                        shift: mode == "region",
+                        shift: matches!(mode, "region" | "toggle"),
                         alt: mode == "window",
                         ctrl: false,
                     },
@@ -579,7 +675,12 @@ mod tests {
                 assert_eq!(
                     action,
                     Some(Some(BindAction::Spawn(vec![
-                        "soopr-screenshot".into(),
+                        if mode == "toggle" {
+                            "soopr-record"
+                        } else {
+                            "soopr-screenshot"
+                        }
+                        .into(),
                         mode.into()
                     ])))
                 );
@@ -606,22 +707,91 @@ mod tests {
             1
         );
         for app in [
-            "soopr-settings",
-            "soopr-wallpaper-picker",
             "soopr-clock",
             "soopr-minimized-dock",
             "soopr-monitor",
+            "soopr-sysmon",
             "soopr-launcher",
             "soopr-power",
             "soopr-quick-settings",
             "soopr-spotlight",
             "soopr-clipboard",
-            "soopy",
+            "xdg-desktop-portal-gtk",
+            "org.freedesktop.impl.portal.desktop.gtk",
         ] {
-            assert!(validated.placement_rules.iter().any(|r| {
-                r.tier == Some(crate::schema::WindowTier::Popup) && r.matches(app, "")
-            }));
+            assert!(
+                validated.placement_rules.iter().any(|r| {
+                    r.tier == Some(crate::schema::WindowTier::Popup) && r.matches(app, "")
+                }),
+                "expected popup rule for `{app}`"
+            );
         }
+        for id in [
+            "xdg-desktop-portal-gtk",
+            "org.freedesktop.impl.portal.desktop.gtk",
+            "org.freedesktop.portal.desktop.gtk",
+            "soopr-settings",
+            "soopr-wallpaper-picker",
+        ] {
+            let visual = validated.rules.evaluate_dynamic(id, "");
+            assert_eq!(visual.blur, Some(soopr_core::rules::BlurMode::Live), "{id}");
+            assert_eq!(visual.rounding, Some(18.), "{id}");
+        }
+        assert!(validated.config.input.numlock_by_default);
+        use crate::schema::DecorationRule::{Csd, Ssd};
+        for (app, mode) in [
+            ("soopr-settings", Csd),
+            ("soopy", Csd),
+            ("soopr-wallpaper-picker", Csd),
+            ("soopr-monitor", Csd),
+            ("soopr-sysmon", Csd),
+            ("xdg-desktop-portal-gtk", Csd),
+            ("soopr-files", Ssd),
+            ("org.soopr.files", Ssd),
+        ] {
+            assert!(
+                validated
+                    .placement_rules
+                    .iter()
+                    .any(|r| r.matches(app, "") && r.decoration == Some(mode)),
+                "expected decoration {mode:?} for `{app}`"
+            );
+        }
+        for app in [
+            "soopr-settings",
+            "soopy",
+            "soopr-wallpaper-picker",
+            "soopr-files",
+            "org.soopr.files",
+        ] {
+            let tier = validated
+                .placement_rules
+                .iter()
+                .rev()
+                .find(|rule| rule.tier.is_some() && rule.matches(app, ""))
+                .and_then(|rule| rule.tier);
+            assert_eq!(tier, Some(crate::schema::WindowTier::Workspace), "{app}");
+        }
+        assert!(validated.config.window_rule.iter().any(|r| {
+            r.match_app_id
+                .as_deref()
+                .is_some_and(|pat| pat == "^soopr-settings$")
+                && r.blur.is_some()
+                && r.float.is_none()
+        }));
+        assert!(validated.config.window_rule.iter().any(|r| {
+            r.match_app_id
+                .as_deref()
+                .is_some_and(|pat| pat == "^soopr-wallpaper-picker$")
+                && r.float == Some(true)
+        }));
+        assert!(validated.config.window_rule.iter().any(|r| {
+            r.match_app_id
+                .as_deref()
+                .is_some_and(|pat| pat.contains("soopr-files"))
+                && r.blur.is_some()
+                && r.float.is_none()
+        }));
         assert!(
             validated
                 .config
@@ -677,7 +847,7 @@ mod tests {
         let cfg: crate::schema::SooprConfig = toml::from_str(DEFAULT_SOOPR_TOML)?;
         assert_eq!(cfg.decoration.blur.passes, 5);
         assert!(cfg.window_rule.iter().any(|rule| {
-            rule.match_app_id.as_deref() == Some("^soopr-monitor$")
+            rule.match_app_id.as_deref() == Some("^soopr-(monitor|sysmon)$")
                 && rule.anchor == Some(crate::schema::WindowAnchor::TopLeft)
                 && rule.float == Some(true)
                 && rule.size == Some([860., 580.])
@@ -764,7 +934,7 @@ action = { spawn = ["soopr-monitor"] }"#
             }
         }
         assert!(DEFAULT_WAYBAR_STYLE.contains("tooltip > box,\ntooltip box,\ntooltip label,\ntooltip decoration {\n    background-color: transparent;\n    background: transparent;\n    box-shadow: none;"));
-        for module in ["cpu", "memory"] {
+        for module in ["cpu", "temperature", "memory"] {
             let start = format!(r#""{module}": {{"#);
             assert!(
                 DEFAULT_WAYBAR_CONFIG
@@ -847,7 +1017,7 @@ action = { spawn = ["soopr-monitor"] }"#
         assert!(DEFAULT_WAYBAR_CONFIG.contains("\"ignore-hidden\": true"));
         assert!(DEFAULT_WAYBAR_CONFIG.contains("\"sort-by-name\": false"));
         assert!(DEFAULT_WAYBAR_CONFIG.contains("\"sort-by-coordinates\": true"));
-        assert!(DEFAULT_WAYBAR_CONFIG.contains("swaync-client -t -sw"));
+        assert!(DEFAULT_WAYBAR_CONFIG.contains("soopr-panel swaync"));
         assert!(DEFAULT_WAYBAR_CONFIG.contains(r#""tooltip-format": "Control Center""#));
         assert!(!DEFAULT_WAYBAR_CONFIG.contains("sooprtheme cycle --wallpaper"));
         assert!(DEFAULT_WAYBAR_STYLE.contains("\"JetBrains Mono\", monospace"));
@@ -894,6 +1064,28 @@ action = { spawn = ["soopr-monitor"] }"#
     }
 
     #[test]
+    fn refresh_migrates_only_stock_lock_command() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("soopr-lock-update-{}", std::process::id()));
+        let path = root.join("hypr/hypridle.conf");
+        std::fs::create_dir_all(root.join("hypr"))?;
+        std::fs::write(
+            &path,
+            "lock_cmd = pidof hyprlock || hyprlock\ntimeout = 1234\n",
+        )?;
+        let options = super::BootstrapOptions {
+            update_configs: true,
+            ..Default::default()
+        };
+        super::bootstrap_user_config_dir(&root, options)?;
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            "lock_cmd = soopr-lock\ntimeout = 1234\n"
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn update_configs_creates_timestamped_backups_and_preserves_custom_outputs()
     -> Result<(), Box<dyn std::error::Error>> {
         use super::{BootstrapOptions, bootstrap_user_config_dir};
@@ -905,8 +1097,12 @@ action = { spawn = ["soopr-monitor"] }"#
         fs::create_dir_all(root.join("waybar"))?;
         fs::create_dir_all(root.join("swaync"))?;
         fs::create_dir_all(root.join("kitty"))?;
+        fs::create_dir_all(root.join("fastfetch"))?;
+        fs::write(root.join("fastfetch/config.jsonc"), "{}")?;
+        fs::create_dir_all(root.join("fish/conf.d"))?;
+        fs::write(root.join("fish/conf.d/soopr.fish"), "# custom")?;
 
-        let stale_toml = "[swap]\nmode = 'zswap'\n[general]\ngaps_in = 5.0\n\n[[output]]\nmatch_name = \"eDP-1\"\nscale = 1.5\n";
+        let stale_toml = "[appearance]\nbar_position = 'left'\n[input]\nshake_cursor = false\nshake_cursor_max_size = 160\naccel_speed = 0.35\nscroll_factor_touchpad = 1.5\n[swap]\nmode = 'zswap'\n[general]\ngaps_in = 5.0\n\n[[output]]\nmatch_name = \"eDP-1\"\nscale = 1.5\n";
         fs::write(root.join("soopr/soopr.toml"), stale_toml)?;
         fs::write(
             root.join("waybar/config.jsonc"),
@@ -926,7 +1122,7 @@ action = { spawn = ["soopr-monitor"] }"#
                 include_companions: true,
             },
         )?;
-        assert_eq!(report.backed_up_files.len(), 3);
+        assert_eq!(report.backed_up_files.len(), 5);
         for bak in &report.backed_up_files {
             assert!(bak.is_file());
             assert!(
@@ -941,6 +1137,14 @@ action = { spawn = ["soopr-monitor"] }"#
         assert_eq!(validated.config.output.len(), 1);
         assert_eq!(validated.config.output.first().map(|o| o.scale), Some(1.5));
         assert_eq!(validated.config.swap.mode, crate::schema::SwapMode::Zswap);
+        assert_eq!(
+            validated.config.appearance.bar_position,
+            crate::BarPosition::Left
+        );
+        assert!(!validated.config.input.shake_cursor);
+        assert_eq!(validated.config.input.shake_cursor_max_size, 160);
+        assert_eq!(validated.config.input.accel_speed, 0.35);
+        assert_eq!(validated.config.input.scroll_factor_touchpad, 1.5);
         assert!(validated.config.bind.iter().any(|b| b.key == "v"
             && b.action == crate::BindAction::Spawn(vec!["soopr-clipboard".into()])));
         assert!(!validated.config.bindel.is_empty());
@@ -949,10 +1153,34 @@ action = { spawn = ["soopr-monitor"] }"#
         assert!(updated_waybar.contains("custom/network"));
         assert!(!updated_waybar.contains("custom/caffeine"));
         assert!(updated_waybar.contains("custom/battery"));
+        let kitty = fs::read_to_string(root.join("kitty/kitty.conf"))?;
         assert_eq!(
-            fs::read_to_string(root.join("kitty/kitty.conf"))?,
-            "font_size 13.5\n"
+            kitty.contains("shell /usr/bin/fish"),
+            std::path::Path::new("/usr/bin/fish").is_file()
         );
+        assert_eq!(
+            fs::read_to_string(root.join("fastfetch/config.jsonc"))?,
+            super::DEFAULT_FASTFETCH
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("fish/conf.d/soopr.fish"))?,
+            "# custom"
+        );
+
+        let fish = root.join("fish/conf.d/soopr.fish");
+        fs::write(
+            &fish,
+            super::DEFAULT_FISH.replace("set -g fish_greeting\n", ""),
+        )?;
+        let refreshed = bootstrap_user_config_dir(
+            &root,
+            BootstrapOptions {
+                update_configs: true,
+                ..BootstrapOptions::default()
+            },
+        )?;
+        assert!(refreshed.created_files.contains(&fish));
+        assert!(fs::read_to_string(fish)?.contains("set -g fish_greeting"));
 
         // Re-running `--update-configs` when already synced is idempotent (0 new `.bak` files).
         let second = bootstrap_user_config_dir(

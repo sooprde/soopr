@@ -1,0 +1,393 @@
+#!/usr/bin/python3 -I
+"""Polkit starts an on-demand systemd service that watches both hotspot daemons."""
+import fcntl
+import json
+import os
+import pwd
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = Path("/run/soopr-hotspot")
+AP = Path("/sys/class/net/ap0")
+FORWARD = Path("/proc/sys/net/ipv4/ip_forward")
+ENV = {"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C.UTF-8"}
+
+
+class SingleInterface(RuntimeError):
+    """Only this condition permits offering the disruptive NM fallback."""
+
+
+def interface(name):
+    if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,15}", name)
+            or name.startswith("-") or name == "ap0"):
+        raise ValueError("Invalid network interface")
+    return name
+
+
+def validate(dev, ssid, password):
+    interface(dev)
+    if not isinstance(ssid, str) or not ssid.isprintable() or not 1 <= len(ssid.encode()) <= 32:
+        raise ValueError("SSID must contain 1–32 printable bytes")
+    if not isinstance(password, str) or not re.fullmatch(r"[ -~]{8,63}", password):
+        raise ValueError("Use 8–63 printable ASCII characters for the WPA2 password")
+
+
+def derive_mac(address):
+    if not re.fullmatch(r"(?:[\da-fA-F]{2}:){5}[\da-fA-F]{2}", address):
+        raise ValueError("Invalid station MAC")
+    octets = bytearray.fromhex(address.replace(":", ""))
+    octets[0] = (octets[0] | 2) & 0xfe
+    octets[-1] ^= 0x80
+    return octets.hex(":")
+
+
+def channel_limit(caps):
+    if "interface combinations are not supported" in caps:
+        raise SingleInterface("Adapter does not support concurrent Wi-Fi and hotspot.")
+    body = caps.partition("valid interface combinations:")[2]
+    combos = re.findall(r"\*\s*(#\{[^*]+?)total\s*<=\s*(\d+),\s*#channels\s*<=\s*(\d+)", body)
+    if not combos:
+        raise RuntimeError("Cannot determine STA+AP support from iw list")
+    limits = []
+    for groups, total, channels in combos:
+        modes = [(set(map(str.strip, group.split(","))), int(limit))
+                 for group, limit in re.findall(r"#\{([^}]+)\}\s*<=\s*(\d+)", groups)]
+        if int(total) >= 2 and any(
+                "managed" in sta and "AP" in ap and a and b and (i != j or a >= 2)
+                for i, (sta, a) in enumerate(modes) for j, (ap, b) in enumerate(modes)):
+            limits.append(int(channels))
+    if not limits:
+        raise SingleInterface("Adapter does not support concurrent Wi-Fi and hotspot.")
+    return max(limits)
+
+
+def radio_plan(caps, info, link):
+    phy = re.search(r"(?m)^\s*wiphy (\d+)", info)
+    if "Wiphy " in caps:
+        radios = re.split(r"(?m)^Wiphy phy(\d+)\s*$", caps)
+        if not phy or phy[1] not in radios[1::2]:
+            raise RuntimeError("Cannot identify Wi-Fi radio")
+        caps = dict(zip(radios[1::2], radios[2::2]))[phy[1]]
+    limit = channel_limit(caps)
+    if limit > 1 or link.strip().startswith("Not connected"):
+        return "g", 6
+    channel = re.search(r"channel (\d+) \((\d+)(?:\.\d+)? MHz\)", info)
+    freq = re.search(r"freq:\s*(\d+)", link)
+    if not channel or not link.strip().startswith("Connected to ") or (freq and freq[1] != channel[2]):
+        raise RuntimeError("Cannot determine the active Wi-Fi channel. Wait for Wi-Fi and retry.")
+    number, mhz = map(int, channel.groups())
+    flags = re.search(rf"(?mi)^.*\b{mhz}(?:\.0+)? MHz\s+\[{number}\].*$", caps)
+    if mhz >= 5925 or (flags and re.search("no IR|radar|DFS|disabled", flags[0], re.I)):
+        raise RuntimeError(f"Channel {number} restricts AP operation. Switch client Wi-Fi to 2.4 GHz for concurrent sharing.")
+    return ("a" if mhz >= 5000 else "g"), number
+
+
+def hostapd_config(ssid, password, mode, channel):
+    # Hex SSID keeps leading/trailing spaces and UTF-8 intact.
+    return (f"interface=ap0\ndriver=nl80211\nssid2={ssid.encode().hex()}\n"
+            f"hw_mode={mode}\nchannel={channel}\nwpa=2\nwpa_key_mgmt=WPA-PSK\n"
+            f"rsn_pairwise=CCMP\nwpa_passphrase={password}\n")
+
+
+def dnsmasq_command():
+    return ["dnsmasq", "--keep-in-foreground", "--conf-file=", "--interface=ap0",
+            "--except-interface=lo", "--bind-interfaces", "--listen-address=10.42.0.1",
+            "--dhcp-range=10.42.0.10,10.42.0.200,12h", "--dhcp-option=option:dns-server,10.42.0.1",
+            f"--dhcp-leasefile={ROOT}/leases", f"--pid-file={ROOT}/dnsmasq.pid", "--log-facility=-"]
+
+
+def nft_rules(upstream):
+    interface(upstream)
+    return f"""create table inet soopr_hotspot
+table inet soopr_hotspot {{
+ chain forward {{
+  type filter hook forward priority filter; policy accept;
+  iifname "ap0" oifname "{upstream}" ip saddr 10.42.0.0/24 accept
+  iifname "{upstream}" oifname "ap0" ct state established,related accept
+  iifname "ap0" drop
+  oifname "ap0" drop
+ }}
+ chain postrouting {{
+  type nat hook postrouting priority srcnat; policy accept;
+  iifname "ap0" oifname "{upstream}" ip saddr 10.42.0.0/24 masquerade
+ }}
+}}
+"""
+
+
+def run(*argv, data="", optional=False):
+    result = subprocess.run(argv, input=data, capture_output=True, text=True, errors="replace",
+                            env=ENV, timeout=6)
+    if result.returncode and not optional:
+        raise RuntimeError((result.stderr or result.stdout or f"{argv[0]} failed").strip())
+    return result.stdout
+
+
+def save(state):
+    tmp = ROOT / "pending"
+    tmp.write_text(json.dumps(state))
+    # The UI reads this file without elevation, including after interrupted cleanup.
+    # It contains resource identifiers and radio metadata only.
+    tmp.chmod(0o644)
+    tmp.replace(ROOT / "state")
+
+
+def birth(pid):
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
+def launch(state, argv):
+    name = argv[0]
+    log = ROOT / (name + ".log")
+    with log.open("wb") as output:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                                start_new_session=True, env=ENV)
+    state[name] = [proc.pid, birth(proc.pid)]
+    save(state)
+    for _ in range(60):
+        if proc.poll() is not None:
+            break
+        if name == "hostapd":
+            if (AP / "operstate").read_text().strip() == "up":
+                return
+        elif (ROOT / "dnsmasq.pid").exists():
+            time.sleep(.1)
+            if proc.poll() is None:
+                return
+        time.sleep(.1)
+    lines = log.read_text(errors="replace").strip().splitlines()
+    detail = next((line for line in lines if re.search("fail|error|denied|busy|invalid", line, re.I)),
+                  lines[-1] if lines else "startup timed out")
+    raise RuntimeError(f"{name}: {detail[:200]}")
+
+
+def terminate(pid, started):
+    # Pin the process before checking start time, so a recycled PID cannot be signalled.
+    try:
+        fd = os.pidfd_open(pid)
+        try:
+            if birth(pid) != started:
+                return
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                signal.pidfd_send_signal(fd, sig)
+                if select.select([fd], [], [], 2)[0]:
+                    return
+            raise RuntimeError("Hotspot process did not stop")
+        finally:
+            os.close(fd)
+    except (ProcessLookupError, FileNotFoundError):
+        pass
+
+
+def recover_ap_index(state):
+    if "ap" in state or not AP.exists():
+        return
+    alias = AP / "ifalias"
+    if ((alias.exists() and alias.read_text().strip() == "soopr-hotspot") or
+            (state.get("ap_mac") and (AP / "address").read_text().strip() == state["ap_mac"])):
+        state["ap"] = (AP / "ifindex").read_text().strip()
+
+
+def cleanup():
+    # ExecStartPre and ExecStopPost also cover a killed supervisor. Only the
+    # dedicated nft table is reserved by name. Never delete ap0 by name alone.
+    try:
+        state = json.loads((ROOT / "state").read_text())
+    except (FileNotFoundError, ValueError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    state["table"] = True
+    recover_ap_index(state)
+    stop(state)
+
+
+def stop(state):
+    errors = []
+    state["ready"] = False
+
+    def release(key, action):
+        if key not in state:
+            return
+        try:
+            action()
+            del state[key]
+            save(state)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            errors.append(str(exc))
+
+    for name in ("dnsmasq", "hostapd"):
+        release(name, lambda: terminate(*state[name]))
+
+    def remove_table():
+        if "table inet soopr_hotspot" in run("nft", "list", "tables").splitlines():
+            run("nft", "delete", "table", "inet", "soopr_hotspot")
+
+    def remove_ap():
+        if AP.exists() and (AP / "ifindex").read_text().strip() == state["ap"]:
+            run("iw", "dev", "ap0", "del")
+        state.pop("ap_mac", None)
+
+    release("table", remove_table)
+    release("ap", remove_ap)
+    release("forward", lambda: FORWARD.write_text("0\n"))
+    if errors:
+        save(state)
+        raise RuntimeError("Cleanup incomplete: " + ", ".join(errors))
+    for name in ("hostapd.conf", "hostapd.log", "dnsmasq.log", "dnsmasq.pid", "leases", "state"):
+        (ROOT / name).unlink(missing_ok=True)
+
+
+def start(dev, ssid, password):
+    validate(dev, ssid, password)
+    if (ROOT / "state").exists() or AP.exists():
+        raise RuntimeError("Hotspot state or ap0 already exists. Stop the existing AP first.")
+    info = run("iw", "dev", dev, "info")
+    address = re.search(r"(?m)^\s*addr (\S+)", info)
+    if not address or not re.search(r"(?m)^\s*type managed\s*$", info):
+        raise ValueError("Choose a managed Wi-Fi station")
+    link = run("iw", "dev", dev, "link")
+    mode, channel = radio_plan(run("iw", "list"), info, link)
+    route = re.search(r"\bdev\s+(\S+)", run("ip", "-4", "route", "show", "default"))
+    upstream = interface(route[1] if route else dev)
+    state = dict(ssid=ssid, band="5 GHz" if mode == "a" else "2.4 GHz", channel=channel,
+                 station=dev, upstream=upstream, ap_mac=derive_mac(address[1]))
+    try:
+        # Persist ownership before the first mutation, including the interval
+        # between interface creation and reading its kernel-assigned index.
+        save(state)
+        run("iw", "dev", dev, "interface", "add", "ap0", "type", "__ap", "addr", state["ap_mac"])
+        state["ap"] = (AP / "ifindex").read_text().strip()
+        save(state)
+        # A kernel alias lets cleanup recognize our orphan even if /run state was lost.
+        run("ip", "link", "set", "dev", "ap0", "alias", "soopr-hotspot")
+        # Strictly unmanaged by keyfile. Older NM versions may reject this redundant command.
+        run("nmcli", "device", "set", "ap0", "managed", "no", optional=True)
+        nm_state = run("nmcli", "-g", "GENERAL.STATE", "device", "show", "ap0", optional=True)
+        if nm_state.strip() and nm_state.split()[0] != "10":
+            raise RuntimeError("NetworkManager still manages ap0. Reload 90-soopr-hotspot.conf and retry.")
+        run("ip", "address", "add", "10.42.0.1/24", "dev", "ap0")
+        conf = ROOT / "hostapd.conf"
+        conf.touch(mode=0o600)
+        conf.write_text(hostapd_config(ssid, password, mode, channel))
+        launch(state, ["hostapd", str(conf)])
+        leases = ROOT / "leases"
+        leases.touch(mode=0o600)
+        # Keep client names and addresses out of the public status file.
+        if uid := os.environ.get("PKEXEC_UID"):
+            os.chown(leases, -1, pwd.getpwuid(int(uid)).pw_gid)
+            leases.chmod(0o640)
+        launch(state, dnsmasq_command())
+        state["table"] = True
+        save(state)
+        run("nft", "-f", "-", data=nft_rules(upstream))
+        if FORWARD.read_text().strip() == "0":
+            state["forward"] = True
+            save(state)
+            FORWARD.write_text("1\n")
+        state["ready"] = True
+        save(state)
+        return state
+    except BaseException as failure:
+        try:
+            recover_ap_index(state)
+            stop(state)
+        except (OSError, RuntimeError) as cleanup:
+            raise RuntimeError(f"{failure}. {cleanup}") from failure
+        raise
+
+
+UNIT = "soopr-hotspot.service"
+
+
+def serve():
+    # The request is private, short-lived and never passed on a command line.
+    request = ROOT / "request"
+    payload = json.loads(request.read_text())
+    request.unlink()
+    os.environ["PKEXEC_UID"] = payload.pop("uid")
+    try:
+        state = start(**payload)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        (ROOT / "failure").write_text(json.dumps([isinstance(exc, SingleInterface), str(exc)]))
+        raise
+    # Both children run in the foreground. If either exits, systemd stops the
+    # remaining cgroup and runs cleanup, even on SIGKILL or startup timeout.
+    watchers = []
+    try:
+        for name in ("hostapd", "dnsmasq"):
+            pid, started = state[name]
+            watchers.append(os.pidfd_open(pid))
+            if birth(pid) != started:
+                raise RuntimeError(f"{name} exited during startup")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+            notify.connect(os.environ["NOTIFY_SOCKET"].replace("@", "\0", 1))
+            notify.sendall(b"READY=1")
+        select.select(watchers, [], [])
+    finally:
+        for fd in watchers:
+            os.close(fd)
+    raise RuntimeError("Hotspot daemon exited")
+
+
+def start_service(payload):
+    if subprocess.run(["systemctl", "is-active", "--quiet", UNIT], env=ENV).returncode == 0:
+        raise RuntimeError("Hotspot already running")
+    request, failure = ROOT / "request", ROOT / "failure"
+    failure.unlink(missing_ok=True)
+    request.unlink(missing_ok=True)
+    try:
+        request.write_text(json.dumps(dict(payload, uid=os.environ.get("PKEXEC_UID", ""))))
+        result = subprocess.run(["systemctl", "start", UNIT], env=ENV, capture_output=True, text=True)
+        if result.returncode:
+            if failure.exists():
+                single, error = json.loads(failure.read_text())
+                raise (SingleInterface if single else RuntimeError)(error)
+            raise RuntimeError(result.stderr.strip() or "Hotspot service failed")
+    finally:
+        request.unlink(missing_ok=True)
+        failure.unlink(missing_ok=True)
+
+
+def main(args):
+    if os.geteuid() != 0:
+        raise RuntimeError("Run through polkit")
+    os.umask(0o077)
+    ROOT.mkdir(exist_ok=True)
+    ROOT.chmod(0o755)
+    # Only systemd invokes these internal actions, outside the caller's lock.
+    if "PKEXEC_UID" not in os.environ:
+        if args == ["serve"]:
+            return serve()
+        if args == ["cleanup"]:
+            return cleanup()
+    with (ROOT / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args == ["stop"]:
+            subprocess.run(["systemctl", "stop", UNIT], env=ENV, check=True)
+            cleanup()  # Also handle stale resources from pre-service installs.
+        elif args == ["start"]:
+            payload = json.loads(sys.stdin.buffer.read(1024))
+            if not isinstance(payload, dict) or set(payload) != {"dev", "ssid", "password"}:
+                raise ValueError("Expected interface, SSID and password")
+            validate(**payload)
+            start_service(payload)
+        else:
+            raise ValueError("Expected start or stop")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except SingleInterface as error:
+        print(error, file=sys.stderr)
+        sys.exit(3)
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

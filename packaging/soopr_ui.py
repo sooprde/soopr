@@ -1,5 +1,6 @@
 """Shared GTK shell, desktop catalog and vector artwork for transient soopr tools."""
 import fcntl
+import json
 import math
 import os
 from pathlib import Path
@@ -25,20 +26,32 @@ FALLBACK = """
 @define-color accent_bg_color #89b4fa;
 @define-color accent_fg_color @window_bg_color;
 @define-color soopr_panel_bg alpha(@window_bg_color, .48);
-@define-color soopr_bar_bg @soopr_panel_bg;
+@define-color soopr_bar_bg rgba(17, 17, 27, 0.48);
+@define-color soopr_launcher_scrim rgba(8, 10, 20, 0.70);
 @define-color soopr_card_bg alpha(@window_fg_color, .10);
 @define-color soopr_panel_border alpha(@window_fg_color, .18);
 """
 BASE = """
+switch, switch:checked, switch > slider, switch:checked > slider {
+    border: none;
+    outline: none;
+    box-shadow: none;
+    border-radius: 9999px;
+}
+switch:checked { background: alpha(@accent_bg_color, .82); }
+switch:checked > slider { background: white; }
 switch:not(:checked) {
     background: alpha(@window_fg_color, .14);
-    border: 1px solid @soopr_panel_border;
+    border: none;
     box-shadow: none;
 }
 switch:not(:checked):hover { background: alpha(@window_fg_color, .20); }
 switch:not(:checked) > slider {
     background: alpha(@window_fg_color, .84);
     border: none; box-shadow: none;
+}
+.settings spinbutton > button {
+    min-width: 28px; min-height: 28px; padding: 0; border-radius: 9999px;
 }
 window.shell { background: transparent; color: @window_fg_color; box-shadow: none; }
 .shell button { box-shadow: none; outline: none; border: none; color: inherit; }
@@ -85,15 +98,65 @@ SYSTEM = {"soopr-" + key: name for key, name in (
 # Native BarMotion owns the opening spring and paints outside the client.
 # Keep the first row of pixels square, unshadowed and exactly bar-colored.
 BAR_CSS = """
-window.bar-popup {
+window.bar-popup, window.bar-popup > decoration {
     background: transparent; border: none; margin: 0; padding: 0;
-    box-shadow: none; border-radius: 0 0 20px 20px;
+    box-shadow: none; border-radius: 0;
 }
 .bar-popup .panel {
     background: @soopr_bar_bg; border: none; margin: 0;
     box-shadow: none; border-radius: 0 0 20px 20px;
 }
+window.bar-popup.panel-left .panel {
+    border-radius: 0 20px 20px 0;
+}
 """
+
+
+def bar_position():
+    try:
+        path = Path(GLib.get_user_config_dir()) / "soopr/soopr.toml"
+        if tomllib.loads(path.read_text()).get("appearance", {}).get("bar_position") == "left":
+            return "left"
+    except (OSError, ValueError):
+        pass
+    return "top"
+
+
+def bar_popup_rect(position, screen, size, trigger_y, rail_edge=8 + 36):
+    """Logical bounds for the stock panel before Wayland configures the toplevel."""
+    sw, sh = screen
+    width, height = size
+    if position == "left":
+        inset = min(36, max(0, (sh - 1) // 2))
+        width, height = min(width, max(1, sw - rail_edge)), min(height, sh - 2 * inset)
+        return rail_edge, max(inset, min(trigger_y - height // 2, sh - inset - height)), width, height
+    width, height = min(width, max(1, sw - 72)), min(height, max(1, sh - 35))
+    return sw - 36 - width, 35, width, height
+
+
+def fit_bar_popup(window, width, height):
+    """Bound GTK's minimum size. sooprwm owns final placement and the actual layer zone."""
+    if not hasattr(window, "_panel_position"):
+        window._panel_position = bar_position()
+        window.add_css_class("bar-popup")
+        if window._panel_position == "left":
+            window.add_css_class("panel-left")
+    display = window.get_display()
+    surface = window.get_surface()
+    monitor = display.get_monitor_at_surface(surface) if surface else None
+    screens = [monitor] if monitor else list(display.get_monitors())
+    if not screens:
+        return
+    # Before initial configure GTK cannot identify the compositor's focused output.
+    screen = (min(m.get_geometry().width for m in screens),
+              min(m.get_geometry().height for m in screens))
+    _, _, w, h = bar_popup_rect(window._panel_position, screen, (width, height), screen[1])
+    child = window.get_child()
+    if (w < width or h < height) and not isinstance(child, Gtk.ScrolledWindow):
+        window.set_child(None)
+        scroll = Gtk.ScrolledWindow(child=child)
+        window.set_child(scroll)
+    window.set_default_size(w, h)
 
 
 def theme_css():
@@ -104,11 +167,11 @@ def theme_css():
     return FALLBACK + theme + BASE
 
 
-def style(window, css):
+def style(window, css, *, system=False):
     # Scope this override to the transient process. Global GTK CSS can otherwise
     # replace both the active palette and the dock's exact button dimensions.
     provider = Gtk.CssProvider()
-    provider.load_from_string(theme_css() + css)
+    provider.load_from_string((FALLBACK + BASE if system else theme_css()) + css)
     Gtk.StyleContext.add_provider_for_display(window.get_display(), provider,
                                                Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
 
@@ -194,6 +257,11 @@ def draw_symbol(cr, key, rgb):
     if key in ("soopr-power", "Shutdown"):
         circle(12, 12, 9, -0.85, math.pi + 0.85)
         line(12, 2, (12, 11))
+    elif key == "Equalizer":
+        for x, y in ((5, 8), (12, 16), (19, 10)):
+            line(x, 3, (x, y - 2))
+            line(x, y + 2, (x, 21))
+            circle(x, y, 2)
     elif key == "Battery":
         line(4, 6, (18, 6), (20, 8), (20, 16), (18, 18), (4, 18), (2, 16), (2, 8), (4, 6))
         line(23, 10, (23, 14))
@@ -313,8 +381,11 @@ def vector(key, size):
 
 
 def icon(name, app, size):
-    if name and name.removesuffix(".desktop").casefold() in ("soopy", "org.soopr.soopy"):
+    norm = name.removesuffix(".desktop").casefold() if name else ""
+    if norm in ("soopy", "org.soopr.soopy"):
         return vector("soopy", size)
+    if norm in ("soopr-files", "org.soopr.files", "org.soopr.soopr-files"):
+        return vector("folder", size)
     key = system_id(name)
     if key:
         return vector(key, size)
@@ -346,6 +417,45 @@ def button(**kwargs):
     return widget
 
 
+# GDK names directional flags TOP_TILED, etc. Check the alternate spelling
+# too so a single tiled edge is sufficient even without the aggregate bit.
+_TILED = Gdk.ToplevelState.TILED
+for _edge in ("TOP", "BOTTOM", "LEFT", "RIGHT"):
+    _TILED |= getattr(Gdk.ToplevelState, f"{_edge}_TILED", 0)
+    _TILED |= getattr(Gdk.ToplevelState, f"TILED_{_edge}", 0)
+
+
+def watch_window_controls(window, *controls):
+    """Follow the current toplevel, including surface replacement on re-realize."""
+    binding = None
+
+    def update(surface, *_):
+        visible = not (surface.get_state() & _TILED)
+        for control in controls:
+            if control.get_visible() != visible:
+                control.set_visible(visible)
+
+    def detach(_window):
+        nonlocal binding
+        if binding:
+            surface, handler = binding
+            surface.disconnect(handler)
+            binding = None
+
+    def attach(widget):
+        nonlocal binding
+        detach(widget)
+        surface = widget.get_surface()
+        if isinstance(surface, Gdk.Toplevel):
+            binding = surface, surface.connect("notify::state", update)
+            update(surface)
+
+    window.connect("realize", attach)
+    window.connect("unrealize", detach)
+    if window.get_realized():
+        attach(window)
+
+
 def outside(window, x, y, protected):
     target = window.pick(x, y, Gtk.PickFlags.DEFAULT)
     while target:
@@ -355,7 +465,7 @@ def outside(window, x, y, protected):
     return True
 
 
-def dismiss_on_focus_loss(window):
+def dismiss_on_focus_loss(window, keep_open=lambda: False):
     # Match Clock's map grace period and let a second Waybar click toggle us off.
     timer = 0
 
@@ -368,7 +478,7 @@ def dismiss_on_focus_loss(window):
     def dismiss():
         nonlocal timer
         timer = 0
-        if window.get_mapped() and not window.is_active():
+        if window.get_mapped() and not window.is_active() and not keep_open():
             window.close()
         return GLib.SOURCE_REMOVE
 
@@ -388,13 +498,29 @@ def dismiss_on_focus_loss(window):
     window.connect("unmap", cancel)
 
 
-def run(app_id, build, *, fullscreen=True, instance=None):
+def run(app_id, build, *, fullscreen=True, instance=None, panel=False):
     """Hold the lock until all windows have closed. A second invocation toggles off."""
     GLib.set_prgname(app_id)
     app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
     # Distinct bar buttons may share an app_id for placement. Only a repeat
     # of the same button should close without presenting its requested view.
     name = f"{app_id}-{instance}" if instance else app_id
+
+    def activate(application):
+        window = Gtk.ApplicationWindow(application=application, decorated=False,
+                                       title=app_id, css_classes=["shell"])
+        window.connect("realize", lambda w: w.get_surface().set_application_id(app_id)
+                       if isinstance(w.get_surface(), GdkWayland.WaylandToplevel) else None)
+        if fullscreen:
+            window.fullscreen()
+        build(window)
+        window.present()
+
+    app.connect("activate", activate)
+    if panel:
+        import soopr_panel
+        return soopr_panel.run(app, name, [])
+
     with (Path(GLib.get_user_runtime_dir()) / (name + ".pid")).open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -415,17 +541,6 @@ def run(app_id, build, *, fullscreen=True, instance=None):
             app.quit()
             return GLib.SOURCE_REMOVE
 
-        def activate(application):
-            window = Gtk.ApplicationWindow(application=application, decorated=False,
-                                           title=app_id, css_classes=["shell"])
-            window.connect("realize", lambda w: w.get_surface().set_application_id(app_id)
-                           if isinstance(w.get_surface(), GdkWayland.WaylandToplevel) else None)
-            if fullscreen:
-                window.fullscreen()
-            build(window)
-            window.present()
-
-        app.connect("activate", activate)
         source = GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, quit_app)
         lock.truncate(0)
         lock.write(str(os.getpid()))
@@ -436,3 +551,91 @@ def run(app_id, build, *, fullscreen=True, instance=None):
             lock.truncate(0)
             if GLib.MainContext.default().find_source_by_id(source):
                 GLib.source_remove(source)
+
+
+def center_steppers(spin):
+    for child in spin:
+        if isinstance(child, Gtk.Button):
+            child.set_valign(Gtk.Align.CENTER)
+            child.set_halign(Gtk.Align.CENTER)
+            child.set_hexpand(False)
+            child.set_vexpand(False)
+
+
+def pick_path(parent, mode, title, done, config=None, start=None, *, content=None):
+    """Deliver (local path, error) once, including (None, None) on dismissal."""
+    try:
+        prefs = tomllib.loads(config.read_text()).get("default_apps", {}) if config else {}
+    except (OSError, ValueError):
+        prefs = {}
+    if isinstance(prefs, dict) and prefs.get("file_picker") == "gtk":
+        dialog = Gtk.FileDialog(title=title, modal=True)
+        if start:
+            dialog.set_initial_folder(Gio.File.new_for_path(str(start)))
+        if mode == "image":
+            images = Gtk.FileFilter(name="Images")
+            for suffix in ("png", "jpg", "jpeg", "svg", "webp", "ico"):
+                images.add_suffix(suffix)
+            dialog.set_default_filter(images)
+
+        def selected(chooser, result):
+            try:
+                file = (chooser.select_folder_finish(result) if mode == "folder"
+                        else chooser.open_finish(result))
+            except GLib.Error as error:
+                cancelled = error.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED)
+                done(None, None if cancelled else error.message)
+                return
+            done(Path(file.get_path()) if file and file.get_path() else None, None)
+
+        try:
+            (dialog.select_folder if mode == "folder" else dialog.open)(parent, None, selected)
+        except GLib.Error as error:
+            done(None, error.message)
+        return
+
+    argv = ["soopr-files", "--pick-" + mode, "--title", title]
+    if start:
+        argv.extend(["--start-dir", str(start)])
+    try:
+        proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE)
+    except GLib.Error as error:
+        done(None, error.message)
+        return
+    closed = False
+
+    def cancel(*_):
+        nonlocal closed
+        closed = True
+        proc.force_exit()
+        return False
+
+    if parent:
+        # Keep a custom titlebar usable while its chooser is open.
+        content = parent if content is None else content
+        content.set_sensitive(False)
+        handler = parent.connect("close-request", cancel)
+
+    def finished(child, result):
+        if closed:
+            return
+        if parent:
+            parent.disconnect(handler)
+            content.set_sensitive(True)
+        try:
+            _, output, _ = child.communicate_utf8_finish(result)
+            if output.startswith("{"):
+                output = json.loads(output)["paths"][0]
+            else:
+                output = output.removesuffix("\n")
+            path = Path(output)
+            if child.get_successful() and path.is_absolute():
+                done(path, None)
+            elif child.get_if_exited() and child.get_exit_status() == 1:
+                done(None, None)
+            else:
+                done(None, "Soopr Files could not select a path.")
+        except (GLib.Error, ValueError, KeyError, IndexError, TypeError) as error:
+            done(None, str(error))
+
+    proc.communicate_utf8_async(None, None, finished)

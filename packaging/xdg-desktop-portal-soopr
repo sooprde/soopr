@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""On-demand FileChooser backend. The session bus activates us for each burst of requests."""
+import json
+import os
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+NAME = "org.freedesktop.impl.portal.desktop.soopr"
+DESKTOP = "/org/freedesktop/portal/desktop"
+PICKER = str(Path(__file__).resolve().with_name("soopr-files"))
+ERRORS = (GLib.Error, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError)
+
+
+def interface(name):
+    # Arch ships the backend introspection XML with xdg-desktop-portal.
+    path = Path("/usr/share/dbus-1/interfaces") / f"org.freedesktop.impl.portal.{name}.xml"
+    return Gio.DBusNodeInfo.new_for_xml(path.read_text()).interfaces[0]
+
+
+def filename(raw):
+    value = os.fsdecode(bytes(raw).removesuffix(b"\0"))
+    if "\0" in value:
+        raise ValueError("Embedded NUL")
+    return value
+
+
+def picker_args(method, title, options):
+    mode = "--pick-file"
+    if method == "SaveFile":
+        mode = "--save-file"
+    elif method == "SaveFiles" or options.get("directory"):
+        mode = "--pick-directory"
+    args = [PICKER, mode]
+    if method == "OpenFile" and options.get("multiple"):
+        args.append("--multiple")
+    folder = filename(options.get("current_folder", []))
+    name = options.get("current_name", "")
+    if options.get("current_file"):
+        target = Path(filename(options["current_file"]))
+        folder = folder or str(target.parent)
+        name = name or target.name
+    for flag, value in (("title", title), ("current-folder", folder), ("current-name", name),
+                        ("accept-label", options.get("accept_label"))):
+        if value:
+            args.append(f"--{flag}={value}")
+    for key in ("filters", "current_filter", "choices"):
+        if options.get(key):
+            args.append("--" + key.replace("_", "-") + "-json=" + json.dumps(options[key]))
+    return args
+
+
+def destinations(folder, files):
+    paths = []
+    used = set()
+    for raw in files:
+        name = filename(raw)
+        if not name or name in (".", "..") or "/" in name:
+            raise ValueError("Expected a basename")
+        base = folder / name
+        path = base
+        number = 1
+        while path in used or os.path.lexists(path):
+            path = folder / f"{base.stem} ({number}){base.suffix}"
+            number += 1
+        paths.append(path)
+        used.add(path)
+    return paths
+
+
+def results(method, options, output):
+    data = json.loads(output)
+    paths = [Path(p) for p in data["paths"]]
+    if not paths or not all(p.is_absolute() for p in paths):
+        raise ValueError("Expected absolute paths")
+    if method == "SaveFiles":
+        paths = destinations(paths[0], options["files"])
+    values = {"uris": GLib.Variant("as", [path.as_uri() for path in paths])}
+    if data.get("current_filter") and (options.get("filters") or options.get("current_filter")):
+        label, rules = data["current_filter"]
+        values["current_filter"] = GLib.Variant("(sa(us))", (label, [tuple(r) for r in rules]))
+    if data.get("choices"):
+        values["choices"] = GLib.Variant("a(ss)", [tuple(c) for c in data["choices"]])
+    return values
+
+
+class Portal:
+    def __init__(self):
+        self.loop = GLib.MainLoop()
+        self.requests = {}
+        self.timer = 0
+        self.request = interface("Request")
+        self.chooser = interface("FileChooser")
+
+    def idle(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = 0 if self.requests else GLib.timeout_add(5000, self.loop.quit)
+
+    def close(self, connection, sender, handle, iface, method, params, invocation):
+        child, owner = self.requests[handle]
+        if sender != owner:
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "Wrong caller")
+            return
+        child.force_exit()
+        invocation.return_value(None)
+
+    def choose(self, connection, sender, path, iface, method, params, invocation):
+        handle, app, parent, title, options = params.unpack()
+        registration = 0
+
+        def finished(child, result):
+            code, values = 2, {}
+            try:
+                _, text, _ = child.communicate_utf8_finish(result)
+                if child.get_successful():
+                    values = results(method, options, text)
+                    code = 0
+                elif child.get_if_signaled() or child.get_exit_status() == 1:
+                    code = 1
+            except ERRORS:
+                pass
+            connection.unregister_object(registration)
+            del self.requests[handle]
+            invocation.return_value(GLib.Variant("(ua{sv})", (code, values)))
+            self.idle()
+
+        try:
+            registration = connection.register_object(handle, self.request, self.close)
+            child = Gio.Subprocess.new(picker_args(method, title, options), Gio.SubprocessFlags.STDOUT_PIPE)
+        except ERRORS:
+            if registration:
+                connection.unregister_object(registration)
+            invocation.return_value(GLib.Variant("(ua{sv})", (2, {})))
+            self.idle()
+            return
+        self.requests[handle] = child, sender
+        self.idle()
+        child.communicate_utf8_async(None, None, finished)
+
+    def run(self):
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        bus.register_object(DESKTOP, self.chooser, self.choose)
+        owner = Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+                                               None, lambda *_: self.loop.quit())
+        self.idle()
+        self.loop.run()
+        for child, _ in self.requests.values():
+            child.force_exit()
+        Gio.bus_unown_name(owner)
+        bus.flush_sync()
+
+
+if __name__ == "__main__":
+    Portal().run()

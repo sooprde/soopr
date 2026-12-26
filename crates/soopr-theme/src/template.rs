@@ -19,7 +19,7 @@ use crate::{
     ThemeError, ThemePolarity,
     contrast::{RgbColor, shift_oklch_lightness},
     default_user_config_root,
-    palette::{GlassTokens, SemanticPalette},
+    palette::SemanticPalette,
 };
 
 const WAYBAR_ICONS: [(&str, &str); 4] = [
@@ -224,14 +224,8 @@ pub fn build_template_context(palette: &SemanticPalette, wallpaper: Option<&Path
         cursor_size => palette.gtk.cursor_size,
     };
 
-    let bar_bg_rgb = palette.effective_bar_bg_rgb();
+    let (bar_bg_rgb, cc_alpha_rounded) = palette.bar_surface();
     let bar_fg_rgb = palette.effective_bar_fg_rgb();
-    let cc_alpha_raw = if palette.glass.cc_bg_alpha.is_finite() && palette.glass.cc_bg_alpha > 0.0 {
-        palette.glass.cc_bg_alpha.clamp(0.0, 1.0)
-    } else {
-        GlassTokens::glass_alpha(palette.polarity)
-    };
-    let cc_alpha_rounded = (f64::from(cc_alpha_raw) * 10_000.0).round() / 10_000.0;
     let cc_alpha_str = format_alpha_clean(cc_alpha_rounded);
     let bar_bg_rgba = format!(
         "rgba({}, {}, {}, {})",
@@ -392,6 +386,18 @@ pub fn render_templates_to_cache(
     template_dirs: &[PathBuf],
     output_dir: &Path,
 ) -> Result<Vec<PathBuf>, ThemeError> {
+    render_panel_templates(palette, wallpaper, template_dirs, output_dir, false)
+}
+
+/// Generate orientation-specific CSS in the same atomic write as its colors.
+/// GTK tooltip windows are separate toplevels and cannot inherit the bar class.
+pub fn render_panel_templates(
+    palette: &SemanticPalette,
+    wallpaper: Option<&Path>,
+    template_dirs: &[PathBuf],
+    output_dir: &Path,
+    left: bool,
+) -> Result<Vec<PathBuf>, ThemeError> {
     if let Some(cfg_root) = default_user_config_root()
         && output_dir.starts_with(&cfg_root)
     {
@@ -453,6 +459,24 @@ pub fn render_templates_to_cache(
     atomic_write_file(&output_dir.join("hyprlock.conf"), lock.as_bytes())?;
 
     // Publish dependencies before Waybar observes the stylesheet rename.
+    atomic_write_file(
+        &output_dir.join("icons/soopr.svg"),
+        crate::soopr_logo_svg(palette.colors.fg_primary).as_bytes(),
+    )?;
+    // Older GTK 3 agents request this stock name, absent from modern Adwaita.
+    // Supply a last-resort hicolor icon only to the soopr session.
+    let accent = palette.colors.accent_primary.hex();
+    let auth = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+<g fill="none" stroke="{accent}" stroke-width="3.5" stroke-linecap="round">
+<rect x="8" y="20" width="32" height="24" rx="6"/>
+<path d="M14 20v-6a10 10 0 0 1 20 0v6M24 30v5"/>
+</g></svg>"#
+    );
+    atomic_write_file(
+        &output_dir.join("icons/hicolor/scalable/status/gtk-dialog-authentication.svg"),
+        auth.as_bytes(),
+    )?;
     let fg = palette.effective_bar_fg_rgb().hex();
     for (name, shapes) in WAYBAR_ICONS {
         let svg = format!(
@@ -474,14 +498,26 @@ pub fn render_templates_to_cache(
         if out_name.is_empty() || out_name.contains('/') || out_name.contains("..") {
             continue;
         }
-        let rendered = env.render_str(source, &ctx).map_err(|e| {
+        let mut rendered = env.render_str(source, &ctx).map_err(|e| {
             ThemeError::TemplateRender(format!("template `{j2_name}` render failed: {e}"))
         })?;
+        if out_name == "waybar.css" {
+            rendered.push_str(crate::waybar::LEFT_CSS);
+            if left {
+                rendered.push_str("\ntooltip.background:dir(ltr), tooltip.background:dir(rtl) { border-radius: 0 12px 12px 0; }\n");
+            }
+        } else if left && out_name == "swaync.css" {
+            rendered.push_str(include_str!("../../../defaults/swaync/left.css"));
+        }
         let target_path = output_dir.join(out_name);
         atomic_write_file(&target_path, rendered.as_bytes())?;
         written_paths.push(target_path);
     }
 
+    // Bootstrap the native tint even before the daemon sends ApplyTheme.
+    let uniforms = serde_json::to_vec(&palette.to_gpu_uniforms())
+        .map_err(|err| ThemeError::Io(err.to_string()))?;
+    atomic_write_file(&output_dir.join("uniforms.json"), &uniforms)?;
     Ok(written_paths)
 }
 
@@ -573,12 +609,90 @@ mod tests {
             } else {
                 RgbColor::new(255, 255, 255)
             };
+            let dialogs = render_template_str(BUILTIN_GTK3_J2, &palette, None)?;
+            assert!(dialogs.contains(&format!(
+                "@define-color soopr_dialog_bg rgba({}, {glass});",
+                palette.glass.cc_bg.rgb_csv()
+            )));
+            assert!(dialogs.contains(&format!(
+                "@define-color accent_bg_color {};",
+                palette.colors.accent_primary.hex()
+            )));
+            for selector in [
+                "window.background",
+                "dialog",
+                "messagedialog",
+                "box.dialog-vbox",
+                "dialog entry",
+                "dialog button.suggested-action",
+                "dialog expander",
+                "dialog label",
+                "dialog image",
+                "filechooser",
+                "filechooserwidget",
+                "filechooser box.view",
+                "filechooser stack.view",
+                "placessidebar",
+                "treeview",
+                "treeview.view",
+                "scrolledwindow",
+                "paned",
+                "actionbar",
+                "headerbar",
+                "pathbar",
+                "entry",
+                "button",
+            ] {
+                assert!(dialogs.contains(selector), "GTK3 missing `{selector}`");
+            }
+            assert!(dialogs.contains(
+                "box.dialog-vbox image {
+    color: @window_fg_color;
+    background: transparent;"
+            ));
             let gtk = render_template_str(BUILTIN_GTK4_J2, &palette, None)?;
+            for (css, tint) in [(&dialogs, "@soopr_dialog_bg"), (&gtk, "@soopr_panel_bg")] {
+                let header = css
+                    .split_once("headerbar, window.csd > headerbar, dialog > headerbar, .titlebar,")
+                    .and_then(|(_, tail)| tail.split_once('}'))
+                    .map(|(rule, _)| rule)
+                    .unwrap_or_default();
+                assert!(header.contains("filechooser headerbar"));
+                assert!(
+                    header.contains(&format!("background: {tint};"))
+                        && !header.contains("transparent")
+                );
+                for selector in [
+                    "headerbar entry",
+                    "headerbar label",
+                    "headerbar button.suggested-action",
+                ] {
+                    assert!(css.contains(selector));
+                }
+            }
             assert!(gtk.contains("popover > contents, popover arrow"));
             assert!(gtk.contains("popover button:hover"));
             assert!(gtk.contains("tooltip.background"));
             assert!(gtk.contains("tooltip label"));
             assert!(gtk.contains("background: @soopr_panel_bg;"));
+            for selector in [
+                "filechooser",
+                "filechooserwidget",
+                "filechooser box.view",
+                "filechooser stack.view",
+                "placessidebar",
+                "treeview",
+                "treeview.view",
+                "scrolledwindow",
+                "paned",
+                "actionbar",
+                "headerbar",
+                "pathbar",
+                "filechooser entry",
+                "filechooser button",
+            ] {
+                assert!(gtk.contains(selector), "GTK4 missing `{selector}`");
+            }
             for (style, opacity, expected) in [
                 ("glass", None, glass),
                 ("unknown", None, glass),
@@ -619,16 +733,25 @@ mod tests {
                     }
                 }
                 let center = render_template_str(BUILTIN_SWAYNC_J2, &palette, None)?;
-                for (name, color) in [
-                    ("bg", palette.colors.bg_surface0),
-                    ("hover", palette.colors.bg_surface1),
-                    ("active", palette.colors.accent_primary),
-                ] {
-                    assert!(center.contains(&format!(
-                        "@define-color cc_button_{name} rgba({}, {expected});",
-                        color.rgb_csv()
-                    )));
-                }
+                let (btn_bg, btn_hover, btn_border) = if palette.polarity == ThemePolarity::Dark {
+                    ("0.10", "0.17", "0.20")
+                } else {
+                    ("0.48", "0.64", "0.72")
+                };
+                assert!(center.contains(&format!(
+                    "@define-color cc_button_bg rgba(255, 255, 255, {btn_bg});"
+                )));
+                assert!(center.contains(&format!(
+                    "@define-color cc_button_hover rgba(255, 255, 255, {btn_hover});"
+                )));
+                assert!(center.contains(&format!(
+                    "@define-color cc_button_border rgba(255, 255, 255, {btn_border});"
+                )));
+                assert!(center.contains(&format!(
+                    "@define-color cc_button_active rgba({}, 0.88);",
+                    palette.colors.accent_primary.rgb_csv()
+                )));
+                assert!(center.contains("border-radius: 0 0 18px 18px;"));
                 let fuzzel = render_template_str(BUILTIN_FUZZEL_J2, &palette, None)?;
                 let hex = palette.glass.cc_bg.hex_rgba(palette.glass.cc_bg_alpha);
                 assert!(fuzzel.contains(&format!("background={hex}")));

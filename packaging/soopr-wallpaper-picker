@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Transient Wayland wallpaper chooser for soopr."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
+from queue import Empty, Queue
+import signal
+from threading import Thread
 import hashlib
 import json
 import math
@@ -20,7 +23,8 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GLibUnix, Gtk
+import soopr_ui as ui
 
 APP_ID = "soopr-wallpaper-picker"
 ROOT = Path(GLib.get_user_cache_dir()) / "soopr"
@@ -175,12 +179,45 @@ def control_icon(close):
     return icon
 
 
+class Workers:
+    """Bound image decodes without joining blocked I/O at interpreter exit."""
+    def __init__(self, count):
+        self.queue = Queue()
+        self.count = count
+        for _ in range(count):
+            Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while item := self.queue.get():
+            job, action, args = item
+            if job.set_running_or_notify_cancel():
+                try:
+                    job.set_result(action(*args))
+                except Exception as error:
+                    job.set_exception(error)
+            del item, job, action, args
+
+    def submit(self, action, *args):
+        job = Future()
+        self.queue.put((job, action, args))
+        return job
+
+    def shutdown(self):
+        try:
+            while True:
+                job, _, _ = self.queue.get_nowait()
+                job.cancel()
+        except Empty:
+            for _ in range(self.count):
+                self.queue.put(None)
+
+
 class Picker(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Wallpaper", decorated=False,
                          resizable=False, default_width=740, default_height=480)
-        self.work = ThreadPoolExecutor(max_workers=2)
-        self.thumbs = ThreadPoolExecutor(max_workers=4)
+        self.work = Workers(2)
+        self.thumbs = Workers(4)
         self.pending = set()
         self.list_job = None
         self.closed = False
@@ -213,18 +250,18 @@ class Picker(Gtk.ApplicationWindow):
             controls.append(control)
         header.append(controls)
         body.append(header)
-        overlay = Gtk.Overlay(vexpand=True)
-        body.append(overlay)
+        self.content = Gtk.Overlay(vexpand=True)
+        body.append(self.content)
         self.scroll = Gtk.ScrolledWindow(kinetic_scrolling=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
         self.scroll.get_vscrollbar().set_cursor_from_name("pointer")
-        overlay.set_child(self.scroll)
+        self.content.set_child(self.scroll)
         self.fab = Gtk.Button(label="+", css_classes=["fab"], tooltip_text="Add wallpaper",
                               width_request=44, height_request=44, visible=False,
                               halign=Gtk.Align.END, valign=Gtk.Align.END,
                               margin_bottom=20, margin_end=20)
         self.fab.set_cursor_from_name("pointer")
         self.fab.connect("clicked", self.choose)
-        overlay.add_overlay(self.fab)
+        self.content.add_overlay(self.fab)
         self.adjustment = self.scroll.get_vadjustment()
         self.adjustment.connect("changed", self.update_fab)
         self.adjustment.connect("value-changed", self.update_fab)
@@ -249,10 +286,15 @@ class Picker(Gtk.ApplicationWindow):
         self.provider.load_from_string(theme + "\n" + CSS)
 
     def shutdown(self, *_):
-        self.monitor.cancel()
+        if self.closed:
+            return False
         self.closed = True
+        self.monitor.cancel()
+        Gtk.StyleContext.remove_provider_for_display(self.get_display(), self.provider)
         for pool in (self.work, self.thumbs):
-            pool.shutdown(wait=False, cancel_futures=True)
+            pool.shutdown()
+        if app := self.get_application():
+            app.quit()
         return False
 
     def set_app_id(self, *_):
@@ -271,8 +313,12 @@ class Picker(Gtk.ApplicationWindow):
         if adj.get_step_increment() != 36:
             adj.set_step_increment(36)
         page = adj.get_page_size()
-        top = self.upload.get_allocation().y
-        self.fab.set_visible(page > 0 and adj.get_upper() > page and top >= adj.get_value() + page)
+        grid = self.upload.get_parent()
+        if grid is None or self.closed:
+            return False
+        valid, bounds = self.upload.compute_bounds(grid)
+        self.fab.set_visible(valid and page > 0 and adj.get_upper() > page
+                             and bounds.get_y() >= adj.get_value() + page)
         return False
 
     def reload(self):
@@ -337,37 +383,28 @@ class Picker(Gtk.ApplicationWindow):
         self.pending.discard(job)
         if not self.closed and not job.cancelled() and tile.get_root() == self:
             try:
-                picture.set_paintable(Gdk.Texture.new_for_pixbuf(job.result()))
+                pix = job.result()
+                fmt = Gdk.MemoryFormat.R8G8B8A8 if pix.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+                picture.set_paintable(Gdk.MemoryTexture.new(
+                    pix.get_width(), pix.get_height(), fmt, pix.read_pixel_bytes(), pix.get_rowstride()))
             except (GLib.Error, OSError, ValueError):
                 tile.set_sensitive(False)
                 tile.set_tooltip_text("Unreadable image")
         return False
 
     def choose(self, *_):
-        images = Gtk.FileFilter(name="Images (PNG, JPEG, WebP)")
-        for extensions in FORMATS.values():
-            for extension in extensions:
-                images.add_suffix(extension.lstrip("."))
-        filters = Gio.ListStore.new(Gtk.FileFilter)
-        filters.append(images)
-        dialog = Gtk.FileDialog(title="Add Wallpaper", modal=True, filters=filters, default_filter=images)
-        dialog.open(self, None, self.chosen)
+        pictures = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
+        ui.pick_path(self, "image", "Add Wallpaper", self.chosen, start=pictures, content=self.content)
 
-    def chosen(self, dialog, result):
-        try:
-            path = dialog.open_finish(result).get_path()
-            if not path:
-                raise ValueError("Choose a local image.")
-            self.get_child().set_sensitive(False)
-            self.work.submit(import_image, Path(path)).add_done_callback(
+    def chosen(self, path, error):
+        if self.closed:
+            return
+        if error:
+            self.error(error)
+        elif path:
+            self.content.set_sensitive(False)
+            self.work.submit(import_image, path).add_done_callback(
                 lambda job: GLib.idle_add(self.imported, job))
-        except GLib.Error as err:
-            if not (err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED)
-                    or err.matches(Gtk.DialogError.quark(), Gtk.DialogError.CANCELLED)
-                    or err.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED)):
-                self.error(str(err))
-        except ValueError as err:
-            self.error(str(err))
 
     def imported(self, job):
         if self.closed:
@@ -375,21 +412,21 @@ class Picker(Gtk.ApplicationWindow):
         try:
             dest = job.result()
         except (GLib.Error, OSError, ValueError) as err:
-            self.get_child().set_sensitive(True)
+            self.content.set_sensitive(True)
             self.error(str(err))
             return
         self.reload()
         self.apply(None, dest)
 
     def apply(self, _button, path):
-        self.get_child().set_sensitive(False)
+        self.content.set_sensitive(False)
         self.work.submit(set_wallpaper, path).add_done_callback(
             lambda job: GLib.idle_add(self.applied, job, path))
 
     def applied(self, job, path):
         if self.closed:
             return
-        self.get_child().set_sensitive(True)
+        self.content.set_sensitive(True)
         try:
             job.result()
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
@@ -415,7 +452,18 @@ def main():
     GLib.set_prgname(APP_ID)
     app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
     app.connect("activate", lambda app: Picker(app).present())
-    return app.run(sys.argv)
+    def terminate():
+        for window in app.get_windows():
+            window.close()
+        app.quit()
+        return GLib.SOURCE_REMOVE
+
+    source = GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, terminate)
+    try:
+        return app.run(sys.argv)
+    finally:
+        if GLib.MainContext.default().find_source_by_id(source):
+            GLib.source_remove(source)
 
 
 if __name__ == "__main__":

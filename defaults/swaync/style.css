@@ -12,9 +12,10 @@
 @define-color cc_fg_secondary #cdd6f4;
 @define-color cc_fg_muted #a6adc8;
 @define-color cc_accent #89b4fa;
-@define-color cc_button_bg @cc_card_bg;
-@define-color cc_button_hover @cc_card_hover;
-@define-color cc_button_active @cc_accent;
+@define-color cc_button_bg rgba(255, 255, 255, 0.10);
+@define-color cc_button_hover rgba(255, 255, 255, 0.17);
+@define-color cc_button_border rgba(255, 255, 255, 0.20);
+@define-color cc_button_active rgba(137, 180, 250, 0.88);
 @define-color cc_accent_hover #9cc2ff;
 @define-color cc_accent_fg #11111b;
 @define-color cc_button_ink @cc_accent_fg;
@@ -56,10 +57,10 @@ tooltip label {
 }
 
 /* ---------------------------------------------------------------- Panel */
-/* SwayNC requests 600px even when empty. Paint only the packed widgets,
-   leaving the unused tail transparent to the compositor's alpha mask. */
+/* Top mode rounds the bottom of both the scroller and the trailing widget so
+   overflowing lists never clip to sharp 90-degree bottom corners. */
 .control-center {
-    border-radius: 0;
+    border-radius: 0 0 18px 18px;
     background: transparent;
     color: @cc_fg;
     border: none;
@@ -67,11 +68,17 @@ tooltip label {
     padding: 0;
 }
 
+.control-center > viewport,
+.control-center .widgets {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+}
+
 .control-center .widgets > * {
     background: @cc_bar_bg;
     margin: 0;
-    border: solid @cc_panel_border;
-    border-width: 0;
+    border: none;
     border-radius: 0;
     padding: 6px 14px;
 }
@@ -80,9 +87,9 @@ tooltip label {
     padding-top: 12px;
 }
 
-.control-center .widgets > .widget-notifications {
+.control-center .widgets > .widget-notifications,
+.control-center .widgets > *:last-child {
     border-radius: 0 0 18px 18px;
-    border-bottom-width: 1px;
     padding-bottom: 10px;
     min-height: 54px;
 }
@@ -133,13 +140,14 @@ tooltip label {
 
 .widget-buttons-grid > flowbox > flowboxchild > button {
     background: @cc_button_bg;
+    background-image: none;
     color: @cc_fg;
-    border: 1px solid @cc_card_border;
+    border: 1px solid @cc_button_border;
     border-radius: 12px;
     min-height: 32px;
     padding: 0 10px;
     box-shadow: none;
-    transition: background-color 160ms ease, color 160ms ease;
+    transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
 }
 
 .widget-buttons-grid > flowbox > flowboxchild > button label {

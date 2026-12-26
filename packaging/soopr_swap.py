@@ -2,6 +2,20 @@
 from pathlib import Path
 import re
 
+SWAPS = Path("/proc/swaps")
+VM = Path("/proc/sys/vm")
+BLOCK = Path("/sys/block")
+DEBUG = Path("/sys/kernel/debug/zswap")
+STATE = Path("/etc/soopr-memory-profile")
+MARK = "# Managed by soopr-swap-helper\n"
+PROFILES = ("conservative", "balanced", "aggressive")
+POOLS = dict(zip(PROFILES, (15, 20, 30)))
+# (swappiness, page-cluster) in profile order.
+RECLAIM = {
+    "zram": ((60, 0), (100, 0), (150, 0)),
+    "zswap": ((20, 1), (60, 1), (100, 0)),
+    "disk": ((10, 1), (30, 1), (60, 1)),
+}
 ZSWAP = Path("/sys/module/zswap/parameters")
 ZRAM = "/dev/zram0"
 DISK = "/var/lib/soopr/swapfile"
@@ -48,7 +62,7 @@ def guard(fields):
 
 
 def devices():
-    rows = Path("/proc/swaps").read_text().splitlines()
+    rows = SWAPS.read_text().splitlines()
     if not rows or not rows[0].startswith("Filename"):
         raise ValueError("Cannot verify active swap devices.")
     return [line.split()[0] for line in rows[1:] if line.strip()]
@@ -56,17 +70,79 @@ def devices():
 
 def enabled():
     try:
-        return (ZSWAP / "enabled").read_text().strip().lower() in ("y", "1", "yes")
+        return (ZSWAP / "enabled").read_text().strip().lower() in ("y", "1")
     except FileNotFoundError:
         return False
 
 
+def backend(paths, cached):
+    """Classify active swap, giving ZRAM precedence even with disk fallback."""
+    if any(path.startswith("/dev/zram") for path in paths):
+        return "zram"
+    if not paths:
+        return "none"
+    return "zswap" if cached else "disk"
+
+
 def mode(paths, cached):
-    ram = any(path.startswith("/dev/zram") for path in paths)
-    if ram and (cached or len(paths) > 1):
+    kind = backend(paths, cached)
+    if kind == "zram" and (cached or len(paths) > 1):
         return "Conflicting swap devices"
-    if ram:
-        return "ZRAM"
-    if paths:
-        return "Zswap + Swapfile" if cached else "Swapfile"
-    return "None"
+    return {"zram": "ZRAM", "zswap": "Zswap + Swapfile", "disk": "Swapfile",
+            "none": "None"}[kind]
+
+
+def profile_settings(kind, profile, shrinker):
+    """Return only the VM and module fields owned by this profile."""
+    index = PROFILES.index(profile)
+    if kind == "none":
+        return {}, {}
+    swappiness, cluster = RECLAIM[kind][index]
+    vm = {"swappiness": swappiness, "page-cluster": cluster}
+    params = {}
+    if kind in ("zram", "zswap"):
+        vm["watermark_boost_factor"] = 0
+    if kind == "zram" and profile != "conservative":
+        vm["watermark_scale_factor"] = 125
+    if kind == "zswap":
+        params["max_pool_percent"] = POOLS[profile]
+        if shrinker and profile != "conservative":
+            params["shrinker_enabled"] = "Y"
+    return vm, params
+
+
+def saved_profile():
+    try:
+        lines = STATE.read_text().splitlines()
+    except FileNotFoundError:
+        return "balanced"
+    if len(lines) < 2 or lines[0] != MARK.strip() or lines[1] not in PROFILES:
+        raise ValueError("Invalid saved memory profile.")
+    return lines[1]
+
+
+def optional(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def live_settings(kind, paths):
+    """Optional counters may require debugfs permissions or a newer kernel."""
+    values = {key: optional(VM / key) for key in ("swappiness", "page-cluster")}
+    if kind == "zswap":
+        for name in ("max_pool_percent", "shrinker_enabled"):
+            values[name] = optional(ZSWAP / name)
+        values["pool_total_size"] = optional(DEBUG / "pool_total_size")
+    elif kind == "zram":
+        original = compressed = 0
+        for path in paths:
+            if re.fullmatch(r"/dev/zram[0-9]+", path):
+                stats = (optional(BLOCK / Path(path).name / "mm_stat") or "").split()
+                if len(stats) >= 2 and stats[0].isdecimal() and stats[1].isdecimal():
+                    original += int(stats[0])
+                    compressed += int(stats[1])
+        if compressed:
+            values["ratio"] = original / compressed
+    return values

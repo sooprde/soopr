@@ -1,0 +1,32 @@
+{
+  "logo": {"type": "builtin", "source": "arch", "padding": {"top": 3, "right": 4}},
+  "display": {"separator": "  ", "color": {"keys": "blue"}},
+  "modules": [
+    {"type": "custom", "key": "╭─ 󰍹  Hardware ──────────────────────────"},
+    {"type": "host",   "key": "│  󰌢  Host     ", "format": "{name}"},
+    {"type": "cpu",    "key": "│    CPU      ", "format": "{name}"},
+    {"type": "gpu",    "key": "│  󰢮  GPU      ", "format": "{name}"},
+    {"type": "memory", "key": "│    Memory   ", "format": "{used} / {total}"},
+    {"type": "disk",   "key": "╰─ 󰋊  Disk     ", "folders": "/", "format": "{size-used} / {size-total}  {filesystem}"},
+
+    {"type": "custom",   "key": "╭─ 󰣇  Software ──────────────────────────", "keyColor": "cyan"},
+    {"type": "os",       "key": "│    OS       ", "keyColor": "cyan", "format": "{pretty-name}"},
+    {"type": "kernel",   "key": "│    Kernel   ", "keyColor": "cyan", "format": "{release}"},
+    {"type": "packages", "key": "│  󰏖  Packages ", "keyColor": "cyan", "format": "{all}"},
+    {"type": "shell",    "key": "╰─   Shell    ", "keyColor": "cyan"},
+
+    {"type": "custom", "key": "╭─ 󰧨  Desktop ───────────────────────────", "keyColor": "magenta"},
+    {"type": "custom", "key": "│  󰧨  DE       ", "keyColor": "magenta", "format": "soopr"},
+    {"type": "custom", "key": "│    WM       ", "keyColor": "magenta", "format": "sooprwm"},
+    {"type": "custom", "key": "│    Terminal ", "keyColor": "magenta", "format": "kitty"},
+    {"type": "theme",  "key": "│  󰏘  Theme    ", "keyColor": "magenta"},
+    {"type": "cursor", "key": "╰─ 󰇀  Cursor   ", "keyColor": "magenta"},
+
+    {"type": "custom",   "key": "╭─ 󰥔  Session ───────────────────────────", "keyColor": "green"},
+    {"type": "disk",     "key": "│  󰃭  OS age   ", "keyColor": "green", "folders": "/", "format": "{days} days"},
+    {"type": "uptime",   "key": "│  󰅐  Uptime   ", "keyColor": "green"},
+    {"type": "datetime", "key": "╰─   Local    ", "keyColor": "green", "format": "{day-pretty} {month-name-short} {year}  {hour-pretty}∶{minute-pretty}"},
+    "break",
+    {"type": "custom", "format": "   {#31}   {#33}   {#32}   {#36}   {#34}   {#35}   {#37} {#}"}
+  ]
+}

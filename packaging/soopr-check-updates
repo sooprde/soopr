@@ -5,15 +5,19 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 CACHE = Path.home() / ".cache/soopr/updates.json"
 
 
-def report(code, output):
+def report(code, output, error=""):
     """
     >>> report(0, 'foo 1:2-3 -> 2:4-1\\nbar 1 -> 2 [ignored]')['packages']
     [{'name': 'foo', 'old_version': '1:2-3', 'new_version': '2:4-1'}, {'name': 'bar', 'old_version': '1', 'new_version': '2'}]
@@ -26,7 +30,9 @@ def report(code, output):
     """
     status = "offline" if code is None else "error"
     packages = []
-    if code in (0, 2):
+    if code == 2:
+        status = "ok"
+    elif code == 0:
         for line in output.splitlines():
             if not line.strip():
                 continue
@@ -39,37 +45,100 @@ def report(code, output):
         else:
             status = "ok"
     return dict(checked_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                status=status, count=len(packages), packages=packages)
+                status=status, count=len(packages), packages=packages,
+                error=(error or "Unexpected checkupdates output") if status == "error" else "")
+
+
+def reachable():
+    """Bound DNS as well as connect time. Either route is sufficient."""
+    connected = threading.Event()
+
+    def connect(host):
+        try:
+            with socket.create_connection((host, 443), timeout=2):
+                connected.set()
+        except OSError:
+            pass
+
+    for host in ("archlinux.org", "1.1.1.1"):
+        threading.Thread(target=connect, args=(host,), daemon=True).start()
+    return connected.wait(2.5)
+
+
+def wait_online():
+    for delay in (0, 3, 6, 12, 25, 25, 25):
+        if delay:
+            time.sleep(delay)
+        if reachable():
+            return True
+    return False
+
+
+def dependency_error():
+    if not shutil.which("checkupdates"):
+        return "Install pacman-contrib to check for updates"
+    if not shutil.which("fakeroot"):
+        return "Install fakeroot to check for updates"
+    return ""
+
+
+def failure(message):
+    if not reachable():
+        return report(None, "")
+    detail = " ".join(message.split())[:160]
+    if not detail or "Cannot fetch updates" in detail:
+        detail = "Cannot sync package database · Check Arch mirrors"
+    return report(1, "", detail)
 
 
 def probe():
+    # Use a private DB under our exclusive lock. Avoid stale or concurrently
+    # owned /tmp/checkup-db-* trees from other tools and never delete them.
+    db = CACHE.parent / "checkupdates-db"
     try:
-        network = subprocess.run(["nm-online", "-q", "-t", "6"], timeout=8,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if network.returncode == 1:
-            return report(None, "")
-    except (OSError, subprocess.TimeoutExpired):
-        pass  # NetworkManager is optional.
-    try:
-        with subprocess.Popen(["checkupdates"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        db.mkdir(mode=0o700, exist_ok=True)
+        (db / "db.lck").unlink(missing_ok=True)
+        with subprocess.Popen(["checkupdates"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               stdin=subprocess.DEVNULL, start_new_session=True,
-                              env=dict(os.environ, LC_ALL="C")) as process:
+                              env=dict(os.environ, LC_ALL="C", CHECKUPDATES_DB=str(db))) as process:
             try:
-                output, _ = process.communicate(timeout=45)
+                output, stderr = process.communicate(timeout=45)
             except subprocess.TimeoutExpired:
                 # checkupdates wraps pacman and its download helpers.
                 os.killpg(process.pid, signal.SIGKILL)
-                return report(None, "")
-            return report(process.returncode, output.decode(errors="replace"))
-    except OSError:
-        return report(1, "")
+                process.communicate()
+                return failure("Update check timed out · Check Arch mirrors")
+            if process.returncode in (0, 2):
+                return report(process.returncode, output.decode(errors="replace"))
+            return failure(stderr.decode(errors="replace"))
+    except OSError as error:
+        return report(1, "", str(error)[:160])
 
 
-def main():
+def main(mode="boot"):
+    # Existing autostart entries have no arguments. Never hold the cache
+    # lock during backoff: Settings can still refresh immediately.
     CACHE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    started = time.time_ns()
+    missing = dependency_error()
+    should_check = not missing and (mode == "--now" or
+                                   (wait_online() if mode == "boot" else reachable()))
     with CACHE.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        result = probe()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if CACHE.exists() and CACHE.stat().st_mtime_ns > started:
+            # Share a successful concurrent check, but don't let an early
+            # offline result suppress a later successful boot retry.
+            try:
+                if not should_check or json.loads(CACHE.read_text()).get("status") == "ok":
+                    return
+            except (ValueError, AttributeError):
+                pass
+        if missing:
+            result = report(1, "", missing)
+        elif should_check:
+            result = probe()
+        else:
+            result = report(None, "")
         with tempfile.NamedTemporaryFile(dir=CACHE.parent, delete=False,
                                          mode="w") as pending:
             try:
@@ -85,6 +154,6 @@ if __name__ == "__main__":
         import doctest
         sys.exit(bool(doctest.testmod().failed))
     try:
-        main()
+        main(sys.argv[1] if sys.argv[1:] else "boot")
     except OSError:
         sys.exit(1)

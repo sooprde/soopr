@@ -23,6 +23,7 @@ CSS = """
 }
 .shell entry placeholder { color: alpha(@window_fg_color, .85); opacity: 1; }
 .shell .result { border-radius: 12px; padding: 3px 6px; }
+.shell button.result { background: transparent; padding: 8px 11px; }
 .shell .result:hover, .shell button.tool:hover { background: alpha(@window_fg_color,.11); }
 .shell .result.selected { background: alpha(@accent_bg_color,.22); }
 .shell .result button, .shell button.tool {
@@ -115,7 +116,6 @@ class Panel:
                                        css_classes=["empty"]))
         self.start = self.index // self.page_size * self.page_size
         for index, item in enumerate(self.items[self.start:self.start + self.page_size], self.start):
-            row = Gtk.Box(spacing=4, css_classes=["result"])
             main = ui.button(hexpand=True, focusable=False)
             content = Gtk.Box(spacing=12)
             icon, title, detail = self.describe(item)
@@ -126,10 +126,14 @@ class Panel:
                 content.append(Gtk.Label(label=detail, css_classes=["note"]))
             main.set_child(content)
             main.connect("clicked", lambda _, i=index: self.activate(i))
-            row.append(main)
-            self.extras(row, item)
-            self.rows.append(row)
+            self.rows.append(self.result_row(main, item, index))
         self.highlight()
+
+    def result_row(self, main, item, index):
+        row = Gtk.Box(spacing=4, css_classes=["result"])
+        row.append(main)
+        self.extras(row, item)
+        return row
 
     def extras(self, row, item):
         pass

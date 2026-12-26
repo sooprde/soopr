@@ -271,6 +271,7 @@ impl SessionLockHandler for State {
         // Immediately sever all unlocked input focus, pointer constraints, shortcut inhibitors, and grabs.
         self.clear_osd();
         self.core.dock = Default::default();
+        self.core.native.clear_preview();
         self.isolate_input_for_session_lock();
 
         let can_render_on_backend = match &mut self.backend {

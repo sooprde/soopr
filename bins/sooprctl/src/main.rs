@@ -39,6 +39,14 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum SysmonCommand {
+    /// Read the last five minutes of samples, oldest first.
+    History,
+    /// Emit the latest sample as a Waybar logo tooltip.
+    Waybar,
+}
+
+#[derive(Debug, Subcommand)]
 enum PerfCommand {
     Status,
     Set {
@@ -135,12 +143,20 @@ enum Commands {
     /// Change dock visibility or pinned applications.
     #[command(subcommand)]
     Dock(DockCommand),
+    /// Step the default sink by 5% or toggle mute. Five fresh ups at 100% unlock boost.
+    Volume {
+        #[arg(value_parser = parse_value::<soopr_ipc::VolumeAction>, value_name = "up|down|mute")]
+        action: soopr_ipc::VolumeAction,
+    },
     /// Show a transient native notification.
     #[command(subcommand)]
     Osd(OsdCommand),
     /// Inspect or toggle compositor idle inhibition.
     #[command(subcommand)]
     Caffeine(CaffeineCommand),
+    /// Query system telemetry collected by sooprwm.
+    #[command(subcommand)]
+    Sysmon(SysmonCommand),
     /// Inspect or switch the compositor performance profile.
     #[command(subcommand)]
     Perf(PerfCommand),
@@ -222,7 +238,7 @@ struct InitArgs {
     #[arg(long = "force")]
     force: bool,
 
-    /// Non-destructively update managed defaults (`soopr.toml`, Waybar, SwayNC, GTK, Hyprlock)
+    /// Non-destructively update managed defaults (`soopr.toml`, Waybar, SwayNC, GTK, Hyprlock, Kitty, Fastfetch)
     /// while saving timestamped `.bak.<YYYYMMDD-HHMMSS>` backups and preserving `[swap]`, `[[output]]` and `include`.
     #[arg(long = "update-configs")]
     update_configs: bool,
@@ -761,6 +777,33 @@ fn write_line_handling_broken_pipe(
     }
 }
 
+fn waybar_telemetry(sample: Option<&soopr_ipc::SysmonSample>) -> serde_json::Value {
+    let tooltip = sample.map_or_else(
+        || "System Monitor".to_owned(),
+        |s| {
+            let freq = s.cpu_freq_mhz.map_or_else(
+                || "—".to_owned(),
+                |mhz| format!("{:.2} GHz", f64::from(mhz) / 1000.),
+            );
+            let temp = s
+                .cpu_temp_c
+                .map_or_else(|| "—".to_owned(), |c| format!("{c:.0} °C"));
+            let gib = |bytes: u64| bytes as f64 / 1_073_741_824.;
+            let total = s
+                .ram_used_bytes
+                .saturating_add(s.ram_cached_bytes)
+                .saturating_add(s.ram_free_bytes);
+            format!(
+                "CPU   {freq} · {}%\nTemp  {temp}\nRAM   {:.1} / {:.1} GiB",
+                s.cpu_percent,
+                gib(s.ram_used_bytes),
+                gib(total)
+            )
+        },
+    );
+    serde_json::json!({"text": "\u{200b}", "tooltip": tooltip})
+}
+
 fn waybar_workspace_mode(snapshot: &WorkspaceModes) -> serde_json::Value {
     let Some(ws) = snapshot.workspaces.iter().find(|ws| ws.active) else {
         return serde_json::json!({"text": ""});
@@ -797,6 +840,7 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
             Response::CaffeineStatus { enabled } => {
                 serde_json::to_string(&serde_json::json!({"enabled": enabled}))
             }
+            Response::SysmonHistory(samples) => serde_json::to_string(samples),
             Response::PerfStatus(status) => serde_json::to_string(status),
             Response::NightLightStatus(status) => serde_json::to_string(status),
             Response::Windows(items) => serde_json::to_string(items),
@@ -897,6 +941,26 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
         }
         Response::CaffeineStatus { enabled } => {
             writeln!(out, "Caffeine {}", if *enabled { "on" } else { "off" })
+        }
+        Response::SysmonHistory(samples) => {
+            writeln!(
+                out,
+                "Unix ms\tCPU %\tRAM used (B)\tDisk R/W (B/s)\tNet RX/TX (B/s)"
+            )?;
+            for s in samples {
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}/{}\t{}/{}",
+                    s.timestamp_ms,
+                    s.cpu_percent,
+                    s.ram_used_bytes,
+                    s.disk_read_bytes_per_sec,
+                    s.disk_write_bytes_per_sec,
+                    s.net_rx_bytes_per_sec,
+                    s.net_tx_bytes_per_sec
+                )?;
+            }
+            Ok(())
         }
         Response::PerfStatus(s) => writeln!(
             out,
@@ -1221,6 +1285,13 @@ fn sync_waybar_clock() -> Result<(), String> {
     }
     let config = soopr_config::load_and_validate_config(&root.join("soopr/soopr.toml"))
         .map_err(|e| e.to_string())?;
+    // Match soopr-settings: a clock edit must never widen the vertical rail.
+    let left = config.config.appearance.bar_position == soopr_config::BarPosition::Left;
+    let path = if left {
+        path.with_file_name("soopr-top.jsonc")
+    } else {
+        path
+    };
     let clock = config.config.clock;
     let write = || -> io::Result<()> {
         let path = path.canonicalize()?;
@@ -1241,6 +1312,9 @@ fn sync_waybar_clock() -> Result<(), String> {
         result
     };
     write().map_err(|e| format!("Clock saved, Waybar update failed: {e}"))?;
+    if left {
+        return Ok(());
+    }
     let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?;
     let status = std::process::Command::new("pkill")
         .args([
@@ -1331,6 +1405,7 @@ fn run(cli: Cli) -> Result<(), String> {
         cli.command,
         Commands::WorkspaceModes { waybar: true }
             | Commands::Caffeine(CaffeineCommand::Status { waybar: true })
+            | Commands::Sysmon(SysmonCommand::Waybar)
     );
     let request = match cli.command {
         Commands::Dock(DockCommand::Status) => Request::DockStatus,
@@ -1343,12 +1418,15 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Dock(DockCommand::Unpin { app_id, persist }) => {
             Request::DockUnpin { app_id, persist }
         }
+        Commands::Volume { action } => Request::Volume(action),
         Commands::Osd(OsdCommand::Show { kind, value, label }) => {
             kind.validate(&value, label.as_deref())?;
             Request::OsdShow { kind, value, label }
         }
         Commands::Caffeine(CaffeineCommand::Status { .. }) => Request::CaffeineStatus,
         Commands::Caffeine(CaffeineCommand::Toggle) => Request::CaffeineToggle,
+        Commands::Sysmon(SysmonCommand::History) => Request::SysmonHistory,
+        Commands::Sysmon(SysmonCommand::Waybar) => Request::SysmonLatest,
         Commands::Perf(PerfCommand::Status) => Request::PerfStatus,
         Commands::Perf(PerfCommand::Set { profile, persist }) => {
             Request::PerfSet { profile, persist }
@@ -1403,6 +1481,7 @@ fn run(cli: Cli) -> Result<(), String> {
     if waybar {
         let json = match &response {
             Response::WorkspaceModes(snapshot) => waybar_workspace_mode(snapshot),
+            Response::SysmonHistory(samples) => waybar_telemetry(samples.last()),
             Response::CaffeineStatus { enabled } => serde_json::json!({
                 "text": "󰅶",
                 "class": if *enabled { "active" } else { "inactive" },
@@ -1441,6 +1520,8 @@ fn main() -> ExitCode {
 #[test]
 fn batch_one_commands_validate_before_connecting() {
     for args in [
+        "sysmon history --json",
+        "sysmon waybar",
         "perf status --json",
         "perf set power_saver",
         "perf set auto --persist",
@@ -1480,6 +1561,25 @@ mod tests {
     use super::{Cli, Commands, parse_dispatch_action};
 
     #[test]
+    fn logo_has_stable_text_and_live_tooltip() {
+        let sample = soopr_ipc::SysmonSample {
+            cpu_percent: 52,
+            cpu_freq_mhz: Some(3250),
+            cpu_temp_c: Some(49.),
+            ram_used_bytes: 3 << 30,
+            ram_cached_bytes: 4 << 30,
+            ram_free_bytes: 9 << 30,
+            ..Default::default()
+        };
+        let logo = super::waybar_telemetry(Some(&sample));
+        assert_eq!(logo.get("text"), super::waybar_telemetry(None).get("text"));
+        assert_eq!(
+            logo.get("tooltip").and_then(|s| s.as_str()),
+            Some("CPU   3.25 GHz · 52%\nTemp  49 °C\nRAM   3.0 / 16.0 GiB")
+        );
+    }
+
+    #[test]
     fn dock_and_osd_commands() {
         for args in [
             "dock set-mode always_visible --persist",
@@ -1487,6 +1587,10 @@ mod tests {
             "dock unpin kitty --persist",
             "dock status --json",
             "osd show brightness --value 100",
+            "volume up",
+            "volume down",
+            "volume mute",
+            "osd show volume --value 200",
             "osd show custom --value Done --label Test",
             "caffeine toggle",
         ] {
@@ -1498,6 +1602,7 @@ mod tests {
         }
         for args in [
             "dock set-mode always",
+            "volume boost",
             "osd show volume",
             "osd show arbitrary --value 42",
         ] {

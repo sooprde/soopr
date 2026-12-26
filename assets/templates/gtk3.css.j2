@@ -32,3 +32,224 @@
 @define-color theme_selected_fg_color {{ colors.on_accent.hex }};
 @define-color insensitive_fg_color {{ colors.fg_muted.hex }};
 @define-color borders {{ colors.bg_surface1.hex }};
+
+@define-color soopr_dialog_bg {{ cc_bg }};
+@define-color soopr_dialog_border {{ cc_border | alpha(cc_border_alpha) }};
+@define-color soopr_dialog_card {{ cc_card_bg }};
+
+/* A single translucent surface. Keep child boxes and icons clear. */
+window.background:not(#waybar):not(.tooltip),
+dialog.background, messagedialog.background, dialog, messagedialog {
+    color: @window_fg_color;
+    background: @soopr_dialog_bg;
+    border: 1px solid @soopr_dialog_border;
+    border-radius: 18px;
+}
+dialog box.dialog-vbox, messagedialog box.dialog-vbox, box.dialog-vbox,
+dialog expander, messagedialog expander, dialog label, messagedialog label,
+dialog image, messagedialog image, box.dialog-vbox image {
+    color: @window_fg_color;
+    background: transparent;
+    box-shadow: none;
+    text-shadow: none;
+}
+dialog entry, messagedialog entry, dialog button, messagedialog button {
+    color: @window_fg_color;
+    background: @soopr_dialog_card;
+    border: 1px solid @soopr_dialog_border;
+    border-radius: 10px;
+    box-shadow: none;
+    text-shadow: none;
+}
+dialog entry:focus, messagedialog entry:focus,
+dialog button:hover, messagedialog button:hover {
+    border-color: @accent_bg_color;
+}
+dialog button.suggested-action, messagedialog button.suggested-action {
+    color: @accent_fg_color;
+    background: @accent_bg_color;
+    border-color: @accent_bg_color;
+}
+dialog button.suggested-action label, messagedialog button.suggested-action label {
+    color: @accent_fg_color;
+}
+
+/* External GTK 3 file chooser dialogs (xdg-desktop-portal-gtk uploads & saves) */
+window.filechooser, dialog.filechooser {
+    color: @window_fg_color;
+    background: @soopr_dialog_bg;
+    background-image: none;
+}
+filechooser, filechooserwidget {
+    color: @window_fg_color;
+    background: transparent;
+}
+headerbar, window.csd > headerbar, dialog > headerbar, .titlebar,
+window.filechooser headerbar, dialog headerbar, filechooser headerbar {
+    color: @window_fg_color;
+    background: @soopr_dialog_bg;
+    background-image: none;
+    border: none;
+    border-bottom: 1px solid @soopr_dialog_border;
+    border-radius: 18px 18px 0 0;
+    box-shadow: none;
+    text-shadow: none;
+}
+dialog headerbar label, dialog headerbar .title, dialog headerbar .subtitle {
+    color: @window_fg_color;
+    background: transparent;
+}
+dialog pathbar, dialog .path-bar, filechooser pathbar, filechooser .path-bar,
+filechooser searchbar, filechooser searchbar > revealer > box {
+    color: @window_fg_color;
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+/* GTK paints the path strip and list backing on these .view containers. */
+filechooser box.view, filechooser stack.view,
+filechooserwidget box.view, filechooserwidget stack.view,
+filechooser paned, filechooserwidget paned,
+filechooser scrolledwindow viewport, filechooserwidget scrolledwindow viewport,
+filechooser scrolledwindow, filechooserwidget scrolledwindow {
+    color: @window_fg_color;
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+filechooserwidget paned > separator, filechooser paned > separator {
+    background: @soopr_dialog_border;
+    background-image: none;
+    min-width: 1px;
+    min-height: 1px;
+}
+placessidebar, placessidebar.sidebar, filechooser placessidebar,
+placessidebar viewport, placessidebar list {
+    color: @window_fg_color;
+    background: @soopr_dialog_card;
+    background-image: none;
+    border: none;
+}
+placessidebar list {
+    background: transparent;
+}
+placessidebar row, placessidebar list row {
+    color: @window_fg_color;
+    background: transparent;
+    background-image: none;
+    border-radius: 9px;
+    margin: 2px 6px;
+}
+placessidebar row label, placessidebar row image {
+    color: inherit;
+    background: transparent;
+}
+placessidebar row:hover {
+    background: alpha(@window_fg_color, 0.10);
+}
+placessidebar row:selected, placessidebar row:selected:focus {
+    color: @accent_fg_color;
+    background: @accent_bg_color;
+    background-image: none;
+}
+filechooserwidget treeview, filechooserwidget treeview.view, filechooser treeview, filechooser treeview.view,
+filechooser list, filechooser list row {
+    color: @window_fg_color;
+    background-color: transparent;
+    background: transparent;
+    background-image: none;
+    border-color: @soopr_dialog_border;
+}
+filechooser treeview.view:hover, filechooserwidget treeview.view:hover, filechooser list row:hover {
+    color: @window_fg_color;
+    background-color: alpha(@window_fg_color, 0.08);
+}
+filechooser treeview.view:selected, filechooserwidget treeview.view:selected,
+filechooser treeview.view:selected:backdrop, filechooser list row:selected {
+    color: @accent_fg_color;
+    background-color: @accent_bg_color;
+    background: @accent_bg_color;
+    background-image: none;
+}
+filechooser treeview header button, filechooserwidget treeview.view header button {
+    color: @window_fg_color;
+    background: @soopr_dialog_card;
+    background-image: none;
+    border: none;
+    border-bottom: 1px solid @soopr_dialog_border;
+    border-right: 1px solid @soopr_dialog_border;
+    border-radius: 0;
+    box-shadow: none;
+    text-shadow: none;
+}
+filechooserwidget actionbar, filechooserwidget actionbar > revealer > box,
+filechooser actionbar, filechooser actionbar > revealer > box,
+dialog .dialog-action-box, dialog .dialog-action-area {
+    color: @window_fg_color;
+    background: @soopr_dialog_card;
+    background-image: none;
+    border: none;
+    border-top: 1px solid @soopr_dialog_border;
+    border-radius: 0 0 18px 18px;
+    box-shadow: none;
+}
+headerbar entry, .titlebar entry, dialog entry, filechooser entry, filechooserwidget entry {
+    color: @window_fg_color;
+    caret-color: @window_fg_color;
+    background: @soopr_dialog_card;
+    background-image: none;
+    border: 1px solid @soopr_dialog_border;
+    border-radius: 10px;
+    box-shadow: none;
+    text-shadow: none;
+}
+dialog entry:focus, filechooser entry:focus, filechooserwidget entry:focus {
+    border-color: @accent_bg_color;
+}
+dialog entry selection, filechooser entry selection {
+    color: @accent_fg_color;
+    background-color: @accent_bg_color;
+}
+headerbar button, .titlebar button, dialog button, filechooser button, filechooserwidget button {
+    color: @window_fg_color;
+    background: @soopr_dialog_card;
+    background-image: none;
+    border: 1px solid @soopr_dialog_border;
+    border-radius: 10px;
+    box-shadow: none;
+    text-shadow: none;
+}
+dialog button label, dialog button image, filechooser button label, filechooser button image {
+    color: inherit;
+    background: transparent;
+}
+headerbar button:hover, .titlebar button:hover, dialog button:hover, filechooser button:hover, filechooserwidget button:hover {
+    background: alpha(@window_fg_color, 0.14);
+    background-image: none;
+    border-color: @accent_bg_color;
+}
+dialog button:checked, dialog button:active, filechooser button:checked, filechooser button:active {
+    color: @window_fg_color;
+    background: alpha(@accent_bg_color, 0.24);
+    background-image: none;
+    border-color: @accent_bg_color;
+}
+headerbar button.suggested-action, .titlebar button.suggested-action, dialog button.suggested-action, filechooser button.suggested-action {
+    color: @accent_fg_color;
+    background: @accent_bg_color;
+    background-image: none;
+    border-color: @accent_bg_color;
+}
+dialog button.suggested-action label, filechooser button.suggested-action label {
+    color: @accent_fg_color;
+}
+
+headerbar label, .titlebar label, filechooser label {
+    color: inherit;
+    text-shadow: none;
+}
+headerbar button.suggested-action label, .titlebar button.suggested-action label {
+    color: @accent_fg_color;
+}

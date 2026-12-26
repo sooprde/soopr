@@ -251,6 +251,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_apps_round_trip() -> Result<(), ConfigError> {
+        let source = "[general] # keep\n";
+        let manager =
+            set_dotted_key_preserving_format(source, "default_apps.file_manager", "'thunar'")?;
+        let both = set_dotted_key_preserving_format(&manager, "default_apps.file_picker", "'gtk'")?;
+        let updated = parse_and_validate_str(&both, Path::new("soopr.toml"))?;
+        assert_eq!(updated.config.default_apps.file_manager, "thunar");
+        assert_eq!(updated.config.default_apps.file_picker, "gtk");
+        assert!(both.contains("# keep"));
+        Ok(())
+    }
+
+    #[test]
     fn watermark_round_trips_through_atomic_settings_edits()
     -> Result<(), Box<dyn std::error::Error>> {
         let path =

@@ -163,6 +163,32 @@ pub struct NightLightStatus {
     pub temperature_k: u16,
 }
 
+/// A point-in-time system sample. Rates use monotonic elapsed time.
+/// Unavailable hardware sensors serialize as null.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SysmonSample {
+    /// Unix epoch in milliseconds.
+    pub timestamp_ms: u64,
+    pub cpu_percent: u8,
+    /// Logical CPU number is the array index.
+    pub per_core_percent: Box<[u8]>,
+    pub cpu_temp_c: Option<f32>,
+    pub cpu_freq_mhz: Option<u32>,
+    pub ram_used_bytes: u64,
+    pub ram_cached_bytes: u64,
+    pub ram_free_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub disk_read_bytes_per_sec: u64,
+    pub disk_write_bytes_per_sec: u64,
+    pub net_rx_bytes_per_sec: u64,
+    pub net_tx_bytes_per_sec: u64,
+    pub gpu_busy_percent: Option<u8>,
+    pub gpu_vram_used_bytes: Option<u64>,
+    pub gpu_vram_total_bytes: Option<u64>,
+    pub gpu_temp_c: Option<f32>,
+}
+
 /// Successful compositor response payload (`02_WM_SPEC.md` §5.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -182,6 +208,7 @@ pub enum Response {
     CaffeineStatus {
         enabled: bool,
     },
+    SysmonHistory(Vec<SysmonSample>),
     PerfStatus(PerformanceStatus),
     NightLightStatus(NightLightStatus),
     Windows(Vec<WindowInfo>),

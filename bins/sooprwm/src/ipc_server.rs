@@ -78,7 +78,15 @@ fn signal_caught(status: &str, sig: i32) -> bool {
         .is_some_and(|mask| mask & bit != 0)
 }
 
-fn notify_waybar(display: &str, modes: bool, minimized: bool, caffeine: bool) {
+#[derive(Default)]
+struct WaybarRefresh {
+    modes: bool,
+    minimized: bool,
+    caffeine: bool,
+    telemetry: bool,
+}
+
+fn notify_waybar(display: &str, refresh: WaybarRefresh) {
     use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
     let Ok(processes) = fs::read_dir("/proc") else {
@@ -111,7 +119,12 @@ fn notify_waybar(display: &str, modes: bool, minimized: bool, caffeine: bool) {
         {
             continue;
         }
-        for (dirty, offset) in [(modes, 8), (minimized, 9), (caffeine, 10)] {
+        for (dirty, offset) in [
+            (refresh.modes, 8),
+            (refresh.minimized, 9),
+            (refresh.caffeine, 10),
+            (refresh.telemetry, 11),
+        ] {
             if !dirty {
                 continue;
             }
@@ -285,9 +298,8 @@ pub fn compute_ipc_socket_path(wayland_display: &str) -> PathBuf {
 }
 
 impl IpcServerState {
-    #[cfg(test)]
     #[must_use]
-    pub fn disabled_for_test() -> Self {
+    pub fn disabled() -> Self {
         Self {
             socket_path: PathBuf::new(),
             clients: SlotMap::with_key(),
@@ -861,6 +873,13 @@ impl State {
                 self.pin_dock(&app_id, false, persist)?;
                 Ok(Response::Handled)
             }
+            Request::Volume(action) => {
+                if self.core.greeter.is_some() || self.is_session_locked() {
+                    return Err("volume control unavailable while locked".into());
+                }
+                self.volume_press(action)?;
+                Ok(Response::Handled)
+            }
             Request::OsdShow { kind, value, label } => {
                 kind.validate(&value, label.as_deref())?;
                 self.show_osd(kind, value, label);
@@ -876,7 +895,10 @@ impl State {
                     .then(crate::backend::tty::sleep::block_idle_sleep);
                 self.refresh_idle_inhibition();
                 self.notify_user_input_activity();
-                self.refresh_waybar(false, false, true);
+                self.refresh_waybar(WaybarRefresh {
+                    caffeine: true,
+                    ..Default::default()
+                });
                 self.show_osd(
                     soopr_ipc::OsdKind::Caffeine,
                     if enabled { "On" } else { "Off" }.into(),
@@ -884,6 +906,10 @@ impl State {
                 );
                 Ok(Response::CaffeineStatus { enabled })
             }
+            Request::SysmonLatest => Ok(Response::SysmonHistory(
+                self.core.sysmon.latest().cloned().into_iter().collect(),
+            )),
+            Request::SysmonHistory => Ok(Response::SysmonHistory(self.core.sysmon.snapshot())),
             Request::PerfStatus => Ok(Response::PerfStatus(
                 self.core.performance.status(&self.core.config),
             )),
@@ -1052,6 +1078,36 @@ impl State {
         }
     }
 
+    /// Keep already visible workspaces on their outputs. Switching to the
+    /// current workspace could trigger automatic back-and-forth.
+    pub(crate) fn expose_workspace(&mut self, ws_id: WorkspaceId) {
+        let layout = &mut self.core.layout;
+        let Some(ws) = layout.workspaces.get(ws_id) else {
+            return;
+        };
+        match &ws.kind {
+            WorkspaceKind::Regular(num) => {
+                if let Some((&out, _)) = layout
+                    .monitors
+                    .iter()
+                    .find(|(_, m)| m.active_workspace == ws_id)
+                {
+                    layout.focused_output = Some(out);
+                    layout.active_special_workspace = None;
+                } else {
+                    layout.apply(LayoutOp::SwitchWorkspace {
+                        output: None,
+                        index: *num,
+                    });
+                }
+            }
+            WorkspaceKind::Special(name) if layout.active_special_workspace != Some(ws_id) => {
+                layout.apply(LayoutOp::ToggleSpecialWorkspace { name: name.clone() });
+            }
+            WorkspaceKind::Special(_) => {}
+        }
+    }
+
     pub(crate) fn execute_ipc_dispatch(&mut self, action: Action) -> Result<(), String> {
         match action {
             Action::Focus(dir) => {
@@ -1070,36 +1126,8 @@ impl State {
                     return self.restore_minimized(win_id);
                 }
                 self.core.focused_on_demand_layer = None;
-                if let Some(ws_id) = self.core.layout.window_workspace(&win_id)
-                    && let Some(ws) = self.core.layout.workspaces.get(ws_id)
-                {
-                    match &ws.kind {
-                        WorkspaceKind::Regular(num) => {
-                            // FocusWindow raises on its existing output. Switching an
-                            // already visible workspace could trigger back-and-forth.
-                            if !self
-                                .core
-                                .layout
-                                .monitors
-                                .values()
-                                .any(|m| m.active_workspace == ws_id)
-                            {
-                                let n = *num;
-                                self.core.layout.apply(LayoutOp::SwitchWorkspace {
-                                    output: None,
-                                    index: n,
-                                });
-                            }
-                        }
-                        WorkspaceKind::Special(name) => {
-                            if self.core.layout.active_special_workspace != Some(ws_id) {
-                                let nm = name.clone();
-                                self.core
-                                    .layout
-                                    .apply(LayoutOp::ToggleSpecialWorkspace { name: nm });
-                            }
-                        }
-                    }
+                if let Some(ws_id) = self.core.layout.window_workspace(&win_id) {
+                    self.expose_workspace(ws_id);
                 }
                 self.core
                     .layout
@@ -1133,20 +1161,12 @@ impl State {
             }
             Action::CloseMinimized { id } => {
                 let window = self.minimized_id(Some(id))?;
-                self.core
-                    .windows
-                    .get(window)
-                    .ok_or("window no longer exists")?
-                    .toplevel
-                    .send_close();
-                // Keep it on the shelf until the client actually unmaps or closes.
+                self.request_window_close(window);
                 Ok(())
             }
             Action::CloseActive => {
-                if let Some(win_id) = self.core.focused_window
-                    && let Some(win) = self.core.windows.get(win_id)
-                {
-                    win.toplevel.send_close();
+                if let Some(win_id) = self.core.focused_window {
+                    self.request_window_close(win_id);
                 }
                 Ok(())
             }
@@ -1154,9 +1174,7 @@ impl State {
                 let win_id = self
                     .find_window_by_raw_id(id)
                     .ok_or_else(|| format!("no window with id {id}"))?;
-                if let Some(win) = self.core.windows.get(win_id) {
-                    win.toplevel.send_close();
-                }
+                self.request_window_close(win_id);
                 Ok(())
             }
             Action::ToggleSticky | Action::ToggleAlwaysOnTop => {
@@ -1293,14 +1311,21 @@ impl State {
             .ok_or_else(|| "no matching minimized window".into())
     }
 
-    fn refresh_waybar(&self, modes: bool, minimized: bool, caffeine: bool) {
+    pub(crate) fn refresh_logo(&self) {
+        self.refresh_waybar(WaybarRefresh {
+            telemetry: true,
+            ..Default::default()
+        });
+    }
+
+    fn refresh_waybar(&self, refresh: WaybarRefresh) {
         if cfg!(test) || self.core.ipc.socket_path.as_os_str().is_empty() {
             return;
         }
         let display = self.core.wayland_socket_name.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("waybar-refresh".into())
-            .spawn(move || notify_waybar(&display, modes, minimized, caffeine))
+            .spawn(move || notify_waybar(&display, refresh))
         {
             tracing::warn!(%error, "Could not refresh Waybar");
         }
@@ -1331,7 +1356,11 @@ impl State {
         }
         let minimized_dirty = std::mem::take(&mut self.core.ipc.pending.minimized_dirty);
         if mode_dirty || minimized_dirty {
-            self.refresh_waybar(mode_dirty, minimized_dirty, false);
+            self.refresh_waybar(WaybarRefresh {
+                modes: mode_dirty,
+                minimized: minimized_dirty,
+                ..Default::default()
+            });
         }
 
         // Detect active workspace changes across monitors cleanly at end of tick.
@@ -1823,7 +1852,13 @@ mod tests {
         let mode = libc::SIGRTMIN() + 8;
         let minimized = libc::SIGRTMIN() + 9;
         let caffeine = libc::SIGRTMIN() + 10;
-        for (sig, other) in [(mode, minimized), (minimized, mode), (caffeine, minimized)] {
+        let logo = libc::SIGRTMIN() + 11;
+        for (sig, other) in [
+            (mode, minimized),
+            (minimized, mode),
+            (caffeine, minimized),
+            (logo, caffeine),
+        ] {
             let bit = 1u64 << (sig - 1);
             for invalid in [
                 "",
@@ -2034,6 +2069,33 @@ mod tests {
     }
 
     #[test]
+    fn pointer_settings_apply_on_persist_and_reload() -> Result<(), Box<dyn std::error::Error>> {
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        let path = temp_sock_path("pointer");
+        std::fs::write(&path, "[input]\n# keep pointer preferences\n")?;
+        state.core.config_path = path.clone();
+        for (key, value) in [
+            ("accel_speed", "-0.5"),
+            ("scroll_factor_touchpad", "2.5"),
+            ("natural_scroll", "true"),
+        ] {
+            state.execute_ipc_request(Request::SetConfig {
+                dotted_key: format!("input.{key}"),
+                toml_value: value.into(),
+                persist: true,
+            })?;
+        }
+        assert_eq!(state.core.config.input.accel_speed, -0.5);
+        assert_eq!(state.core.config.input.scroll_factor_touchpad, 2.5);
+        assert!(state.core.config.input.natural_scroll);
+        state.execute_ipc_request(Request::ReloadConfig)?;
+        assert_eq!(state.core.config.input.scroll_factor_touchpad, 2.5);
+        assert!(std::fs::read_to_string(&path)?.contains("# keep pointer preferences"));
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
     fn bad_config_does_not_partially_apply_persistent_controls()
     -> Result<(), Box<dyn std::error::Error>> {
         let (_events, _display, mut state) = State::new_headless_for_test()?;
@@ -2186,10 +2248,12 @@ mod tests {
         Ok((object, header & 0xffff, payload))
     }
 
-    fn desktop() -> Result<Desktop, Box<dyn std::error::Error>> {
+    fn unmapped_desktop(manager: Option<&[u8]>) -> Result<Desktop, Box<dyn std::error::Error>> {
         use slotmap::SlotMap;
-        use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
-        use soopr_core::{geometry::{LogicalRect, OutputScale}, layout::{ElementInfo, LayoutOp}};
+        use soopr_core::{
+            geometry::{LogicalRect, OutputScale},
+            layout::LayoutOp,
+        };
         use std::sync::Arc;
         let (_events, mut display, mut state) = State::new_headless_for_test()?;
         let output = SlotMap::<OutputId, ()>::with_key().insert(());
@@ -2206,8 +2270,8 @@ mod tests {
         send(&mut socket, 1, 1, &[2])?; // wl_display.get_registry
         display.dispatch_clients(&mut state)?;
         display.flush_clients()?;
-        let mut bound = 0;
-        while bound < 2 {
+        let mut bindings = Vec::new();
+        while bindings.len() < if manager.is_some() { 4 } else { 2 } {
             let (object, _, payload) = event(&mut socket)?;
             if object != 2 {
                 continue;
@@ -2219,6 +2283,8 @@ mod tests {
             let id = match interface {
                 b"wl_compositor\0" => 3,
                 b"xdg_wm_base\0" => 4,
+                interface if Some(interface) == manager => 8,
+                b"wp_single_pixel_buffer_manager_v1\0" if manager.is_some() => 9,
                 _ => continue,
             };
             let mut args = vec![name, len];
@@ -2231,32 +2297,19 @@ mod tests {
                 args.push(u32::from_ne_bytes(chunk));
             }
             args.extend([1, id]);
-            send(&mut socket, 2, 0, &args)?; // wl_registry.bind
-            bound += 1;
+            bindings.push((id, args));
         }
-        send(&mut socket, 3, 0, &[5])?; // wl_compositor.create_surface
-        send(&mut socket, 4, 2, &[6, 5])?; // xdg_wm_base.get_xdg_surface
-        send(&mut socket, 6, 1, &[7])?; // xdg_surface.get_toplevel
-        send(&mut socket, 5, 6, &[])?; // initial wl_surface.commit
+        bindings.sort_by_key(|(id, _)| *id);
+        for (id, args) in bindings {
+            send(&mut socket, 2, 0, &args)?;
+            if id == 4 {
+                send(&mut socket, 3, 0, &[5])?; // wl_compositor.create_surface
+                send(&mut socket, 4, 2, &[6, 5])?; // xdg_wm_base.get_xdg_surface
+                send(&mut socket, 6, 1, &[7])?; // xdg_surface.get_toplevel
+            }
+        }
         display.dispatch_clients(&mut state)?;
-        // Supply the mapped layout entry without allocating a client GPU buffer.
-        let (id, win) = state
-            .core
-            .windows
-            .iter_mut()
-            .next()
-            .ok_or("missing toplevel")?;
-        win.is_mapped = true;
-        win.decoration = Some(DecorationMode::ServerSide);
-        win.app_id = "kitty".into();
-        win.title = "Shell".into();
-        state.core.layout.apply(LayoutOp::InsertTiled {
-            window: id,
-            info: ElementInfo::default(),
-            target_ws: None,
-        });
-        state.sync_layout_and_focus();
-
+        let id = state.core.windows.keys().next().ok_or("missing toplevel")?;
         Ok(Desktop {
             _events,
             display,
@@ -2265,6 +2318,760 @@ mod tests {
             id,
             output,
         })
+    }
+
+    fn desktop() -> Result<Desktop, Box<dyn std::error::Error>> {
+        use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+        use soopr_core::layout::{ElementInfo, LayoutOp};
+        let mut desktop = unmapped_desktop(None)?;
+        send(&mut desktop.socket, 5, 6, &[])?;
+        let state = &mut desktop.state;
+        desktop.display.dispatch_clients(state)?;
+        // Supply the mapped layout entry without allocating a client GPU buffer.
+        let id = desktop.id;
+        let win = state.core.windows.get_mut(id).ok_or("missing toplevel")?;
+        win.is_mapped = true;
+        win.decoration = crate::shell::decorations::Decoration::Requested(Mode::ServerSide);
+        win.app_id = "kitty".into();
+        win.title = "Shell".into();
+        state.core.layout.apply(LayoutOp::InsertTiled {
+            window: id,
+            info: ElementInfo::default(),
+            target_ws: None,
+        });
+        state.sync_layout_and_focus();
+        Ok(desktop)
+    }
+
+    impl Desktop {
+        // Count actual protocol events through a wl_display.sync barrier,
+        // including any extra configures queued before an ack.
+        fn configures(&mut self) -> Result<(Vec<u32>, Vec<u32>), Box<dyn std::error::Error>> {
+            send(&mut self.socket, 1, 0, &[12])?;
+            self.display.dispatch_clients(&mut self.state)?;
+            self.display.flush_clients()?;
+            let (mut modes, mut serials) = (Vec::new(), Vec::new());
+            loop {
+                let (object, opcode, payload) = event(&mut self.socket)?;
+                match (object, opcode) {
+                    (10, 0) => modes.push(word(&mut payload.as_slice())?),
+                    (6, 0) => serials.push(word(&mut payload.as_slice())?),
+                    (12, 0) => return Ok((modes, serials)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decoration_wire_is_quiet_across_commits_and_only_changes_on_transitions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use soopr_core::layout::WindowPlacement::{Floating, Tiled};
+        for (app, legacy, dynamic) in [
+            ("org.inkscape.Inkscape", true, false),
+            ("org.kde.dolphin", false, false),
+            ("firefox", false, true),
+        ] {
+            let manager: &[u8] = if legacy {
+                b"org_kde_kwin_server_decoration_manager\0"
+            } else {
+                b"zxdg_decoration_manager_v1\0"
+            };
+            let mut desktop = unmapped_desktop(Some(manager))?;
+            let socket = &mut desktop.socket;
+            let mut bytes = app.as_bytes().to_vec();
+            let mut args = vec![bytes.len() as u32 + 1];
+            bytes.resize((bytes.len() + 1).next_multiple_of(4), 0);
+            args.extend(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes),
+            );
+            send(socket, 7, 3, &args)?; // set_app_id
+            if legacy {
+                send(socket, 8, 0, &[10, 5])?;
+            } else {
+                send(socket, 8, 1, &[10, 7])?;
+            }
+            send(socket, 9, 1, &[11, 0, 0, 0, u32::MAX])?;
+            send(socket, 5, 6, &[])?;
+            let (modes, serials) = desktop.configures()?;
+            assert_eq!(modes, [2], "{app}");
+            let [initial] = serials.as_slice() else {
+                return Err("expected one initial configure".into());
+            };
+            send(&mut desktop.socket, 6, 4, &[*initial])?;
+            send(&mut desktop.socket, 6, 3, &[26, 23, 640, 420])?;
+            send(&mut desktop.socket, 5, 1, &[11, 0, 0])?;
+            send(&mut desktop.socket, 5, 6, &[])?;
+            for (step, placement) in [Tiled, Floating, Tiled].into_iter().enumerate() {
+                if step > 0 {
+                    desktop.state.execute_ipc_dispatch(Action::ToggleFloating)?;
+                }
+                let (modes, serials) = desktop.configures()?;
+                if step > 0 {
+                    assert_eq!(serials.len(), 1);
+                }
+                if step > 0 && dynamic {
+                    assert_eq!(modes, [if placement == Floating { 1 } else { 2 }]);
+                } else {
+                    assert!(modes.is_empty());
+                }
+                if let Some(serial) = serials.last() {
+                    send(&mut desktop.socket, 6, 4, &[*serial])?;
+                }
+                let win = desktop
+                    .state
+                    .core
+                    .windows
+                    .get(desktop.id)
+                    .ok_or("lost toplevel")?;
+                assert!(win.is_mapped);
+                assert_eq!(
+                    desktop.state.core.layout.window_placement(&desktop.id),
+                    Some(placement)
+                );
+                assert_eq!(
+                    win.header_height(placement),
+                    if placement == Floating && !dynamic {
+                        28
+                    } else {
+                        0
+                    },
+                    "{app}"
+                );
+                let origin = desktop
+                    .state
+                    .toplevel_surface_origin(win.toplevel.wl_surface())
+                    .ok_or("unmapped")?;
+                assert_eq!(origin.x, win.render_rect.x.round() - 26.);
+                assert_eq!(
+                    origin.y,
+                    win.render_rect.y.round() + f64::from(win.header_height(placement)) - 23.
+                );
+                for i in 0..8 {
+                    if !legacy && i % 2 == 0 {
+                        send(&mut desktop.socket, 10, 2, &[])?; // unset_mode
+                    } else {
+                        send(&mut desktop.socket, 10, 1, &[if dynamic { 1 } else { 2 }])?;
+                    }
+                    send(&mut desktop.socket, 5, 6, &[])?;
+                    desktop.state.sync_layout_and_focus();
+                }
+                assert_eq!(
+                    desktop.configures()?,
+                    (vec![], vec![]),
+                    "{app} {placement:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decoration_requests_survive_layout_changes_and_destroy_restores_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use smithay::{
+            reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+            wayland::shell::xdg::decoration::XdgDecorationHandler,
+        };
+        use soopr_core::layout::WindowPlacement;
+
+        let Desktop { mut state, id, .. } = desktop()?;
+        let surface = state
+            .core
+            .windows
+            .get(id)
+            .ok_or("missing window")?
+            .toplevel
+            .clone();
+        let configured = || surface.with_pending_state(|s| s.decoration_mode);
+        let inset = |state: &State| {
+            state
+                .core
+                .windows
+                .get(id)
+                .map(|w| w.header_height(WindowPlacement::Floating))
+        };
+        state.request_mode(surface.clone(), Mode::ClientSide);
+        assert_eq!(configured(), Some(Mode::ServerSide));
+        state.execute_ipc_dispatch(Action::ToggleFloating)?;
+        assert_eq!(configured(), Some(Mode::ClientSide));
+        assert_eq!(inset(&state), Some(0));
+        state.request_mode(surface.clone(), Mode::ServerSide);
+        assert_eq!(configured(), Some(Mode::ServerSide));
+        assert_eq!(inset(&state), Some(crate::state::HEADER_HEIGHT));
+        state.decoration_destroyed(surface.clone());
+        assert_eq!(configured(), None);
+        assert_eq!(inset(&state), Some(crate::state::HEADER_HEIGHT));
+        Ok(())
+    }
+
+    #[test]
+    fn numlock_bypasses_binds_and_advertises_locked_mod2_to_focused_client()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use smithay::backend::input::{InputTime, KeyState, Keycode};
+        let Desktop {
+            mut state,
+            mut display,
+            mut socket,
+            ..
+        } = desktop()?;
+        state.core.keymap = soopr_config::parse_and_validate_str(
+            "[[bind]]\nmods=[]\nkey='code:69'\naction='toggle_floating'",
+            std::path::Path::new("input.toml"),
+        )?
+        .keymap;
+        send(&mut socket, 1, 1, &[8])?; // new registry
+        display.dispatch_clients(&mut state)?;
+        display.flush_clients()?;
+        loop {
+            let (object, _, payload) = event(&mut socket)?;
+            if object != 8 {
+                continue;
+            }
+            let mut fields = payload.as_slice();
+            let name = word(&mut fields)?;
+            let len = word(&mut fields)?;
+            if fields.get(..len as usize) == Some(b"wl_seat\0") {
+                send(
+                    &mut socket,
+                    8,
+                    0,
+                    &[
+                        name,
+                        len,
+                        u32::from_ne_bytes(*b"wl_s"),
+                        u32::from_ne_bytes(*b"eat\0"),
+                        1,
+                        9,
+                    ],
+                )?;
+                break;
+            }
+        }
+        send(&mut socket, 9, 1, &[10])?; // wl_seat.get_keyboard
+        display.dispatch_clients(&mut state)?;
+        state.initialize_numlock();
+        for _ in 0..2 {
+            for edge in [KeyState::Pressed, KeyState::Released] {
+                state.handle_key(Keycode::new(69 + 8), edge, InputTime::now(), true);
+            }
+        }
+        send(&mut socket, 1, 0, &[11])?; // wl_display.sync
+        display.dispatch_clients(&mut state)?;
+        display.flush_clients()?;
+        let mut keys = Vec::new();
+        let mut locks = Vec::new();
+        loop {
+            let (object, opcode, payload) = event(&mut socket)?;
+            if object == 11 {
+                break;
+            }
+            if object != 10 {
+                continue;
+            }
+            let mut fields = payload.as_slice();
+            match opcode {
+                3 => {
+                    // wl_keyboard.key
+                    let _ = (word(&mut fields)?, word(&mut fields)?);
+                    keys.push((word(&mut fields)?, word(&mut fields)?));
+                }
+                4 => {
+                    // wl_keyboard.modifiers
+                    let _ = (word(&mut fields)?, word(&mut fields)?, word(&mut fields)?);
+                    locks.push(word(&mut fields)? & 16 != 0);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(keys, [(69, 1), (69, 0), (69, 1), (69, 0)]);
+        locks.dedup();
+        assert!(locks.ends_with(&[true, false, true]), "{locks:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn dock_preview_activates_and_closes_only_the_selected_firefox_toplevel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::shell::dock;
+        use smithay::{
+            backend::input::{ButtonState, InputTime},
+            input::pointer::MotionEvent,
+            utils::SERIAL_COUNTER,
+        };
+        use soopr_config::schema::{DockConfig, LiquidLevel};
+        use soopr_core::{
+            geometry::LogicalRect,
+            layout::{ElementInfo, LayoutOp},
+        };
+        let Desktop {
+            mut state,
+            mut socket,
+            mut display,
+            id,
+            output,
+            ..
+        } = desktop()?;
+        state.core.windows.get_mut(id).ok_or("first")?.app_id = "firefox".into();
+        state.execute_ipc_dispatch(Action::Workspace { index: 2 })?;
+        let second_ws = state.core.active_workspace_id();
+        send(&mut socket, 3, 0, &[8])?;
+        send(&mut socket, 4, 2, &[9, 8])?;
+        send(&mut socket, 9, 1, &[10])?;
+        send(&mut socket, 8, 6, &[])?;
+        display.dispatch_clients(&mut state)?;
+        let second = state
+            .core
+            .windows
+            .keys()
+            .find(|&w| w != id)
+            .ok_or("second")?;
+        let win = state.core.windows.get_mut(second).ok_or("second")?;
+        win.is_mapped = true;
+        win.app_id = "firefox".into();
+        state.core.layout.apply(LayoutOp::InsertTiled {
+            window: second,
+            info: ElementInfo::default(),
+            target_ws: second_ws,
+        });
+        state.sync_layout_and_focus();
+        state.minimize_window(second)?;
+        state.execute_ipc_dispatch(Action::Workspace { index: 1 })?;
+        assert_eq!(state.core.focused_window, Some(id));
+        let cfg = DockConfig {
+            pinned_apps: vec!["firefox".into()],
+            search_pill: false,
+            ..Default::default()
+        };
+        let tick = |state: &mut State, ms, pointer| {
+            let core = &mut state.core;
+            core.dock.output = Some(output);
+            core.dock.update_running(
+                dock::Scene {
+                    area: LogicalRect::new(0., 0., 1000., 720.),
+                    cfg: &cfg,
+                    mode: soopr_ipc::WorkspaceMode::Floating,
+                    level: LiquidLevel::Off,
+                    pointer,
+                    now: Duration::from_millis(ms),
+                    animate: false,
+                },
+                dock::targets(&core.windows, &core.minimized, core.focused_window),
+                std::iter::empty(),
+                core.layout.output_working_area(output),
+            );
+        };
+        let click = |state: &mut State, location: (f64, f64)| {
+            state.core.pointer.clone().motion(
+                state,
+                None,
+                &MotionEvent {
+                    location: location.into(),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: InputTime::now(),
+                },
+            );
+            for edge in [ButtonState::Pressed, ButtonState::Released] {
+                state.handle_pointer_button(output, 0x110, edge, InputTime::now());
+            }
+        };
+        for (ms, close) in [(0, false), (500, false), (1000, true)] {
+            tick(&mut state, ms, (500., 300.));
+            tick(&mut state, ms + 1, (500., 676.));
+            tick(&mut state, ms + 221, (500., 676.));
+            let popup = state.core.dock.preview.popup.as_ref().ok_or("no preview")?;
+            let [first, other] = popup.cards.as_slice() else {
+                return Err("expected two Firefox cards".into());
+            };
+            assert_eq!((first.id, other.id), (id, second));
+            let pos = if close {
+                other.close().center()
+            } else {
+                other.image().center()
+            };
+            tick(&mut state, ms + 230, pos);
+            click(&mut state, pos);
+            assert!(state.core.dock.preview.popup.is_none());
+            assert!(!state.core.minimized.contains_key(&second));
+            if !close {
+                assert_eq!(state.core.layout.window_workspace(&second), second_ws);
+                assert_eq!(state.core.active_workspace_id(), second_ws);
+                assert_eq!(state.core.focused_window, Some(second));
+                state.execute_ipc_dispatch(Action::Workspace { index: 1 })?;
+            } else {
+                assert_eq!(state.core.focused_window, Some(id));
+            }
+        }
+        // A wl_display.sync barrier also catches a close sent to the sibling.
+        send(&mut socket, 1, 0, &[11])?;
+        display.dispatch_clients(&mut state)?;
+        display.flush_clients()?;
+        let mut closed = Vec::new();
+        loop {
+            match event(&mut socket)? {
+                (11, 0, _) => break,
+                (object @ (7 | 10), 1, _) => closed.push(object),
+                _ => {}
+            }
+        }
+        assert_eq!(closed, [10]);
+        Ok(())
+    }
+
+    #[test]
+    fn files_pointer_clicks_keep_focus_and_restore_exact_geometry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::state::{HeaderAction, header_buttons};
+        use smithay::{
+            backend::input::{ButtonState, InputTime},
+            input::pointer::MotionEvent,
+            utils::SERIAL_COUNTER,
+        };
+        use soopr_core::{
+            geometry::{LogicalRect, OutputScale},
+            layout::{LayoutOp, WindowPlacement},
+        };
+        for scale in [1., 1.2, 1.25, 1.5] {
+            let Desktop {
+                mut state,
+                mut display,
+                mut socket,
+                id,
+                output,
+                ..
+            } = desktop()?;
+            // Late xdg_toplevel.set_app_id after the initial configure.
+            send(
+                &mut socket,
+                7,
+                3,
+                &[
+                    12,
+                    u32::from_ne_bytes(*b"soop"),
+                    u32::from_ne_bytes(*b"r-fi"),
+                    u32::from_ne_bytes(*b"les\0"),
+                ],
+            )?;
+            display.dispatch_clients(&mut state)?;
+            let win = state.core.windows.get_mut(id).ok_or("window")?;
+            assert_eq!(win.app_id, "soopr-files");
+            win.decoration = crate::shell::decorations::Decoration::ClientFrame;
+            assert_eq!(win.header_height(WindowPlacement::Tiled), 0);
+            assert_eq!(win.header_height(WindowPlacement::Floating), 28);
+            state.core.layout.apply(LayoutOp::UpdateOutput {
+                id: output,
+                logical_rect: LogicalRect::new(0., 0., 1000., 720.),
+                scale: OutputScale::new(scale),
+            });
+            state
+                .core
+                .layout
+                .apply(LayoutOp::UpdateOutputExclusiveZone {
+                    id: output,
+                    non_exclusive_rect: Some(LogicalRect::new(0., 48., 1000., 672.)),
+                });
+            state.execute_ipc_dispatch(Action::ToggleFloating)?;
+            let before = state.core.windows.get(id).ok_or("float")?.render_rect;
+            let click = |state: &mut State, action, ms| -> Result<(), String> {
+                let rect = state.core.windows.get(id).ok_or("frame")?.render_rect;
+                let x = header_buttons(rect.width)
+                    .into_iter()
+                    .find(|(a, _)| *a == action)
+                    .map_or(80., |(_, x)| x);
+                let quantize = |v: f64| (v * scale).round() / scale;
+                state.core.pointer.clone().motion(
+                    state,
+                    None,
+                    &MotionEvent {
+                        location: (quantize(rect.x + x), quantize(rect.y + 14.)).into(),
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: InputTime::from_millis(ms),
+                    },
+                );
+                for edge in [ButtonState::Pressed, ButtonState::Released] {
+                    state.handle_pointer_button(output, 0x110, edge, InputTime::from_millis(ms));
+                }
+                assert!(!state.core.pointer.is_grabbed());
+                Ok(())
+            };
+            for (ms, maximized) in [(100, false), (250, true), (750, true), (950, false)] {
+                click(&mut state, HeaderAction::Drag, ms)?;
+                let win = state.core.windows.get(id).ok_or("frame")?;
+                assert_eq!(win.is_maximized, maximized);
+                assert_eq!(state.core.focused_window, Some(id));
+                assert!(win.render_rect.y >= 48.);
+                if !maximized {
+                    assert_eq!(win.render_rect, before);
+                }
+            }
+            click(&mut state, HeaderAction::ToggleMaximize, 1500)?;
+            assert!(
+                state
+                    .core
+                    .windows
+                    .get(id)
+                    .is_some_and(|win| win.is_maximized)
+            );
+            click(&mut state, HeaderAction::ToggleMaximize, 1600)?;
+            assert_eq!(
+                state.core.windows.get(id).ok_or("restored")?.render_rect,
+                before
+            );
+            use crate::shell::dock::{App, Hit, Target};
+            click(&mut state, HeaderAction::Minimize, 1800)?;
+            assert!(state.core.minimized.contains_key(&id));
+            state.dock_click(
+                output,
+                0x110,
+                Hit::App(App {
+                    name: "soopr-files".into(),
+                    pinned: true,
+                    window: Some(Target {
+                        id,
+                        minimized: true,
+                        focused: false,
+                        sticky: false,
+                        top: false,
+                    }),
+                }),
+            );
+            assert!(!state.core.minimized.contains_key(&id));
+            assert_eq!(state.core.focused_window, Some(id));
+            assert_eq!(
+                state.core.layout.window_placement(&id),
+                Some(WindowPlacement::Floating)
+            );
+            assert_eq!(
+                state
+                    .core
+                    .windows
+                    .get(id)
+                    .ok_or("dock restore")?
+                    .render_rect,
+                before
+            );
+            click(&mut state, HeaderAction::Close, 2000)?;
+            display.flush_clients()?;
+            while !matches!(event(&mut socket)?, (7, 1, _)) {}
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn search_panel_hit_testing_uses_the_configured_rectangle_without_an_inset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use soopr_core::layout::WindowPlacement;
+        let Desktop {
+            mut state,
+            id,
+            output,
+            ..
+        } = desktop()?;
+        state.execute_ipc_dispatch(Action::ToggleFloating)?;
+        let win = state
+            .core
+            .windows
+            .get_mut(id)
+            .ok_or("missing search panel")?;
+        win.app_id = "soopr-spotlight".into();
+        win.tier = soopr_config::schema::WindowTier::Popup;
+        assert_eq!(win.header_height(WindowPlacement::Floating), 0);
+        state.sync_layout_and_focus();
+        let rect = state
+            .core
+            .windows
+            .get(id)
+            .ok_or("missing panel")?
+            .render_rect;
+        let mut visible = state.core.layout.visible_windows_for_output(output);
+        let tiers =
+            crate::workspace::prepare_scene(&state.core.layout, &state.core.windows, &mut visible);
+        assert_eq!(tiers.popups.first().map(|p| p.render_rect), Some(rect));
+        Ok(())
+    }
+
+    #[test]
+    fn pickers_stay_local_and_all_close_actions_deliver_xdg_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::shell::dock::{Action as DockAction, App, Target};
+        for (app, action) in ["soopr-wallpaper-picker", "soopr-files-picker"]
+            .into_iter()
+            .flat_map(|app| ["keyboard", "header", "dock"].map(|action| (app, action)))
+        {
+            let Desktop {
+                mut state,
+                id,
+                mut display,
+                mut socket,
+                ..
+            } = desktop()?;
+            state
+                .core
+                .windows
+                .get_mut(id)
+                .ok_or("missing picker")?
+                .app_id = app.into();
+            state.sync_layout_and_focus();
+            let origin = state.core.layout.window_workspace(&id);
+            assert_eq!(
+                state.core.layout.window_placement(&id),
+                Some(soopr_core::layout::WindowPlacement::Floating)
+            );
+            assert!(state.toggle_window_flag_for(id, true).is_err());
+            state.execute_ipc_dispatch(Action::Workspace { index: 2 })?;
+            assert_eq!(state.core.layout.window_workspace(&id), origin);
+            assert_ne!(state.core.focused_window, Some(id));
+            state.execute_ipc_dispatch(Action::Workspace { index: 1 })?;
+            match action {
+                "keyboard" => state.execute_bind_action(soopr_config::BindAction::CloseActive),
+                "header" => state.activate_header_button(id, crate::state::HeaderAction::Close),
+                _ => {
+                    state.minimize_window(id)?;
+                    state.dock_action(
+                        &App {
+                            name: app.into(),
+                            pinned: false,
+                            window: Some(Target {
+                                id,
+                                minimized: true,
+                                focused: false,
+                                sticky: false,
+                                top: false,
+                            }),
+                        },
+                        DockAction::Close,
+                    )?;
+                }
+            }
+            display.flush_clients()?;
+            while !matches!(event(&mut socket)?, (7, 1, _)) {}
+            assert!(!state.core.windows.contains_key(id));
+            assert!(!state.core.minimized.contains_key(&id));
+            assert!(state.core.layout.window_workspace(&id).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn monitor_attaches_at_rail_start_and_dismisses_on_switch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use soopr_config::schema::{WindowAnchor, WindowTier};
+        use soopr_core::{geometry::LogicalRect, layout::LayoutOp};
+        for app in ["soopr-monitor", "soopr-sysmon"] {
+            let Desktop {
+                mut state,
+                id,
+                output,
+                mut display,
+                mut socket,
+                ..
+            } = desktop()?;
+            std::sync::Arc::make_mut(&mut state.core.config)
+                .appearance
+                .bar_position = soopr_config::BarPosition::Left;
+            state
+                .core
+                .layout
+                .apply(LayoutOp::UpdateOutputExclusiveZone {
+                    id: output,
+                    non_exclusive_rect: Some(LogicalRect::new(44., 36., 956., 648.)),
+                });
+            let win = state.core.windows.get_mut(id).ok_or("monitor")?;
+            win.app_id = app.into();
+            win.tier = WindowTier::Popup;
+            win.top_anchor = Some((WindowAnchor::TopLeft, 900.));
+            win.trigger_y = 700.;
+            state.sync_layout_and_focus();
+            let win = state.core.windows.get(id).ok_or("monitor")?;
+            let rect = win.render_rect;
+            assert_eq!((rect.x, rect.y), (44., 36.));
+            let bar = LogicalRect::new(8., 10., 36., 700.);
+            for motion in [
+                crate::state::BarMotion::Open,
+                crate::state::BarMotion::Retract,
+            ] {
+                let start = win.entrance(motion, bar, rect).ok_or("missing motion")?;
+                assert_eq!((start.x, start.y), (44., 36.));
+            }
+            let origin = state.core.layout.window_workspace(&id);
+            state.execute_ipc_dispatch(Action::Workspace { index: 2 })?;
+            assert_eq!(state.core.layout.window_workspace(&id), origin);
+            display.flush_clients()?;
+            while !matches!(event(&mut socket)?, (7, 1, _)) {}
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settings_maximizes_and_restores_in_both_workspace_modes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use soopr_core::layout::WindowPlacement;
+        use soopr_ipc::WorkspaceMode;
+        let Desktop { mut state, id, .. } = desktop()?;
+        state.core.windows.get_mut(id).ok_or("settings")?.app_id = "soopr-settings".into();
+        let ws = state.core.layout.window_workspace(&id).ok_or("workspace")?;
+        for (mode, placement) in [
+            (WorkspaceMode::Tiling, WindowPlacement::Tiled),
+            (WorkspaceMode::Floating, WindowPlacement::Floating),
+        ] {
+            state.set_workspace_mode(ws, Some(mode));
+            assert_eq!(state.core.layout.window_placement(&id), Some(placement));
+            assert!(state.set_floating_maximized(id, true));
+            assert!(state.core.windows.get(id).is_some_and(|w| w.is_maximized));
+            assert!(state.set_floating_maximized(id, false));
+            assert_eq!(state.core.layout.window_placement(&id), Some(placement));
+            state.execute_bind_action(soopr_config::BindAction::ToggleFullscreen);
+            assert!(matches!(
+                state.core.layout.window_placement(&id),
+                Some(WindowPlacement::Fullscreen { .. })
+            ));
+            state.execute_bind_action(soopr_config::BindAction::ToggleFullscreen);
+            assert_eq!(state.core.layout.window_placement(&id), Some(placement));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_apps_stay_on_their_workspace_until_explicitly_pinned()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use soopr_config::schema::WindowTier;
+        for app in ["soopr-settings", "soopy", "soopr-files", "org.soopr.files"] {
+            let Desktop {
+                mut state,
+                id,
+                output,
+                ..
+            } = desktop()?;
+            let win = state.core.windows.get_mut(id).ok_or("missing app")?;
+            win.app_id = app.into();
+            // Even a pre-3.4A popup rule must not implicitly pin this app.
+            win.tier = WindowTier::Popup;
+            state.sync_layout_and_focus();
+            let origin = state.core.layout.window_workspace(&id);
+            state.execute_ipc_dispatch(Action::Workspace { index: 2 })?;
+            assert_eq!(state.core.layout.window_workspace(&id), origin);
+            assert!(
+                state
+                    .core
+                    .layout
+                    .visible_windows_for_output(output)
+                    .is_empty()
+            );
+            state.execute_ipc_dispatch(Action::Workspace { index: 1 })?;
+            state.execute_ipc_dispatch(Action::ToggleSticky)?;
+            state.execute_ipc_dispatch(Action::Workspace { index: 2 })?;
+            let info = state
+                .build_single_ipc_window(id)
+                .ok_or("missing pinned app")?;
+            assert!(info.sticky);
+            assert_eq!(info.workspace.as_deref(), Some("2"));
+        }
+        Ok(())
     }
 
     #[test]
@@ -2605,6 +3412,7 @@ mod tests {
                 .ok_or("missing restored window")?;
             assert!(!restored.is_maximized);
             assert_eq!(restored.render_rect, before);
+            assert_eq!(state.core.focused_window, Some(id));
             if workspace_float {
                 state.activate_header_button(id, HeaderAction::ToggleMaximize);
                 state.execute_ipc_dispatch(Action::ToggleWorkspaceMode)?;

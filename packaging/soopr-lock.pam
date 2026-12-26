@@ -1,0 +1,4 @@
+#%PAM-1.0
+# python-pam checks the account after authenticating the password.
+auth       include      system-auth
+account    include      system-auth

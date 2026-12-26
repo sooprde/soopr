@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+import sys
+from soopr_panel import claim
+
+if sys.argv[1:] != ["swaync"]:
+    sys.exit("Usage: soopr-panel swaync")
+with claim("swaync"):
+    pass

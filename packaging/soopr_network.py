@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 WIFI_TYPES = ("802-11-wireless", "wifi")
@@ -145,7 +146,6 @@ def parse_active_connections(text, ap_profiles=None):
                 info["hotspot_ssid"] = ap_map.get(name) or name
             elif not info["wifi_conn"]:
                 info["wifi_conn"] = name
-                info["wifi_ssid"] = name
                 info["wifi_dev"] = dev
     return info
 
@@ -181,6 +181,9 @@ def parse_bt_show(text):
     return {"available": found_controller, "powered": powered, "discovering": discovering}
 
 
+BT_ADDRESS = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+
+
 def parse_bt_devices(text):
     devices = []
     seen = set()
@@ -192,7 +195,7 @@ def parse_bt_devices(text):
         if len(parts) < 2:
             continue
         mac = parts[1].strip()
-        if len(mac) != 17 or mac.count(":") != 5 or mac in seen:
+        if not BT_ADDRESS.fullmatch(mac) or mac in seen:
             continue
         seen.add(mac)
         name = parts[2].strip() if len(parts) > 2 and parts[2].strip() else mac
@@ -206,6 +209,8 @@ def parse_bt_info(text):
         s = line.strip()
         if s.startswith("Connected:"):
             info["connected"] = s.split(":", 1)[1].strip().lower() == "yes"
+        elif re.fullmatch(r"Icon: [a-z0-9-]+", s):
+            info["icon"] = s.split()[1]
         elif s.startswith("Paired:"):
             info["paired"] = s.split(":", 1)[1].strip().lower() == "yes"
         elif s.startswith("Trusted:"):
@@ -219,7 +224,7 @@ def parse_bt_info(text):
 
 def empty_snapshot():
     return dict(nm_available=False, wifi_backend=None, wifi_enabled=False,
-                wifi_dev=None, wifi_ssid=None, wifi_conn=None, saved_wifi=set(),
+                wifi_dev=None, wifi_connected=False, wifi_ssid=None, wifi_conn=None, saved_wifi=set(),
                 wifi_hint="", hotspot_active=False, hotspot_conn=None, hotspot_ssid=None,
                 hotspot_psk="", ap_profiles={}, hotspot_hint="Start NetworkManager and install nmcli to share Wi-Fi.",
                 bt_available=False, bt_powered=False, bt_connected=[])
@@ -235,6 +240,8 @@ def read_sysfs(path):
 def wireless_link(root):
     """Read-only fallback, including renamed interfaces and radio blocks."""
     for dev in (root / "net").glob("*"):
+        if dev.name == "ap0":
+            continue
         if (dev / "wireless").exists() or (dev / "phy80211").exists() or dev.name.startswith("wl"):
             if read_sysfs(dev / "carrier") == "1" or read_sysfs(dev / "operstate") == "up":
                 return dev.name
@@ -290,11 +297,25 @@ def query_iwd(snap, runner):
             snap.update(wifi_backend="iwd", wifi_dev=off[1])
         return
     dev, state = station
-    _, output, _ = runner(["iwctl", "station", dev, "show"], timeout=3)
-    name = re.search(r"(?m)^\s*Connected network[ \t]+(.+)$", strip_ansi(output))
-    ssid = name[1].strip() if name else None
     snap.update(wifi_backend="iwd", wifi_enabled=True, wifi_dev=dev,
-                wifi_ssid=ssid or ("Connected" if state == "connected" else None))
+                wifi_connected=state == "connected")
+
+
+def link_ssid(dev, runner, which):
+    for argv, pattern in (
+        (["iwctl", "station", dev, "show"], r"^[ \t]*Connected network[ \t]+(.+)$"),
+        (["iw", "dev", dev, "link"], r"^[ \t]*SSID:[ \t]+(.+)$"),
+    ):
+        if which(argv[0]):
+            rc, out, _ = runner(argv, timeout=3)
+            match = re.search(pattern, strip_ansi(out), re.M)
+            if rc == 0 and match and match[1].strip():
+                return match[1].strip()
+    return None
+
+
+def wifi_detail(snap):
+    return snap["wifi_ssid"] or ("Connected" if snap.get("wifi_connected") else "")
 
 
 def query_nm(snap, runner, inspect_hotspot):
@@ -310,7 +331,7 @@ def query_nm(snap, runner, inspect_hotspot):
     snap.update(nm_available=True, wifi_backend="nmcli", hotspot_hint="")
     _, devices, _ = runner(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device", "status"], timeout=3)
     adapters = [row for row in map(split_nmcli_terse, devices.splitlines())
-                if len(row) >= 3 and row[1] == "wifi" and row[2] != "unmanaged"]
+                if len(row) >= 3 and row[0] != "ap0" and row[1] == "wifi" and row[2] != "unmanaged"]
     adapter = next((row for row in adapters if row[2].startswith("connected")), next(iter(adapters), None))
     if devices.strip() and not adapter:
         snap["hotspot_hint"] = "Connect a Wi-Fi adapter managed by NetworkManager."
@@ -330,15 +351,21 @@ def query_nm(snap, runner, inspect_hotspot):
     names = dict.fromkeys(row[0] for row in map(split_nmcli_terse, profiles.splitlines())
                           if len(row) >= 2 and row[1] in WIFI_TYPES)
     snap["saved_wifi"] = set(names)
+    profile_ssids = {}
     # Avoid walking every saved profile during a Wi-Fi scan or Bluetooth poll.
-    for name in (dict.fromkeys((*active_names, *names)) if inspect_hotspot else active_names):
+    for name in active_names:
         _, details, _ = runner(["nmcli", "-t", "-f", "802-11-wireless.mode,802-11-wireless.ssid",
                                 "connection", "show", name], timeout=2)
         fields = dict(row for row in map(split_nmcli_terse, details.splitlines()) if len(row) == 2)
         if fields.get("802-11-wireless.mode") == "ap":
             snap["ap_profiles"][name] = fields.get("802-11-wireless.ssid") or name
             snap["saved_wifi"].discard(name)
+        else:
+            profile_ssids[name] = fields.get("802-11-wireless.ssid")
     snap.update(parse_active_connections(active, snap["ap_profiles"]))
+    snap["wifi_ssid"] = profile_ssids.get(snap["wifi_conn"])
+    snap["wifi_connected"] = not snap["hotspot_active"] and bool(
+        snap["wifi_conn"] or (adapter and adapter[2].startswith("connected")))
     if adapter and not snap["wifi_dev"]:
         snap["wifi_dev"] = adapter[0]
     if not snap["hotspot_active"] and (radio is not False or snap["wifi_conn"]):
@@ -348,8 +375,8 @@ def query_nm(snap, runner, inspect_hotspot):
                 snap.update(wifi_ssid=net["ssid"], wifi_dev=net["device"] or snap["wifi_dev"])
                 break
     snap["wifi_enabled"] = bool(radio or snap["wifi_ssid"] or snap["hotspot_active"]
-                                or (adapter and adapter[2].startswith("connected")))
-    target = snap["hotspot_conn"] or next(iter(snap["ap_profiles"]), None)
+                                or snap["wifi_connected"])
+    target = snap["hotspot_conn"]
     if inspect_hotspot and target:
         rc, password, _ = runner(["nmcli", "-s", "-g", "802-11-wireless-security.psk",
                                   "connection", "show", target], timeout=2)
@@ -368,7 +395,11 @@ def query_connectivity_snapshot(runner=run_cmd, which=shutil.which, *,
         query_iwd(snap, runner)
     if not snap["wifi_ssid"] and not snap["hotspot_active"]:
         link = wireless_link(sysfs)
-        if which("sooprctl"):
+        if link:
+            snap.update(wifi_dev=link, wifi_enabled=True, wifi_connected=True)
+        if snap["wifi_dev"] and snap["wifi_enabled"]:
+            snap["wifi_ssid"] = link_ssid(snap["wifi_dev"], runner, which)
+        if not snap["wifi_ssid"] and which("sooprctl"):
             # Use Waybar's D-Bus reading when nmcli cannot see the active profile.
             code, out, _ = runner(["sooprctl", "network", "--json"], timeout=3)
             try:
@@ -376,14 +407,18 @@ def query_connectivity_snapshot(runner=run_cmd, which=shutil.which, *,
             except ValueError:
                 reading = {}
             if isinstance(reading, dict) and reading.get("state") == "wifi":
-                snap.update(wifi_enabled=True, wifi_ssid=reading.get("name") or "Connected")
-        if link:
-            snap.update(wifi_dev=link, wifi_enabled=True,
-                        wifi_ssid=snap["wifi_ssid"] or f"Connected · {link}")
-        elif not snap["wifi_ssid"] and (block := radio_block(sysfs)):
+                name = reading.get("name")
+                snap.update(wifi_enabled=True, wifi_connected=True)
+                # sooprctl can return the interface itself for a carrier-only link.
+                if name and name != snap["wifi_dev"] and name != "Connected" and not name.startswith("Connected · "):
+                    snap["wifi_ssid"] = name
+        if not snap["wifi_connected"] and not snap["wifi_ssid"] and (block := radio_block(sysfs)):
             snap.update(wifi_enabled=False, wifi_hint=block, hotspot_hint=block)
+    if snap["wifi_ssid"]:
+        snap.update(wifi_enabled=True, wifi_connected=True)
     if not snap["wifi_backend"] and not snap["wifi_hint"]:
         snap["wifi_hint"] = "Start NetworkManager or iwd and check access to the system bus."
+    hotspot_status(snap)
     if which("bluetoothctl"):
         cb, bt_out, _ = runner(["bluetoothctl", "show"], timeout=3)
         bt = parse_bt_show(bt_out) if cb == 0 else {"available": False, "powered": False}
@@ -420,16 +455,20 @@ def scan_networks(state, rescan, runner=run_cmd):
                     break
                 time.sleep(.2)
         code, out, err = runner([*station, "get-networks", "rssi-dbms"], timeout=5)
-        nets = parse_iwd_networks(out, dev, state["wifi_ssid"])
+        nets = parse_iwd_networks(out, dev)
     else:
-        code, out, err = runner([*NM_LIST, "yes" if rescan else "auto"], timeout=10)
+        code, out, err = runner([*NM_LIST, "yes" if rescan else "no"], timeout=10)
         if code and rescan:
             code, out, err = runner([*NM_LIST, "no"], timeout=5)
         nets = parse_wifi_list(out)
     error = (err.strip() or "Wi-Fi scan failed. Check radio permissions.") if code else ""
     if state["wifi_ssid"] and not any(net["in_use"] for net in nets):
-        nets.insert(0, dict(ssid=state["wifi_ssid"], in_use=True, device=state["wifi_dev"],
-                            bars=0, secured=False))
+        for index, net in enumerate(nets):
+            if net["ssid"] == state["wifi_ssid"]:
+                net["in_use"] = True
+                net["device"] = state.get("wifi_dev") or net["device"]
+                nets.insert(0, nets.pop(index))
+                break
     return nets, error
 
 
@@ -449,3 +488,138 @@ def set_wifi_power(state, enabled, runner=run_cmd):
     if state.get("wifi_backend") == "iwd":
         return runner(["iwctl", "device", state["wifi_dev"], "set-property", "Powered", target])
     return runner(["nmcli", "radio", "wifi", target])
+
+
+def bluetooth_devices(scan=False, runner=run_cmd):
+    error = ""
+    if scan:
+        code, out, err = runner(["bluetoothctl", "--timeout", "6", "scan", "on"], timeout=8)
+        if code:
+            error = err or out or "Bluetooth scan failed"
+    code, paired, _ = runner(["bluetoothctl", "devices", "Paired"], timeout=3)
+    if code or "Invalid" in paired:
+        _, paired, _ = runner(["bluetoothctl", "paired-devices"], timeout=3)
+    known = dict(parse_bt_devices(paired))
+    code, devices, err = runner(["bluetoothctl", "devices"], timeout=3)
+    if code:
+        error = err or devices or "Could not list devices"
+    items = []
+    for mac, name in (known | dict(parse_bt_devices(devices))).items():
+        _, details, _ = runner(["bluetoothctl", "info", mac], timeout=2)
+        meta = parse_bt_info(details)
+        items.append(dict(mac=mac, name=meta["name"] or name, icon=meta.get("icon", "bluetooth"),
+                          connected=meta["connected"], paired=meta["paired"] or mac in known))
+    items.sort(key=lambda d: (not d["connected"], not d["paired"], d["name"].casefold()))
+    return items, error.strip()
+
+
+def bluetooth_action(action, mac, runner=run_cmd):
+    if action not in ("pair", "connect", "disconnect", "remove") or not BT_ADDRESS.fullmatch(mac):
+        return 1, "", "Invalid Bluetooth action"
+    if action == "pair":
+        result = runner(["bluetoothctl", "--timeout", "15", "pair", mac], timeout=17)
+        if result[0]:
+            return result
+        result = runner(["bluetoothctl", "trust", mac], timeout=4)
+        if result[0]:
+            return result
+        action = "connect"
+    return runner(["bluetoothctl", action, mac], timeout=12)
+
+
+HOTSPOT = Path("/run/soopr-hotspot")
+HELPER = "/usr/lib/soopr/soopr-hotspot-helper"
+SESSION = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "soopr-hotspot.json"
+
+
+def lease_count(text, now):
+    return len({row[1] for row in map(str.split, text.splitlines())
+                if len(row) >= 3 and row[0].isdigit() and (row[0] == "0" or int(row[0]) > now)})
+
+
+def hotspot_status(snap):
+    try:
+        state = json.loads((HOTSPOT / "state").read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(state, dict) or not state.get("ssid"):
+        return
+    if not state.get("ready") or not all(name in state and Path(f"/proc/{state[name][0]}").exists()
+                                         for name in ("hostapd", "dnsmasq")):
+        detail = "Hotspot interrupted. Stop to clean up."
+    else:
+        try:
+            count = lease_count((HOTSPOT / "leases").read_text(errors="replace"), time.time())
+            clients = f"{count} client{'s' if count != 1 else ''}"
+        except OSError:
+            clients = "Lease count unavailable"
+        title = ("Sharing active Wi-Fi (concurrent AP)" if state["upstream"] == state["station"]
+                 and snap["wifi_connected"] else "Concurrent AP")
+        detail = (f"{title} · {state['ssid']} · {state['band']} ch {state['channel']}"
+                  f" · {clients}")
+    session = read_session()
+    key = session.get("password", "") if session.get("ssid") == state["ssid"] else ""
+    snap.update(hotspot_active=True, hotspot_conn=None, hotspot_concurrent=True, hotspot_hint="",
+                hotspot_ssid=state["ssid"], hotspot_detail=detail, hotspot_psk=key)
+
+
+def read_session():
+    try:
+        data = json.loads(SESSION.read_text())
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def save_session(**session):
+    # Never expose the key in the helper's command line or public state.
+    with tempfile.NamedTemporaryFile(dir=SESSION.parent, mode="w", delete=False) as out:
+        json.dump(session, out)
+    os.replace(out.name, SESSION)
+
+
+def toggle_hotspot(state, ssid, password, *, single=False, runner=run_cmd):
+    dev = state["wifi_dev"]
+    try:
+        if state["hotspot_active"] and state["hotspot_conn"]:
+            result = runner(["nmcli", "connection", "down", "id", state["hotspot_conn"]], timeout=12)
+            if not result[0]:
+                session = read_session()
+                if session.get("fallback") == state["hotspot_ssid"]:
+                    SESSION.unlink(missing_ok=True)
+                    if session.get("resume"):
+                        return runner(["nmcli", "connection", "up", "id", session["resume"]], timeout=20)
+            return result
+        stopping = state["hotspot_active"]
+        if not stopping:
+            if not dev:
+                return 1, "", "No Wi-Fi adapter found"
+            if not state["wifi_enabled"]:
+                result = runner(["nmcli", "radio", "wifi", "on"], timeout=4)
+                if result[0]:
+                    return 1, result[1], result[2]
+            if single:
+                # Only offered by the UI after a specific negative capability probe.
+                # NM switches profiles itself and generates a fresh key.
+                save_session(fallback=ssid, resume=state["wifi_conn"])
+                result = runner(["nmcli", "device", "wifi", "hotspot", "ifname", dev,
+                                 "band", "bg", "channel", "6", "ssid", ssid], timeout=20)
+                if result[0]:
+                    SESSION.unlink(missing_ok=True)
+                    if state["wifi_conn"]:
+                        runner(["nmcli", "connection", "up", "id", state["wifi_conn"]], timeout=20)
+                return result
+        payload = "" if stopping else json.dumps(dict(dev=dev, ssid=ssid, password=password))
+        proc = subprocess.run(["/usr/bin/pkexec", "--disable-internal-agent", HELPER,
+                               "stop" if stopping else "start"], input=payload,
+                              capture_output=True, text=True, errors="replace", timeout=90)
+        if proc.returncode == 0:
+            if stopping:
+                SESSION.unlink(missing_ok=True)
+            else:
+                save_session(ssid=ssid, password=password)
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 1, "", "Hotspot authorization or startup timed out."
+    except OSError as exc:
+        return 1, "", str(exc)

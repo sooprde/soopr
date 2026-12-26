@@ -1,8 +1,6 @@
 """Patch 3.2B integration checks. Network, package and service changes are simulated."""
 import json
-import os
 from pathlib import Path
-import pty
 import runpy
 import subprocess
 import tempfile
@@ -51,7 +49,7 @@ class SettingsTest(unittest.TestCase):
         for css in (ui.BASE, (TEMPLATES / "gtk4.css.j2").read_text()):
             track = css.split("switch:not(:checked) {")[1].split("}")[0]
             self.assertIn("background: alpha(@window_fg_color", track)
-            self.assertIn("border: 1px solid @soopr_panel_border", track)
+            self.assertIn("border: none", track)
         errors = []
         provider = Gtk.CssProvider()
         provider.connect("parsing-error", lambda *args: errors.append(str(args[-1])))
@@ -171,7 +169,6 @@ class InstallerTest(unittest.TestCase):
         self.functions = 'source "$HOME/helpers"\n'
         helpers.write_text(INSTALL.read_text().split("\ndetect_hardware\n", 1)[0] + """
 USE_TUI=1
-BIN_DIR=/mock/bin
 run_as_target_user() { "$@"; }
 """)
         self.mock("sudo", 'exec "$@"')
@@ -260,6 +257,28 @@ esac""")
         self.assertNotIn("disable", self.log.read_text())
         self.assertEqual(sum(line.startswith("systemctl enable") for line in self.log.read_text().splitlines()), 1)
 
+    def test_nm_owns_wlan0_and_only_repairs_unconfigured_dns(self):
+        self.mock("systemctl", "exit 0")
+        self.mock("NetworkManager", 'echo "wifi.backend=wpa_supplicant"')
+        self.mock("nmcli", 'echo "wlan0:wifi:connected"')
+        self.mock("iwctl", 'echo "wlan0 connected no"')
+        self.shell("setup_networkmanager")
+        self.assertIn("disable --now iwd.service", self.log.read_text())
+        source = self.root / "nm-dns"
+        source.write_text("nameserver 192.0.2.1\n")
+        resolv = self.root / "resolv.conf"
+        setup = 'setup_network_dns "" "$HOME/resolv.conf" "$HOME/nm-dns"'
+        self.shell(setup)
+        self.assertEqual(resolv.resolve(), source)
+        resolv.unlink()
+        resolv.write_text("nameserver 192.0.2.2\n")
+        self.shell(setup)
+        self.assertEqual(resolv.read_text(), "nameserver 192.0.2.2\n")
+        self.mock("systemctl", '[[ $1 == enable ]]')
+        resolv.write_text("nameserver 127.0.0.53\n")
+        self.shell(setup)
+        self.assertIn("enable --now systemd-resolved.service", self.log.read_text())
+
     def test_kitty_preserves_user_preferences(self):
         kitty = self.root / ".config/kitty/kitty.conf"
         zsh = self.root / ".zshrc"
@@ -274,24 +293,3 @@ esac""")
         self.assertFalse(snippet.exists())
         self.assertEqual(kitty.read_text(), "shell /bin/zsh\n")
         self.assertEqual(zsh.read_text(), "existing")
-
-    def test_tty_launch_guard(self):
-        launch = 'run_as_target_user() { echo "$1" >> "$LOG"; }; launch_from_tty'
-        self.shell(launch, "y\n")
-        self.assertFalse(self.log.exists())
-        for guard in ("DRY_RUN=1", "NON_INTERACTIVE=1", "DISPLAY=:0", "WAYLAND_DISPLAY=wayland-0",
-                      "DESTDIR=/stage", "USE_TUI=0", ""):
-            with self.subTest(guard=guard):
-                master, slave = pty.openpty()
-                try:
-                    os.write(master, b"\n")
-                    subprocess.run(["bash", "-c", self.functions + guard + "\n" + launch], env=self.env,
-                                   stdin=slave, stdout=slave, stderr=slave, timeout=4, check=True)
-                    if guard:
-                        self.assertFalse(self.log.exists())
-                    else:
-                        self.assertIn(b"Launch soopr now? [Y/n]", os.read(master, 4096))
-                        self.assertEqual(self.log.read_text(), "/mock/bin/start-soopr\n")
-                finally:
-                    os.close(master)
-                    os.close(slave)

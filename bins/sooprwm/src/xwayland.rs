@@ -643,7 +643,8 @@ mod tests {
             &format!(
                 "printf '%s\\n' \"$@\" > '{out}'\n\
                  if [ -e \"/proc/self/fd/$3\" ]; then echo fd-open >> '{out}'; fi\n\
-                 echo \"wl=$WAYLAND_DISPLAY\" >> '{out}'",
+                 echo \"wl=$WAYLAND_DISPLAY\" >> '{out}'\n\
+                 while [ ! -f '{out}.done' ]; do sleep 0.01; done",
                 out = out.display()
             ),
         )?;
@@ -663,6 +664,8 @@ mod tests {
         // A second activation while running must not spawn again.
         assert_eq!(sup.on_ready(0), PostAction::Disable);
         assert_eq!(sup.spawn_count(), 1);
+        // Keep the fixture alive across both activations even on a busy builder.
+        fs::write(out.with_extension("txt.done"), b"").map_err(|e| e.to_string())?;
         assert!(wait_for_exit(&mut sup), "fake satellite should exit");
 
         let recorded = fs::read_to_string(&out).map_err(|e| e.to_string())?;

@@ -28,7 +28,7 @@ use smithay::{
                     render_elements_from_surface_tree,
                 },
                 texture::TextureRenderElement,
-                utils::RescaleRenderElement,
+                utils::{CropRenderElement, RescaleRenderElement},
             },
             gles::GlesRenderer,
             utils::CommitCounter,
@@ -76,8 +76,8 @@ use crate::{
     protocols::{
         compositor::resolve_surface_blur_region,
         layer::{
-            TrackedLayerSurface, render_element_from_fast_shm_layer,
-            surface_has_standard_or_fast_buffer,
+            TrackedLayerSurface, main_layer_surface_logical_rect, panel_namespace,
+            render_element_from_fast_shm_layer, surface_has_standard_or_fast_buffer,
         },
         session::{FAIL_CLOSED_LOCK_BACKDROP, surface_has_committed_buffer},
     },
@@ -107,7 +107,11 @@ smithay::backend::renderer::element::render_elements! {
     Surface = WaylandSurfaceRenderElement<R>,
     RescaledSurface = RescaleRenderElement<WaylandSurfaceRenderElement<R>>,
     Clipped = ClippedSurfaceElement<R>,
+    Framed = CropRenderElement<ClippedSurfaceElement<R>>,
+    Cropped = CropRenderElement<ClippedInner<R>>,
+    Header = native::HeaderElement<R>,
     Closing = ClosingSnapshotElement,
+    CroppedClosing = CropRenderElement<ClosingSnapshotElement>,
     Border = BorderElement,
     Shadow = ShadowElement,
     XrayBlur = XrayBlurElement,
@@ -124,6 +128,10 @@ impl<R: Renderer> std::fmt::Debug for SooprRenderElement<R> {
             Self::Surface(el) => f.debug_tuple("Surface").field(el).finish(),
             Self::RescaledSurface(el) => f.debug_tuple("RescaledSurface").field(el).finish(),
             Self::Clipped(el) => f.debug_tuple("Clipped").field(el).finish(),
+            Self::Framed(el) => f.debug_tuple("Framed").field(el).finish(),
+            Self::Cropped(el) => f.debug_tuple("Cropped").field(el).finish(),
+            Self::Header(el) => f.debug_tuple("Header").field(el).finish(),
+            Self::CroppedClosing(el) => f.debug_tuple("CroppedClosing").field(el).finish(),
             Self::Closing(el) => f.debug_tuple("Closing").field(el).finish(),
             Self::Border(el) => f.debug_tuple("Border").field(el).finish(),
             Self::Shadow(el) => f.debug_tuple("Shadow").field(el).finish(),
@@ -399,6 +407,7 @@ impl<E> ElementSink<E> for SmallVecElementSink<'_, E> {
 #[derive(Debug, PartialEq)]
 struct HeaderStyle {
     width: i32,
+    controls_width: f64,
     scale: f64,
     radius: f64,
     hover: Option<HeaderAction>,
@@ -410,20 +419,13 @@ struct HeaderStyle {
 pub struct HeaderBuffer {
     style: HeaderStyle,
     title: String,
-    buffer: MemoryRenderBuffer,
+    buffer: native::Sprite,
 }
 
 impl HeaderBuffer {
     fn new(style: HeaderStyle, title: &str) -> Option<Self> {
         let (pixels, size) = header_paint::draw(&style, title)?;
-        let buffer = MemoryRenderBuffer::from_slice(
-            &pixels,
-            Fourcc::Argb8888,
-            size,
-            1,
-            Transform::Normal,
-            None,
-        );
+        let buffer = native::Sprite::new(&pixels, size);
         Some(Self {
             style,
             title: title.to_owned(),
@@ -579,7 +581,7 @@ mod header_paint {
             cairo_rectangle(cr, 0., h - 1., w, 1.);
             cairo_fill(cr);
 
-            let buttons = header_buttons(w);
+            let buttons = header_buttons(style.controls_width);
             let [(.., left), ..] = buttons;
             let margin = (r * 0.65).max(11.);
             if left > margin + 28. {
@@ -609,7 +611,14 @@ mod header_paint {
                     cairo_set_source_rgba(cr, fr, fg, fb, if hover { 0.28 } else { 0.11 });
                 }
                 cairo_move_to(cr, x, y);
-                cairo_arc(cr, x, y, (w / 6.).min(9.5), 0., TAU);
+                cairo_arc(
+                    cr,
+                    x,
+                    y,
+                    crate::state::header_button_radius(style.controls_width),
+                    0.,
+                    TAU,
+                );
                 cairo_fill(cr);
                 let [r, g, b] = if close { [1.; 3] } else { style.surface.ink };
                 cairo_set_source_rgba(cr, r, g, b, 0.96);
@@ -727,6 +736,10 @@ impl PreviewVisual {
 }
 
 struct SceneRenderCtx {
+    // Scene construction is front to back. Defer the common capture until
+    // all Waybar, island and attached popup tints have been emitted.
+    bar_blur: std::cell::RefCell<Option<LiveBlurElement>>,
+    bar_mode: BlurMode,
     desktop_alpha: f32,
     output_id: OutputId,
     bar_open: Duration,
@@ -760,6 +773,36 @@ struct SceneRenderCtx {
 }
 
 impl SceneRenderCtx {
+    // Smithay snaps layer location and size separately. Rounding their
+    // logical sum instead can overlap or skip a row at fractional scales.
+    fn bar_bottom(&self) -> f64 {
+        snapped_bar_bottom(self.bar_rect, self.output_loc.y, self.frac_scale)
+    }
+
+    fn bar_attachment(&self) -> ([f32; 4], bool) {
+        (
+            self.surface.bar_pixel(),
+            self.bar_rect.height > self.bar_rect.width,
+        )
+    }
+
+    fn bar_right(&self) -> f64 {
+        crate::shell::osd::snapped_edge(
+            self.bar_rect.x,
+            self.bar_rect.width,
+            self.output_loc.x,
+            self.frac_scale,
+        )
+    }
+
+    fn snap_attachment(&self, rect: &mut LogicalRect) {
+        if self.bar_rect.height > self.bar_rect.width {
+            rect.x = self.bar_right();
+        } else {
+            rect.y = self.bar_bottom();
+        }
+    }
+
     // Report every sampled pixel to Smithay, including the filter footprint.
     fn capture_bounds(&self, rect: Rectangle<i32, Physical>) -> Rectangle<i32, Physical> {
         let radius = compute_blur_expand_radius_phys(
@@ -844,29 +887,27 @@ where
         let bt = collect_level(WlrLayer::Bottom);
         let bg = collect_level(WlrLayer::Background);
         let zone = map.non_exclusive_zone();
-        let loc = output_handle.current_location().to_f64();
+        drop(map);
+        // A mapped layer wins during panel reloads. Read the main surface
+        // only, so opening a tooltip cannot move the island.
         let bar = tp
             .iter()
-            .find(|(layer, _)| layer.namespace() == "waybar")
-            .and_then(|(layer, _)| map.layer_geometry(layer))
-            .filter(|g| g.size.w > 0 && g.size.h > 0)
-            .map(|g| {
-                LogicalRect::new(
-                    loc.x + f64::from(g.loc.x),
-                    loc.y + f64::from(g.loc.y),
-                    f64::from(g.size.w),
-                    f64::from(g.size.h),
-                )
+            .chain(&ov)
+            .chain(&bt)
+            .filter(|(layer, _)| {
+                panel_namespace(layer.namespace()) == "waybar"
+                    && layer.alive()
+                    && surface_has_standard_or_fast_buffer(layer.wl_surface())
             })
+            .map(|(layer, _)| main_layer_surface_logical_rect(&output_handle, layer))
+            .find(|r| r.width > 0. && r.height > 0.)
             .unwrap_or_else(|| {
-                LogicalRect::new(
-                    loc.x + f64::from(zone.loc.x),
-                    loc.y,
-                    f64::from(zone.size.w),
-                    f64::from(zone.loc.y.max(0)),
+                reserved_bar(
+                    output_handle.current_location(),
+                    zone,
+                    core.config.appearance.bar_position,
                 )
             });
-        drop(map);
         (ov, tp, bt, bg, bar)
     };
 
@@ -901,6 +942,10 @@ where
         .focused_output
         .or_else(|| core.layout.monitors.keys().next().copied())
         == Some(output_id);
+    if !shell_active && core.dock.output == Some(output_id) {
+        core.dock = Default::default();
+        core.native.clear_preview();
+    }
     let shell_mode = core.active_workspace_id().map_or_else(
         || core.default_workspace_mode(),
         |ws| core.workspace_mode(ws),
@@ -925,7 +970,34 @@ where
         ));
     }
 
-    // 1. Frontmost: Hardware cursor element (`Kind::Cursor` -> KMS hardware cursor plane).
+    // Keep pointer input in logical space. Only the sprite changes size.
+    let mut visual_scale = 1.;
+    let mut base = 24;
+    if include_cursor
+        && pointer_on_this_output
+        && !session_is_locked
+        && !matches!(core.cursor_status, CursorImageStatus::Hidden)
+        && core.shake.needs_redraw(now)
+    {
+        base = if let CursorImageStatus::Surface(surface) = &core.cursor_status {
+            // A client can supply a different nominal size from XCURSOR_SIZE.
+            let size = smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0)).size;
+            size.w.max(size.h).max(1) as u32
+        } else {
+            cursor_size(core.config.theme.cursor_size).clamp(1, 128)
+        };
+        visual_scale =
+            core.shake
+                .cursor_visual_scale(now, base, core.config.input.shake_cursor_max_size);
+        any_anim_active |= base < core.config.input.shake_cursor_max_size;
+    }
+    let enlarged = visual_scale > 1.;
+    let kind = if enlarged {
+        let _ = renderer.upscale_filter(smithay::backend::renderer::TextureFilter::Linear);
+        Kind::Unspecified
+    } else {
+        Kind::Cursor
+    };
     if include_cursor {
         match &core.cursor_status {
             CursorImageStatus::Surface(cursor_surf) => {
@@ -938,29 +1010,51 @@ where
                         .unwrap_or_default()
                 });
                 let cursor_phys: Point<i32, Physical> =
-                    (pointer_loc - hotspot.to_f64() - output_loc).to_physical_precise_round(scale);
-                let cursor_elems: Vec<SooprRenderElement<R>> = render_elements_from_surface_tree(
-                    renderer,
-                    cursor_surf,
-                    cursor_phys,
-                    scale,
-                    1.0,
-                    Kind::Cursor,
-                );
-                sink.extend(cursor_elems);
+                    (pointer_loc - output_loc - hotspot.to_f64().upscale(visual_scale))
+                        .to_physical_precise_round(scale);
+                let cursor_elems: Vec<WaylandSurfaceRenderElement<R>> =
+                    render_elements_from_surface_tree(
+                        renderer,
+                        cursor_surf,
+                        cursor_phys,
+                        scale,
+                        1.0,
+                        kind,
+                    );
+                for el in cursor_elems {
+                    if enlarged {
+                        sink.push(SooprRenderElement::RescaledSurface(
+                            RescaleRenderElement::from_element(el, cursor_phys, visual_scale),
+                        ));
+                    } else {
+                        sink.push(SooprRenderElement::Surface(el));
+                    }
+                }
             }
-            CursorImageStatus::Named(_) if pointer_on_this_output => {
-                if let Some(cursor_buf) = named_cursor_buffer {
+            CursorImageStatus::Named(icon) if pointer_on_this_output => {
+                let large =
+                    enlarged.then(|| core.capture.cursors.large(*icon, core.active_theme.is_dark));
+                if let Some(cursor_buf) = large.as_ref().or(named_cursor_buffer) {
+                    let (size, hotspot) = if enlarged {
+                        cursor_geometry(
+                            cursor_buf.source_size,
+                            cursor_buf.source_hotspot,
+                            (visual_scale * f64::from(base)).round() as u32,
+                            frac_scale,
+                        )
+                    } else {
+                        (cursor_buf.logical_size, cursor_buf.hotspot)
+                    };
                     let cursor_phys: Point<i32, Physical> =
                         (pointer_loc - output_loc).to_physical_precise_round(scale);
                     if let Ok(mem_elem) = MemoryRenderBufferRenderElement::from_buffer(
                         renderer,
-                        (cursor_phys - cursor_buf.hotspot).to_f64(),
+                        (cursor_phys - hotspot).to_f64(),
                         &cursor_buf.buffer,
                         Some(1.0),
                         Some(Rectangle::from_size(cursor_buf.source_size.to_f64())),
-                        Some(cursor_buf.logical_size),
-                        Kind::Cursor,
+                        Some(size),
+                        kind,
                     ) {
                         sink.push(SooprRenderElement::from(mem_elem));
                     }
@@ -1102,6 +1196,12 @@ where
     let xray_commit = out_rt.blur_state.xray_commit;
 
     let mut ctx = SceneRenderCtx {
+        bar_blur: Default::default(),
+        bar_mode: core
+            .rules
+            .evaluate_layer("waybar")
+            .blur
+            .unwrap_or(BlurMode::Live),
         desktop_alpha: 1.,
         output_id,
         bar_rect,
@@ -1201,11 +1301,12 @@ where
     // Elements are emitted front to back. A launcher is output-local and
     // outlives a workspace switch for the duration of its closing snapshot.
     let mut coverage = 0_f32;
-    if let Some(index) = overlay_layers.iter().position(|(layer, _)| {
+    let launcher_index = overlay_layers.iter().position(|(layer, _)| {
         layer.namespace() == "soopr-launcher"
             && layer.alive()
             && surface_has_standard_or_fast_buffer(layer.wl_surface())
-    }) {
+    });
+    if let Some(index) = launcher_index {
         let (layer, origin) = overlay_layers.remove(index);
         let surface = layer.wl_surface();
         for (popup, loc) in PopupManager::popups_for_surface(surface)
@@ -1233,6 +1334,7 @@ where
             BarStyle {
                 is_layer: true,
                 launcher: true,
+                center: None,
                 blur: BlurMode::Live,
                 radius: 0.,
                 ignore_alpha: 0.,
@@ -1264,8 +1366,8 @@ where
     ctx.desktop_alpha = 1. - coverage.clamp(0., 1.);
 
     if shell_active && let Some(monitor) = core.layout.monitors.get(&output_id) {
-        use crate::shell::dock::{self, Target};
-        let area = monitor.logical_rect;
+        use crate::shell::dock;
+        let area = monitor.non_exclusive_rect.unwrap_or(monitor.logical_rect);
         let level = core.performance.liquid_level(&core.config);
         let cfg = &core.config.dock;
         if core.dock.output != Some(output_id) || !tiers.overlays.is_empty() || !cfg.active() {
@@ -1275,26 +1377,7 @@ where
             core.dock.output = Some(output_id);
         }
         if core.dock.output.is_some() && !core.dock.dormant(cfg, shell_mode, area, pointer_loc.y) {
-            let apps = dock::apps(
-                cfg,
-                core.windows.iter().filter_map(|(id, w)| {
-                    let minimized = core.minimized.contains_key(&id);
-                    (w.is_mapped
-                        && !w.is_overlay()
-                        && w.app_id != "soopr-minimized-dock"
-                        && (minimized || w.parent.is_none()))
-                    .then_some((
-                        w.app_id.as_str(),
-                        Target {
-                            id,
-                            focused: core.focused_window == Some(id),
-                            minimized,
-                            sticky: w.sticky,
-                            top: w.always_on_top,
-                        },
-                    ))
-                }),
-            );
+            let targets = dock::targets(&core.windows, &core.minimized, core.focused_window);
             let pointer =
                 if coverage > 0. || core.pointer.is_grabbed() || core.keyboard.is_grabbed() {
                     (f64::NEG_INFINITY, f64::NEG_INFINITY)
@@ -1310,15 +1393,35 @@ where
                 pointer,
                 now,
             };
-            any_anim_active |= core.dock.update(
+            let previews = launcher_index.is_none()
+                && coverage == 0.
+                && !core.pointer.is_grabbed()
+                && !core.keyboard.is_grabbed()
+                && !overlay_layers.iter().chain(&top_layers).any(|(layer, _)| {
+                    (crate::protocols::xdg::is_search_panel(layer.namespace())
+                        || layer.namespace() == "soopr-launcher")
+                        && layer.alive()
+                        && surface_has_standard_or_fast_buffer(layer.wl_surface())
+                })
+                && !tiers.workspace.iter().chain(tiers.popups).any(|item| {
+                    (item.is_focused
+                        && matches!(item.placement, WindowPlacement::Fullscreen { .. }))
+                        || core
+                            .windows
+                            .get(item.window)
+                            .is_some_and(|win| crate::protocols::xdg::is_search_panel(&win.app_id))
+                });
+            any_anim_active |= core.dock.update_running(
                 scene,
-                apps,
+                targets,
                 tiers
                     .workspace
                     .iter()
                     .chain(tiers.popups)
                     .map(|w| w.render_rect),
+                previews.then(|| core.layout.output_working_area(output_id).unwrap_or(area)),
             );
+            core.dock.preview.arm(&core.loop_handle, output_id, now);
             if let Some(frame) = &core.dock.frame {
                 core.icons.sync(&frame.icons, &core.loop_handle);
             }
@@ -1330,10 +1433,15 @@ where
             .as_ref()
             .filter(|_| !for_capture)
             .and_then(|p| {
-                p.sample(now).map(|(progress, moving)| {
-                    any_anim_active |= moving;
-                    (&p.message, progress)
-                })
+                let output = LogicalRect::new(
+                    ctx.output_loc.x,
+                    ctx.output_loc.y,
+                    f64::from(ctx.output_phys_geo.size.w) / ctx.frac_scale,
+                    f64::from(ctx.output_phys_geo.size.h) / ctx.frac_scale,
+                );
+                let frame = p.frame(now, ctx.bar_rect, output, ctx.frac_scale);
+                any_anim_active |= frame.needs_redraw;
+                frame.island.map(|island| (&p.message, island))
             });
         let before = sink.len();
         core.native.draw(
@@ -1341,6 +1449,13 @@ where
             native::Content {
                 surface: ctx.surface,
                 frame: core.dock.frame.as_ref(),
+                preview: native::PreviewContent {
+                    state: &core.dock.preview,
+                    windows: &core.windows,
+                    layout: &core.layout,
+                    minimized: &core.minimized,
+                    workspace: active_special_ws.unwrap_or(monitor.active_workspace),
+                },
                 icons: &core.icons,
                 pill,
             },
@@ -1517,6 +1632,10 @@ where
                 &ctx,
                 sink,
             );
+        }
+
+        if let Some(backdrop) = ctx.bar_blur.take() {
+            sink.push(SooprRenderElement::from(backdrop));
         }
 
         // A regular fullscreen window also covers scratchpad windows and their dim backdrop.
@@ -1757,6 +1876,45 @@ fn glass_bounds(
     )
 }
 
+/// Split the frame once in physical pixels. GTK shadow offsets are in
+/// surface coordinates and must scale with the client, never with the SSD.
+struct FrameGeometry {
+    header: Rectangle<i32, Physical>,
+    content: Rectangle<i32, Physical>,
+    surface: Point<i32, Physical>,
+}
+
+fn frame_geometry(
+    rect: LogicalRect,
+    height: i32,
+    offset: Point<i32, Logical>,
+    resize: (f64, f64),
+    scale: Scale<f64>,
+) -> FrameGeometry {
+    let frame = glass_bounds(rect, 0., scale).0;
+    let h = (((rect.y + f64::from(height)) * scale.y).round() as i32)
+        .saturating_sub(frame.loc.y)
+        .clamp(0, frame.size.h.max(0));
+    let header = Rectangle::new(frame.loc, (frame.size.w, h).into());
+    let content = Rectangle::new(
+        (frame.loc.x, frame.loc.y + h).into(),
+        (frame.size.w, frame.size.h - h).into(),
+    );
+    let margin = offset
+        .to_f64()
+        .upscale(resize)
+        .to_physical_precise_round::<_, i32>(scale);
+    let surface = Point::from((
+        content.loc.x.saturating_sub(margin.x),
+        content.loc.y.saturating_sub(margin.y),
+    ));
+    FrameGeometry {
+        header,
+        content,
+        surface,
+    }
+}
+
 fn surface_mask<R: GlesRenderBackend>(
     renderer: &R,
     root: &WaylandSurfaceRenderElement<R>,
@@ -1773,29 +1931,82 @@ fn surface_mask<R: GlesRenderBackend>(
         src: root.src(),
         dst,
         transform: root.transform(),
+        attachment: None,
         ignore_alpha,
     })
+}
+
+fn reserved_bar(
+    origin: Point<i32, Logical>,
+    zone: Rectangle<i32, Logical>,
+    side: soopr_config::BarPosition,
+) -> LogicalRect {
+    let loc = origin.to_f64();
+    let zone = zone.to_f64();
+    match side {
+        soopr_config::BarPosition::Top => {
+            LogicalRect::new(loc.x + zone.loc.x, loc.y, zone.size.w, zone.loc.y.max(0.))
+        }
+        soopr_config::BarPosition::Left => {
+            LogicalRect::new(loc.x, loc.y + zone.loc.y, zone.loc.x.max(0.), zone.size.h)
+        }
+    }
+}
+
+fn snapped_bar_bottom(bar: LogicalRect, output_y: f64, scale: f64) -> f64 {
+    crate::shell::osd::snapped_edge(bar.y, bar.height, output_y, scale)
+}
+
+fn flush_with_bar(bar: LogicalRect, rect: LogicalRect) -> bool {
+    if bar.height > bar.width {
+        return bar.width > 0.
+            && rect.width > 0.
+            && rect.height > 0.
+            && (rect.x - bar.x - bar.width).abs() < 0.5
+            && rect.y < bar.y + bar.height
+            && rect.y + rect.height > bar.y;
+    }
+    bar.height > 0.
+        && rect.width > 0.
+        && rect.height > 0.
+        && (rect.y - bar.y - bar.height).abs() < 0.5
+        && rect.x >= bar.x
+        && rect.x + rect.width <= bar.x + bar.width
+}
+
+// GTK does not advertise a tooltip role. Match by direct Waybar parent
+// and visible XDG geometry, independent of the input region and CSD padding.
+fn waybar_tooltip(namespace: &str, direct: bool, bar: LogicalRect, rect: LogicalRect) -> bool {
+    panel_namespace(namespace) == "waybar" && direct && flush_with_bar(bar, rect)
 }
 
 /// PopupManager enumerates the whole popup tree under a root. GTK input regions
 /// describe hit testing only and may be empty, full, or unset.
 fn bar_style(rules: &RuleEngine, namespace: &str, is_layer: bool) -> Option<BarStyle> {
+    let namespace = panel_namespace(namespace);
     let fallback = match (namespace, is_layer) {
         ("waybar", false) => 12.,
-        ("swaync-control-center", true) => 0.,
+        ("swaync-control-center", true) => 18.,
         _ => return None,
     };
     let rule = rules.evaluate_layer(namespace);
     Some(BarStyle {
         launcher: false,
+        center: None,
         is_layer,
         blur: rule.blur.unwrap_or(BlurMode::Live),
-        radius: rule.geometry_corner_radius.unwrap_or(fallback).max(0.),
+        // Older stock configs set a zero radius for the click catcher.
+        radius: rule
+            .geometry_corner_radius
+            .filter(|r| !is_layer || *r > 0.)
+            .unwrap_or(fallback)
+            .max(0.),
         ignore_alpha: rule.ignore_alpha.unwrap_or(0.02),
     })
 }
 
 struct BarStyle {
+    center: Option<crate::protocols::layer::ControlCenter>,
     launcher: bool,
     is_layer: bool,
     blur: BlurMode,
@@ -1816,18 +2027,25 @@ where
     R: GlesRenderBackend,
     R::TextureId: Texture + Clone + Send + 'static,
 {
-    // Use the committed buffer extent, including GTK's transparent margins.
+    // The visible tooltip can be inset within a transparent GTK buffer.
     let size = smithay::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
         state.surface_size()
     })??;
     if size.w <= 0 || size.h <= 0 {
         return None;
     }
+    let geo = if style.is_layer {
+        style.center.and_then(|center| center.panel(size))
+    } else {
+        window_geometry_rect(surface)
+    }
+    .filter(|g| g.size.w > 0 && g.size.h > 0)
+    .unwrap_or_else(|| Rectangle::from_size(size));
     let target = LogicalRect::new(
-        origin.x + ctx.output_loc.x,
-        origin.y + ctx.output_loc.y,
-        f64::from(size.w),
-        f64::from(size.h),
+        origin.x + ctx.output_loc.x + f64::from(geo.loc.x),
+        origin.y + ctx.output_loc.y + f64::from(geo.loc.y),
+        f64::from(geo.size.w),
+        f64::from(geo.size.h),
     );
     let visual = visuals.entry(surface.id()).or_insert_with(|| BarSurface {
         target,
@@ -1863,7 +2081,7 @@ where
     });
     visual.output = ctx.output_id;
     visual.target = target;
-    let (rect, opacity) = if style.launcher {
+    let (mut rect, opacity) = if style.launcher {
         (
             target,
             crate::state::launcher_opacity(&mut visual.opened, ctx.now, ctx.bar_open),
@@ -1884,8 +2102,15 @@ where
     }
 
     let scale = (rect.width / target.width, rect.height / target.height);
-    let pos: Point<i32, Physical> =
-        (Point::from((rect.x, rect.y)) - ctx.output_loc).to_physical_precise_round(ctx.scale);
+    let attached = !style.launcher && flush_with_bar(ctx.bar_rect, target);
+    if attached {
+        ctx.snap_attachment(&mut rect);
+    }
+    let pos: Point<i32, Physical> = (Point::from((
+        rect.x - f64::from(geo.loc.x) * scale.0,
+        rect.y - f64::from(geo.loc.y) * scale.1,
+    )) - ctx.output_loc)
+        .to_physical_precise_round(ctx.scale);
     let elems: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
         renderer,
         surface,
@@ -1900,16 +2125,32 @@ where
         return Some((active, 0.));
     };
     let bounds = RescaleRenderElement::from_element(root, pos, scale).geometry(ctx.scale);
-    let attached = !style.launcher
-        && ctx.bar_rect.height > 0.
-        && (rect.y - ctx.bar_rect.y - ctx.bar_rect.height).abs() < 0.5;
-    let radius = if attached { 0. } else { style.radius };
+    let visible = if geo == Rectangle::from_size(size) {
+        bounds
+    } else {
+        glass_bounds(
+            LogicalRect::new(
+                rect.x - ctx.output_loc.x,
+                rect.y - ctx.output_loc.y,
+                rect.width,
+                rect.height,
+            ),
+            0.,
+            ctx.scale,
+        )
+        .0
+    };
+    let radius = if attached && !style.is_layer {
+        0.
+    } else {
+        style.radius
+    };
     if attached {
         visual
             .effects
             .fillets
             .get_or_insert_with(Default::default)
-            .draw(renderer, rect, alpha, ctx, out);
+            .draw(renderer, visible, alpha, ctx, out);
     } else {
         visual.effects.fillets = None;
     }
@@ -1923,7 +2164,7 @@ where
             renderer,
             root,
             (target.width, target.height),
-            (0, 0).into(),
+            geo.loc,
             radius,
         )
         .map(|snapshot| (rect, opacity, ctx.ctx_id.clone(), snapshot))
@@ -1933,7 +2174,7 @@ where
     let commit = root.current_commit();
     for el in elems {
         if el.id() == &id
-            && radius > 0.
+            && (attached || radius > 0.)
             && let Some(sh) = &ctx.shaders
         {
             let view = el.view();
@@ -1943,25 +2184,43 @@ where
                 (f64::from(buf.w), f64::from(buf.h)),
                 view.src,
                 (f64::from(view.dst.w), f64::from(view.dst.h)),
-                (0., 0.),
+                (f64::from(geo.loc.x), f64::from(geo.loc.y)),
                 (0., 0.),
                 scale,
                 el.transform(),
                 radius,
                 ctx.frac_scale,
+                attached.then(|| ctx.bar_attachment()),
             );
             let inner = if active {
                 ClippedInner::RescaledSurface(RescaleRenderElement::from_element(el, pos, scale))
             } else {
                 ClippedInner::Surface(el)
             };
-            out.push(SooprRenderElement::from(ClippedSurfaceElement::new(
+            let clipped = ClippedSurfaceElement::new(
                 inner,
                 sh.clipped_surface.clone(),
                 uniforms,
                 radius * scale.0.min(scale.1),
-                LogicalRect::new(0., 0., rect.width, rect.height),
-            )));
+                LogicalRect::new(
+                    f64::from(geo.loc.x) * scale.0,
+                    f64::from(geo.loc.y) * scale.1,
+                    rect.width,
+                    rect.height,
+                ),
+            );
+            if !attached {
+                out.push(SooprRenderElement::from(clipped));
+            } else if let Some(crop) = CropRenderElement::from_element(clipped, ctx.scale, visible)
+            {
+                out.push(SooprRenderElement::from(crop));
+            }
+        } else if attached {
+            let inner =
+                ClippedInner::RescaledSurface(RescaleRenderElement::from_element(el, pos, scale));
+            if let Some(crop) = CropRenderElement::from_element(inner, ctx.scale, visible) {
+                out.push(SooprRenderElement::from(crop));
+            }
         } else if active {
             out.push(SooprRenderElement::from(
                 RescaleRenderElement::from_element(el, pos, scale),
@@ -1971,8 +2230,8 @@ where
         }
     }
     if style.launcher && ctx.blur_cfg.enabled {
-        // The grid is transparent between icons. Its alpha must never mask
-        // the wallpaper blur, including at the four corners of the output.
+        // The GTK buffer already contains the scrim. Blur the entire output
+        // behind it, including the corners, without another tint or mask.
         push_full_box_blur(
             style.blur,
             &mut visual.effects.blur_ids,
@@ -1984,11 +2243,11 @@ where
             out,
         );
     } else if let Some(info) = visual.effects.mask.clone() {
-        let mask = MaskInput::WithSurface(info, commit);
+        let mask = MaskInput::surface((info, commit), attached);
         push_full_box_blur(
             style.blur,
             &mut visual.effects.blur_ids,
-            bounds,
+            visible,
             blur::layer_radius_phys(radius * scale.0.min(scale.1), ctx.frac_scale, bounds.size),
             alpha,
             mask,
@@ -2047,10 +2306,20 @@ fn push_layer_list_elements<R>(
                 layer_loc.x + f64::from(popup_rel_loc.x - popup_geo.loc.x),
                 layer_loc.y + f64::from(popup_rel_loc.y - popup_geo.loc.y),
             ));
-            if matches!(popup, smithay::desktop::PopupKind::Xdg(_))
+            let visible = LogicalRect::new(
+                ctx.output_loc.x + layer_loc.x + f64::from(popup_rel_loc.x),
+                ctx.output_loc.y + layer_loc.y + f64::from(popup_rel_loc.y),
+                f64::from(popup_geo.size.w),
+                f64::from(popup_geo.size.h),
+            );
+            if let smithay::desktop::PopupKind::Xdg(xdg) = &popup
+                && waybar_tooltip(
+                    layer.namespace(),
+                    xdg.get_parent_surface().as_ref() == Some(layer.wl_surface()),
+                    ctx.bar_rect,
+                    visible,
+                )
                 && let Some(style) = bar_style(rules, layer.namespace(), false)
-                && smithay::desktop::find_popup_root_surface(&popup)
-                    .is_ok_and(|root| &root == layer.wl_surface())
                 && let Some((active, _)) = push_bar_surface(
                     renderer,
                     popup.wl_surface(),
@@ -2085,7 +2354,11 @@ fn push_layer_list_elements<R>(
         {
             continue;
         }
-        let layer_loc = local_loc.to_f64();
+        let mut layer_loc = local_loc.to_f64();
+        if layer.namespace() == "swaync-control-center" && ctx.bar_rect.height > ctx.bar_rect.width
+        {
+            layer_loc.x = ctx.bar_rect.x + ctx.bar_rect.width - ctx.output_loc.x;
+        }
         let layer_phys: Point<i32, Physical> = layer_loc.to_physical_precise_round(ctx.scale);
         if let Some(style) = bar_style(rules, layer.namespace(), true)
             && let Some((active, _)) = push_bar_surface(
@@ -2093,7 +2366,12 @@ fn push_layer_list_elements<R>(
                 layer.wl_surface(),
                 layer_loc,
                 bar_surfaces,
-                style,
+                BarStyle {
+                    center: tracked_layers
+                        .get(&layer.wl_surface().id())
+                        .and_then(|l| l.center),
+                    ..style
+                },
                 ctx,
                 out,
             )
@@ -2101,7 +2379,8 @@ fn push_layer_list_elements<R>(
             *any_anim_active |= active;
             continue;
         }
-        let dyn_layer = rules.evaluate_layer(truncate_match_subject(layer.namespace()));
+        let dyn_layer =
+            rules.evaluate_layer(truncate_match_subject(panel_namespace(layer.namespace())));
 
         if is_background_layer
             && let Some(tex_elem) = render_element_from_fast_shm_layer::<R::TextureId>(
@@ -2185,6 +2464,7 @@ fn push_layer_list_elements<R>(
                     el.transform(),
                     corner_radius,
                     ctx.frac_scale,
+                    None,
                 );
                 let clip_local = LogicalRect::new(
                     f64::from(layer_geo.loc.x) - sub_off.0,
@@ -2224,7 +2504,18 @@ fn push_layer_list_elements<R>(
         let bg_bounds = Rectangle::new((0, 0).into(), eff_size);
         let corner_radius_phys =
             blur::layer_radius_phys(corner_radius, ctx.frac_scale, layer_phys_bounds.size);
-        if !matches!(dyn_layer.blur, Some(BlurMode::Xray | BlurMode::None))
+        if panel_namespace(layer.namespace()) == "waybar" {
+            push_full_box_blur(
+                ctx.bar_mode,
+                &mut tracked.blur_ids,
+                layer_phys_bounds,
+                corner_radius_phys,
+                alpha,
+                mask_info.map(|m| MaskInput::surface(m, true)),
+                ctx,
+                out,
+            );
+        } else if !matches!(dyn_layer.blur, Some(BlurMode::Xray | BlurMode::None))
             && let Some(rects) = resolve_surface_blur_region(layer.wl_surface(), bg_bounds)
         {
             push_blur_regions_for_rects(
@@ -2233,6 +2524,7 @@ fn push_layer_list_elements<R>(
                 Point::from((eff_rect_local.x, eff_rect_local.y)),
                 (1.0, 1.0),
                 layer_phys_bounds,
+                None,
                 corner_radius_phys,
                 alpha,
                 mask_info.as_ref(),
@@ -2492,13 +2784,17 @@ where
     let win_geo_rect = window_geometry_rect(wl_surface);
     let win_geo_loc = win_geo_rect.map(|g| g.loc).unwrap_or_default();
 
-    let local_rect = LogicalRect::new(
+    let mut local_rect = LogicalRect::new(
         sampled.rect.x - ctx.output_loc.x + ws_offset.0,
         sampled.rect.y - ctx.output_loc.y + ws_offset.1,
         sampled.rect.width,
         sampled.rect.height,
     );
 
+    let header = win.header_height(item.placement);
+    if header == 0 && !is_outgoing {
+        vis.header = None;
+    }
     if is_fullscreen {
         let is_scanout_candidate = item.is_fullscreen_direct_scanout_candidate
             && !upper_layer_occludes_scanout
@@ -2551,7 +2847,6 @@ where
         return None;
     }
 
-    let header = win.header_height(item.placement);
     let content_h = (local_rect.height - f64::from(header)).max(1.);
     let comm_w = win_geo_rect
         .map(|g| f64::from(g.size.w))
@@ -2578,16 +2873,15 @@ where
 
     let attached = win.top_anchor.is_some()
         && !win.is_maximized
-        && ctx.bar_rect.height > 0.
-        && (sampled.rect.y - ctx.bar_rect.y - ctx.bar_rect.height).abs() < 0.5;
+        && flush_with_bar(ctx.bar_rect, item.render_rect);
     if attached {
-        vis.fillets.get_or_insert_with(Default::default).draw(
-            renderer,
-            sampled.rect,
-            final_alpha,
-            ctx,
-            out,
-        );
+        let mut snapped = sampled.rect;
+        ctx.snap_attachment(&mut snapped);
+        if ctx.bar_rect.height > ctx.bar_rect.width {
+            local_rect.x = snapped.x - ctx.output_loc.x;
+        } else {
+            local_rect.y = snapped.y - ctx.output_loc.y;
+        }
     } else {
         vis.fillets = None;
     }
@@ -2601,11 +2895,9 @@ where
         (eff_sx, eff_sy),
         ctx.frac_scale,
     );
-    let surf_logical = Point::<f64, Logical>::from((
-        local_rect.x - f64::from(win_geo_loc.x) * eff_sx,
-        local_rect.y + f64::from(header) - f64::from(win_geo_loc.y) * eff_sy,
-    ));
-    let surf_phys: Point<i32, Physical> = surf_logical.to_physical_precise_round(ctx.scale);
+    let frame = frame_geometry(local_rect, header, win_geo_loc, (eff_sx, eff_sy), ctx.scale);
+    let surf_phys = frame.surface;
+    let surf_logical = surf_phys.to_f64().to_logical(ctx.scale);
 
     let raw_elems: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
         renderer,
@@ -2621,6 +2913,22 @@ where
     let has_csd_crop = root_el_opt.is_some_and(|root_el| {
         win_geo_rect.is_some_and(|g| g.loc != (0, 0).into() || g.size != root_el.view().dst)
     });
+    if attached {
+        let bounds = root_el_opt.filter(|_| !has_csd_crop).map_or_else(
+            || glass_bounds(local_rect, 0., ctx.scale).0,
+            |el| {
+                RescaleRenderElement::from_element(el, surf_phys, (eff_sx, eff_sy))
+                    .geometry(ctx.scale)
+            },
+        );
+        vis.fillets.get_or_insert_with(Default::default).draw(
+            renderer,
+            bounds,
+            final_alpha,
+            ctx,
+            out,
+        );
+    }
     let root_mask_commit = root_el_opt.map(|e| e.current_commit());
     let popup =
         win.is_overlay() || (win.tier == soopr_config::schema::WindowTier::Popup && header == 0);
@@ -2629,7 +2937,7 @@ where
             let dst = RescaleRenderElement::from_element(root, surf_phys, (eff_sx, eff_sy))
                 .geometry(ctx.scale);
             Some((
-                surface_mask(renderer, root, dst, 0.12)?,
+                surface_mask(renderer, root, dst, if attached { 0.02 } else { 0.12 })?,
                 root.current_commit(),
             ))
         })
@@ -2643,9 +2951,10 @@ where
     });
     let regions = blur_regions
         .get(win_id)
-        .filter(|_| !win.is_overlay() && dyn_rule.blur != Some(BlurMode::None));
+        .filter(|_| !attached && !win.is_overlay() && dyn_rule.blur != Some(BlurMode::None));
     let can_blur = !popup || mask.is_some();
 
+    let shadow = !attached && !win.is_overlay() && !dyn_rule.no_shadow;
     if !is_outgoing && let Some(root_el) = root_el_opt {
         vis.popup_mask = mask.as_ref().map(|(m, _)| m.clone());
         vis.popup_blur = (popup
@@ -2659,7 +2968,7 @@ where
             .map(|compact| AnchoredEffects {
                 overlay: win.is_overlay(),
                 compact,
-                shadow: !attached && !win.is_overlay() && !dyn_rule.no_shadow,
+                shadow,
                 focused: item.is_focused,
             });
         vis.last_snapshot = capture_surface_snapshot(
@@ -2675,6 +2984,7 @@ where
     // 1. Hollow Oklab gradient border ring (`border.frag`).
     if item.placement != WindowPlacement::Tiled
         && !win.is_overlay()
+        && !attached
         && ctx.snapped_border > 0.0
         && let Some(ref sh) = ctx.shaders
     {
@@ -2705,8 +3015,11 @@ where
         } else {
             &win.title
         };
+        let output_right =
+            ctx.output_loc.x + f64::from(ctx.output_phys_geo.size.w) / ctx.frac_scale;
         let style = HeaderStyle {
             width: item.configure_size.0.max(1),
+            controls_width: crate::state::visible_header(item.render_rect, output_right).width,
             scale: ctx.frac_scale,
             radius: corner_radius,
             hover,
@@ -2720,32 +3033,30 @@ where
         {
             vis.header = HeaderBuffer::new(style, title);
         }
-        let origin = Point::<f64, Logical>::from((local_rect.x, local_rect.y));
-        if let Some(cache) = &vis.header
-            && let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+        if let Some(cache) = &vis.header {
+            match cache.buffer.header(
                 renderer,
-                origin.to_physical(ctx.scale),
-                &cache.buffer,
-                Some(final_alpha),
-                Some(Rectangle::from_size(Size::from((
-                    (f64::from(cache.style.width) * ctx.frac_scale).ceil(),
-                    (f64::from(header) * ctx.frac_scale).ceil(),
-                )))),
-                Some((local_rect.width.round().max(1.) as i32, header).into()),
-                Kind::Unspecified,
-            )
-        {
-            out.push(SooprRenderElement::from(element));
+                frame.header,
+                final_alpha,
+                root_mask_commit.unwrap_or_default(),
+            ) {
+                Ok(element) => out.push(SooprRenderElement::from(element)),
+                Err(err) => tracing::warn!(?err, "Failed to import window header"),
+            }
         }
     }
 
-    // Include the header in the clipping rectangle so the shared seam stays square.
+    // The SDF rounds the outer frame, keeping the seam square. Crop the
+    // actual surface tree (including damage and opacity) below that seam.
     let inset = f64::from(header) / eff_sy;
     let clip_y = f64::from(win_geo_loc.y) - inset;
     // 2. Surface tree (single-pass SDF rounded-corner & CSD-crop via `clipped_surface.frag`).
     let need_clip_shader = corner_radius > 0.0 || has_csd_crop;
     for el in raw_elems {
-        if need_clip_shader && let Some(ref sh) = ctx.shaders {
+        let attached_root = attached && el.id() == &root_id;
+        if (need_clip_shader || attached_root)
+            && let Some(ref sh) = ctx.shaders
+        {
             let el_geo = el.geometry(ctx.scale);
             let delta = el_geo.loc - surf_phys;
             let sub_off = (
@@ -2765,6 +3076,7 @@ where
                 el.transform(),
                 corner_radius,
                 ctx.frac_scale,
+                attached_root.then(|| ctx.bar_attachment()),
             );
             let clip_local = LogicalRect::new(
                 (f64::from(win_geo_loc.x) - sub_off.0) * eff_sx,
@@ -2781,13 +3093,30 @@ where
             } else {
                 ClippedInner::Surface(el)
             };
-            out.push(SooprRenderElement::from(ClippedSurfaceElement::new(
+            let clipped = ClippedSurfaceElement::new(
                 inner,
                 sh.clipped_surface.clone(),
                 uniforms,
                 scaled_radius,
                 clip_local,
-            )));
+            );
+            if header == 0 && !attached {
+                out.push(SooprRenderElement::from(clipped));
+            } else if let Some(cropped) =
+                CropRenderElement::from_element(clipped, ctx.scale, frame.content)
+            {
+                out.push(SooprRenderElement::from(cropped));
+            }
+        } else if header > 0 || attached {
+            let inner = ClippedInner::RescaledSurface(RescaleRenderElement::from_element(
+                el,
+                surf_phys,
+                (eff_sx, eff_sy),
+            ));
+            if let Some(cropped) = CropRenderElement::from_element(inner, ctx.scale, frame.content)
+            {
+                out.push(SooprRenderElement::from(cropped));
+            }
         } else if needs_rescale {
             out.push(SooprRenderElement::from(
                 RescaleRenderElement::from_element(el, surf_phys, (eff_sx, eff_sy)),
@@ -2808,6 +3137,7 @@ where
                 surf_logical,
                 (eff_sx, eff_sy),
                 win_phys_rect,
+                (header > 0).then_some(&frame),
                 corner_radius_phys,
                 final_alpha,
                 mask.as_ref(),
@@ -2821,7 +3151,7 @@ where
                 win_phys_rect,
                 corner_radius_phys,
                 final_alpha,
-                mask.map(MaskInput::from)
+                mask.map(|m| MaskInput::surface(m, attached))
                     .or_else(|| root_mask_commit.map(MaskInput::from)),
                 ctx,
                 out,
@@ -2831,9 +3161,7 @@ where
 
     // 4. Analytic 4-sample `erf()` drop shadow (`shadow.frag`, zero FBOs).
     if ctx.shadow_cfg.enabled
-        && !win.is_overlay()
-        && !attached
-        && !dyn_rule.no_shadow
+        && shadow
         && let Some(ref sh) = ctx.shaders
     {
         let s_params = ShadowParams::compute(
@@ -2897,6 +3225,7 @@ fn push_popup<R: GlesRenderBackend>(
             origin,
             (1., 1.),
             bounds,
+            None,
             0.,
             alpha,
             Some(&mask),
@@ -2961,15 +3290,24 @@ fn push_full_box_blur<R>(
 
     let mask_commit = mask_input.as_ref().map(|m| match m {
         MaskInput::CommitOnly(c) => *c,
-        MaskInput::WithSurface(_, c) => *c,
+        MaskInput::WithSurface(_, c) | MaskInput::Bar(_, c) => *c,
     });
     // A layer mask is sampled during composition. Its surface already
     // contributes precise damage above the effect. Including that commit in
     // the effect key would invalidate the entire capture on every clock tick.
     let mask_commit = mask_commit.filter(|_| !ctx.strict_damage);
+    let attached = matches!(mask_input, Some(MaskInput::Bar(..)));
     let mask_surface = mask_input.and_then(|m| match m {
         MaskInput::CommitOnly(_) => None,
         MaskInput::WithSurface(info, _) => Some(info),
+        MaskInput::Bar(mut info, _) => {
+            info.attachment = Some(if ctx.bar_rect.height > ctx.bar_rect.width {
+                soopr_config::BarPosition::Left
+            } else {
+                soopr_config::BarPosition::Top
+            });
+            Some(info)
+        }
     });
     match mode {
         BlurMode::Xray => {
@@ -2999,11 +3337,36 @@ fn push_full_box_blur<R>(
                 phys_rect,
                 &ctx.blur_cfg,
             );
-            out.push(SooprRenderElement::from(LiveBlurElement {
+            let capture_bounds = ctx.capture_bounds(clipped_phys);
+            // Capture once below every attached tint. Otherwise the filter
+            // samples the already painted bar, or one side of the fillet,
+            // and darkens the junction even for identical source colors.
+            if attached
+                && let Some(backdrop) = ctx.bar_blur.borrow_mut().as_mut()
+                && let Some(mask) = mask_surface.as_ref()
+            {
+                backdrop.capture_bounds = backdrop.capture_bounds.merge(capture_bounds);
+                // The cache crop must stay valid even if an animated clip
+                // moves inside the same output-clamped capture bounds.
+                backdrop.phys_geometry = backdrop.capture_bounds;
+                backdrop.attached.push(blur::BlurClip {
+                    bounds: phys_rect,
+                    radius: corner_radius_phys,
+                    alpha,
+                    mask: mask.clone(),
+                });
+                return;
+            }
+            let element = LiveBlurElement {
+                attached: Vec::new(),
                 id,
                 commit,
-                phys_geometry: clipped_phys,
-                capture_bounds: ctx.capture_bounds(clipped_phys),
+                phys_geometry: if attached {
+                    capture_bounds
+                } else {
+                    clipped_phys
+                },
+                capture_bounds,
                 clip_origin_phys: phys_rect.loc,
                 clip_size_phys: phys_rect.size,
                 corner_radius_phys,
@@ -3016,15 +3379,31 @@ fn push_full_box_blur<R>(
                 mask: mask_surface,
                 pyramid: Arc::clone(pyramid),
                 programs: Arc::clone(&sh.kawase_raw),
-            }));
+            };
+            if attached {
+                ctx.bar_blur.replace(Some(element));
+            } else {
+                out.push(SooprRenderElement::from(element));
+            }
         }
         BlurMode::None => {}
     }
 }
 
 enum MaskInput {
+    Bar(BlurMaskSurfaceInfo, CommitCounter),
     CommitOnly(CommitCounter),
     WithSurface(BlurMaskSurfaceInfo, CommitCounter),
+}
+
+impl MaskInput {
+    fn surface((mask, commit): (BlurMaskSurfaceInfo, CommitCounter), attached: bool) -> Self {
+        if attached {
+            Self::Bar(mask, commit)
+        } else {
+            Self::WithSurface(mask, commit)
+        }
+    }
 }
 
 impl From<CommitCounter> for MaskInput {
@@ -3049,6 +3428,7 @@ fn push_blur_regions_for_rects<R>(
     origin_local: Point<f64, Logical>,
     scale_xy: (f64, f64),
     surface_phys_bounds: Rectangle<i32, Physical>,
+    frame: Option<&FrameGeometry>,
     corner_radius_phys: f32,
     alpha: f32,
     mask: Option<&(BlurMaskSurfaceInfo, CommitCounter)>,
@@ -3057,7 +3437,7 @@ fn push_blur_regions_for_rects<R>(
 ) where
     R: GlesRenderBackend,
 {
-    if rects.is_empty() || !ctx.blur_cfg.enabled {
+    if (rects.is_empty() && frame.is_none()) || !ctx.blur_cfg.enabled {
         return;
     }
     let Some(ref sh) = ctx.shaders else {
@@ -3071,7 +3451,10 @@ fn push_blur_regions_for_rects<R>(
     let mask_commit = mask.map(|(_, c)| *c).filter(|_| !ctx.strict_damage);
     let mask_surface = mask.map(|(m, _)| m.clone());
 
-    for (idx, r) in rects.iter().enumerate() {
+    // Explicit client blur regions stop at the seam. The glass strip
+    // gets its own region, clipped to the same outer corners as the frame.
+    let content = frame.map_or(surface_phys_bounds, |f| f.content);
+    let regions = rects.iter().filter_map(|r| {
         let rx = origin_local.x + f64::from(r.loc.x) * scale_xy.0;
         let ry = origin_local.y + f64::from(r.loc.y) * scale_xy.1;
         let rw = f64::from(r.size.w.max(0)) * scale_xy.0;
@@ -3079,10 +3462,15 @@ fn push_blur_regions_for_rects<R>(
         let rect_phys = Rectangle::<f64, Logical>::new((rx, ry).into(), (rw, rh).into())
             .to_physical_precise_round::<_, i32>(ctx.scale);
 
-        let Some(bounded) = rect_phys
-            .intersection(surface_phys_bounds)
-            .and_then(|b| b.intersection(ctx.output_phys_geo))
-        else {
+        rect_phys.intersection(content)
+    });
+    for (idx, region) in frame
+        .map(|f| f.header)
+        .into_iter()
+        .chain(regions)
+        .enumerate()
+    {
+        let Some(bounded) = region.intersection(ctx.output_phys_geo) else {
             continue;
         };
         if bounded.size.w <= 0 || bounded.size.h <= 0 {
@@ -3101,6 +3489,7 @@ fn push_blur_regions_for_rects<R>(
             &ctx.blur_cfg,
         );
         out.push(SooprRenderElement::from(LiveBlurElement {
+            attached: Vec::new(),
             id,
             commit,
             phys_geometry: bounded,
@@ -3159,8 +3548,18 @@ fn push_closing_windows<R>(
             continue;
         }
 
-        let local_x = rect.x - ctx.output_loc.x + ws_offset.0;
-        let local_y = rect.y - ctx.output_loc.y + ws_offset.1;
+        let attached = closing
+            .effects
+            .as_ref()
+            .is_some_and(|e| e.fillets.is_some())
+            && (ctx.bar_rect.height > ctx.bar_rect.width || flush_with_bar(ctx.bar_rect, rect));
+        let mut snapped = rect;
+        if attached {
+            ctx.snap_attachment(&mut snapped);
+        }
+        let rail = attached && ctx.bar_rect.height > ctx.bar_rect.width;
+        let local_x = snapped.x - ctx.output_loc.x + if rail { 0. } else { ws_offset.0 };
+        let local_y = snapped.y - ctx.output_loc.y + ws_offset.1;
         let sx = (rect.width / closing.snapshot.geo_size_logical.0.max(1.0)).clamp(0.05, 4.0);
         let sy = (rect.height / closing.snapshot.geo_size_logical.1.max(1.0)).clamp(0.05, 4.0);
 
@@ -3198,9 +3597,10 @@ fn push_closing_windows<R>(
             closing.snapshot.buffer_transform,
             closing.snapshot.corner_radius_logical,
             ctx.frac_scale,
+            attached.then(|| ctx.bar_attachment()),
         );
 
-        out.push(SooprRenderElement::from(ClosingSnapshotElement {
+        let snapshot = ClosingSnapshotElement {
             id: closing.id.clone(),
             commit: closing.commit,
             snapshot: closing.snapshot.clone(),
@@ -3208,11 +3608,26 @@ fn push_closing_windows<R>(
             alpha: eff_alpha,
             program: sh.clipped_surface.clone(),
             uniforms,
-        }));
+        };
+        let local = LogicalRect::new(local_x, local_y, rect.width, rect.height);
+        if !attached {
+            out.push(SooprRenderElement::from(snapshot));
+        } else if let Some(crop) = CropRenderElement::from_element(
+            snapshot,
+            ctx.scale,
+            glass_bounds(local, 0., ctx.scale).0,
+        ) {
+            out.push(SooprRenderElement::from(crop));
+        }
         if let Some(effects) = closing.effects.as_mut() {
-            let local = LogicalRect::new(local_x, local_y, rect.width, rect.height);
             if let Some(fillets) = effects.fillets.as_mut() {
-                fillets.draw(renderer, rect, eff_alpha, ctx, out);
+                fillets.draw(
+                    renderer,
+                    glass_bounds(local, 0., ctx.scale).0,
+                    eff_alpha,
+                    ctx,
+                    out,
+                );
             }
             let radius = closing.snapshot.corner_radius_logical * sx.min(sy);
             if ctx.blur_cfg.enabled && matches!(layer, ClosingLayer::Launcher(_)) {
@@ -3233,13 +3648,16 @@ fn push_closing_windows<R>(
                 let (bounds, radius_phys) = glass_bounds(local, radius, ctx.scale);
                 info.dst = phys_geometry;
                 let mask = (info, closing.commit);
-                if let Some(regions) = &effects.regions {
+                if effects.fillets.is_none()
+                    && let Some(regions) = &effects.regions
+                {
                     push_blur_regions_for_rects(
                         regions,
                         &mut effects.blur_ids,
                         (surf_x, surf_y).into(),
                         (sx, sy),
                         bounds,
+                        None,
                         radius_phys,
                         eff_alpha,
                         Some(&mask),
@@ -3253,13 +3671,14 @@ fn push_closing_windows<R>(
                         bounds,
                         radius_phys,
                         eff_alpha,
-                        MaskInput::from(mask),
+                        MaskInput::surface(mask, effects.fillets.is_some()),
                         ctx,
                         out,
                     );
                 }
             }
             if ctx.shadow_cfg.enabled
+                && !attached
                 && let Some((shadow, focused)) = &mut effects.shadow
             {
                 let params = ShadowParams::compute(
@@ -3717,6 +4136,7 @@ pub struct CursorBuffer {
     pub buffer: MemoryRenderBuffer,
     pub hotspot: Point<i32, Physical>,
     source_size: Size<i32, Logical>,
+    source_hotspot: Point<i32, Logical>,
     logical_size: Size<i32, Logical>,
 }
 
@@ -3727,6 +4147,7 @@ pub struct CursorCache {
     theme: Option<&'static str>,
     dark: Option<bool>,
     buffers: std::cell::RefCell<AHashMap<CursorKey, CursorBuffer>>,
+    large: AHashMap<CursorIcon, CursorBuffer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3756,7 +4177,16 @@ impl CursorCache {
             self.dark = Some(dark);
             self.theme = managed.then(|| cursor_theme("", dark));
             self.buffers.get_mut().clear();
+            self.large.clear();
         }
+    }
+
+    // Cache one maximal source per shape, never one texture per animation frame.
+    fn large(&mut self, icon: CursorIcon, dark: bool) -> CursorBuffer {
+        self.large
+            .entry(icon)
+            .or_insert_with(|| create_cursor_buffer(1., dark, icon, Some(320), self.theme, true))
+            .clone()
     }
 
     pub fn resolve(
@@ -3785,7 +4215,9 @@ impl CursorCache {
         Some(
             buffers
                 .entry(key)
-                .or_insert_with(|| create_cursor_buffer(scale, dark, icon, self.size, self.theme))
+                .or_insert_with(|| {
+                    create_cursor_buffer(scale, dark, icon, self.size, self.theme, false)
+                })
                 .clone(),
         )
     }
@@ -3810,7 +4242,13 @@ fn cursor_theme(name: &str, is_dark: bool) -> &str {
     }
 }
 
-fn themed_cursor(size: u32, scale: f64, name: &str, icon: CursorIcon) -> Option<CursorBuffer> {
+fn themed_cursor(
+    size: u32,
+    scale: f64,
+    name: &str,
+    icon: CursorIcon,
+    largest: bool,
+) -> Option<CursorBuffer> {
     let theme = xcursor::CursorTheme::load(name);
     let user =
         std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share/icons"));
@@ -3835,7 +4273,13 @@ fn themed_cursor(size: u32, scale: f64, name: &str, icon: CursorIcon) -> Option<
                 && i.xhot < i.width
                 && i.yhot < i.height
         })
-        .min_by_key(|i| i.size.abs_diff(target))?;
+        .min_by_key(|i| {
+            if largest {
+                u32::MAX - i.width.max(i.height)
+            } else {
+                i.size.abs_diff(target)
+            }
+        })?;
     // XCursor nominal sizes are only for frame selection. The actual frame
     // can be rectangular or larger than its nominal size.
     cursor_frame(
@@ -3860,15 +4304,7 @@ fn cursor_frame(
     if pixels.len() != usize::try_from(len).ok()? {
         return None;
     }
-    let factor = f64::from(size) / f64::from(source.w.max(source.h));
-    let logical = |n| (f64::from(n) * factor).round().max(1.0) as i32;
-    let dst = Size::from((logical(source.w), logical(source.h)));
-    let physical = |pos, src, dest| {
-        let extent = (f64::from(dest) * scale).round().max(1.0);
-        (f64::from(pos) * extent / f64::from(src))
-            .round()
-            .min(extent - 1.0) as i32
-    };
+    let (logical_size, physical) = cursor_geometry(source, hotspot, size, scale);
     Some(CursorBuffer {
         buffer: MemoryRenderBuffer::from_slice(
             pixels,
@@ -3878,14 +4314,37 @@ fn cursor_frame(
             Transform::Normal,
             None,
         ),
-        hotspot: (
+        hotspot: physical,
+        source_hotspot: hotspot,
+        source_size: source,
+        logical_size,
+    })
+}
+
+// Map the original (unrounded) hotspot directly into the destination pixel grid.
+fn cursor_geometry(
+    source: Size<i32, Logical>,
+    hotspot: Point<i32, Logical>,
+    size: u32,
+    scale: f64,
+) -> (Size<i32, Logical>, Point<i32, Physical>) {
+    let factor = f64::from(size) / f64::from(source.w.max(source.h));
+    let logical = |n| (f64::from(n) * factor).round().max(1.0) as i32;
+    let dst = Size::from((logical(source.w), logical(source.h)));
+    let physical = |pos, src, dest| {
+        let extent = (f64::from(dest) * scale).round().max(1.0);
+        (f64::from(pos) * extent / f64::from(src))
+            .round()
+            .min(extent - 1.0) as i32
+    };
+    (
+        dst,
+        (
             physical(hotspot.x, source.w, dst.w),
             physical(hotspot.y, source.h, dst.h),
         )
             .into(),
-        source_size: source,
-        logical_size: dst,
-    })
+    )
 }
 
 pub(crate) fn cursor_size(size: Option<u32>) -> u32 {
@@ -3895,7 +4354,7 @@ pub(crate) fn cursor_size(size: Option<u32>) -> u32 {
 }
 
 pub fn create_default_cursor_buffer(scale: f64, is_dark: bool) -> CursorBuffer {
-    create_cursor_buffer(scale, is_dark, CursorIcon::Default, None, None)
+    create_cursor_buffer(scale, is_dark, CursorIcon::Default, None, None, false)
 }
 
 /// Resolve once per output scale. Keep the built-in arrow for minimal systems.
@@ -3906,13 +4365,14 @@ fn create_cursor_buffer(
     icon: CursorIcon,
     size: Option<u32>,
     theme: Option<&str>,
+    largest: bool,
 ) -> CursorBuffer {
-    let size = cursor_size(size).clamp(1, 128);
+    let size = cursor_size(size).clamp(1, if largest { 320 } else { 128 });
     let scale = scale.clamp(0.25, soopr_config::schema::MAX_OUTPUT_SCALE);
     let dim = (f64::from(size) * scale).round().max(1.0) as i32;
     let configured = std::env::var("XCURSOR_THEME").unwrap_or_default();
     let name = theme.unwrap_or_else(|| cursor_theme(&configured, is_dark));
-    if let Some(cursor) = themed_cursor(size, scale, name, icon) {
+    if let Some(cursor) = themed_cursor(size, scale, name, icon, largest) {
         return cursor;
     }
     let len = usize::try_from(dim.saturating_mul(dim).saturating_mul(4)).unwrap_or(24 * 24 * 4);
@@ -3964,6 +4424,7 @@ fn create_cursor_buffer(
     let side = size as i32;
     CursorBuffer {
         hotspot: Point::default(),
+        source_hotspot: Point::default(),
         source_size: (dim, dim).into(),
         logical_size: (side, side).into(),
         buffer: MemoryRenderBuffer::from_slice(
@@ -4029,6 +4490,90 @@ mod tests {
     }
 
     #[test]
+    fn bar_fallback_uses_the_configured_exclusive_edge() {
+        use super::{LogicalRect, Point, Rectangle, reserved_bar};
+        use soopr_config::BarPosition;
+        let origin = Point::from((-1024, 50));
+        let zone = Rectangle::new((44, 35).into(), (980, 733).into());
+        assert_eq!(
+            reserved_bar(origin, zone, BarPosition::Left),
+            LogicalRect::new(-1024., 85., 44., 733.)
+        );
+        assert_eq!(
+            reserved_bar(origin, zone, BarPosition::Top),
+            LogicalRect::new(-980., 50., 980., 35.)
+        );
+    }
+
+    #[test]
+    fn rail_crop_and_blur_start_at_the_same_physical_pixel() -> Result<(), String> {
+        use super::{LogicalRect, Rectangle, Scale, flush_with_bar, frame_geometry, glass_bounds};
+        let bar = LogicalRect::new(-991., 10., 37., 700.);
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let edge = crate::shell::osd::snapped_edge(bar.x, bar.width, -1000., scale);
+            let seam = ((edge + 1000.) * scale).round() as i32;
+            let target = LogicalRect::new(-954., 264., 340., 420.);
+            assert!(flush_with_bar(bar, target));
+            let local = LogicalRect {
+                x: edge + 1000.,
+                ..target
+            };
+            let frame = frame_geometry(local, 0, (16, 24).into(), (1., 1.), Scale::from(scale));
+            let blur = glass_bounds(local, 0., Scale::from(scale)).0;
+            let padded = Rectangle::new(frame.surface, (900, 1050).into());
+            assert!(padded.loc.x < seam);
+            let paint = padded.intersection(frame.content).ok_or("empty crop")?;
+            assert_eq!(paint.loc.x, seam);
+            assert_eq!(paint, blur);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_direct_flush_waybar_tooltips_get_fillets() {
+        use super::{LogicalRect, snapped_bar_bottom, waybar_tooltip};
+        let bar = LogicalRect::new(1930., 9., 1240., 27.);
+        let tip = LogicalRect::new(2540., 36., 208., 42.);
+        assert!(waybar_tooltip("waybar", true, bar, tip));
+        assert!(!waybar_tooltip("waybar", false, bar, tip));
+        assert!(!waybar_tooltip("other", true, bar, tip));
+        for rect in [
+            LogicalRect { y: 37., ..tip },
+            LogicalRect { x: 34., ..tip },
+            LogicalRect { height: 0., ..tip },
+            LogicalRect { y: 35., ..tip },
+        ] {
+            assert!(!waybar_tooltip("waybar", true, bar, rect));
+        }
+        assert_eq!(snapped_bar_bottom(bar, 0., 1.5) * 1.5, 55.);
+        let rail = LogicalRect::new(-992., 10., 36., 700.);
+        let tip = LogicalRect::new(-956., 350., 208., 42.);
+        assert!(waybar_tooltip("soopr-left", true, rail, tip));
+        for offset in [-1., 1.] {
+            assert!(!waybar_tooltip(
+                "waybar",
+                true,
+                rail,
+                LogicalRect {
+                    x: tip.x + offset,
+                    ..tip
+                }
+            ));
+        }
+        let pivot = super::BarMotion::pivot(
+            rail,
+            tip,
+            (-978., 371.).into(),
+            soopr_config::schema::WindowAnchor::TopCursor,
+        );
+        for motion in [super::BarMotion::Open, super::BarMotion::Retract] {
+            let compact = motion.compact(tip, pivot);
+            assert_eq!(compact.x, tip.x);
+            assert_eq!(compact.center().1, tip.center().1);
+        }
+    }
+
+    #[test]
     fn waybar_popup_and_control_center_repaint_through_retract() -> Result<(), String> {
         use super::{BarMotion, BlurMode, Duration, LogicalRect, bar_style};
         use crate::{backend::RedrawState, state::needs_animation_frame};
@@ -4044,13 +4589,14 @@ mod tests {
         assert!(bar_style(rules, "other", false).is_none());
         // The selector only accepts the root namespace and role, so an unset
         // (full) input region takes exactly the same path as an empty one.
-        for (name, layer, radius) in [("waybar", false, 12.), ("swaync-control-center", true, 0.)] {
+        for (name, layer, radius) in [("waybar", false, 12.), ("swaync-control-center", true, 18.)]
+        {
             let style = bar_style(rules, name, layer).ok_or("missing bar animation")?;
             assert_eq!(style.blur, BlurMode::Live);
             assert_eq!(style.radius, radius);
             let target = LogicalRect::new(12., 35., 240., 60.);
             let duration = BarMotion::Open.duration(anim);
-            let pivot = 38.;
+            let pivot = (38., 0.).into();
             let mut opened = Some(Duration::ZERO);
             let needs = |active| needs_animation_frame(active, true, &RedrawState::Idle);
             for now in [Duration::ZERO, duration / 2, duration] {
@@ -4096,9 +4642,10 @@ mod tests {
 
     #[test]
     fn header_is_translucent_rounded_and_hover_changes_each_button() -> Result<(), String> {
-        use super::{HeaderAction, HeaderStyle, header_paint};
+        use super::{HeaderStyle, header_paint};
         let mut style = HeaderStyle {
             width: 300,
+            controls_width: 300.,
             scale: 1.5,
             radius: 14.,
             hover: None,
@@ -4119,13 +4666,17 @@ mod tests {
         style.maximized = true;
         assert_ne!(draw(&style)?.0, pixels);
         style.maximized = false;
-        for action in [
-            HeaderAction::Minimize,
-            HeaderAction::ToggleMaximize,
-            HeaderAction::Close,
-        ] {
-            style.hover = Some(action);
-            assert!(draw(&style)?.0 != pixels);
+        for scale in [1., 1.2, 1.25, 1.5] {
+            style.scale = scale;
+            style.hover = None;
+            let (base, (width, height)) = draw(&style)?;
+            for (action, x) in super::header_buttons(f64::from(style.width)) {
+                style.hover = Some(action);
+                let hovered = draw(&style)?.0;
+                let sample =
+                    ((height / 2 * width + ((x + 7.) * scale).round() as i32) * 4 + 3) as usize;
+                assert_ne!(hovered.get(sample), base.get(sample), "{scale} {action:?}");
+            }
         }
         Ok(())
     }
@@ -4147,6 +4698,16 @@ mod tests {
     use smithay::reexports::wayland_server::{
         Client, DataInit, Dispatch, Display, DisplayHandle, protocol::wl_surface,
     };
+
+    #[test]
+    fn enlarged_cursor_maps_the_source_hotspot_once() {
+        let (size, hotspot) = super::cursor_geometry((96, 64).into(), (17, 9).into(), 300, 1.25);
+        assert_eq!(size, (300, 200).into());
+        assert_eq!(hotspot, (66, 35).into());
+        let (size, hotspot) = super::cursor_geometry((24, 24).into(), (4, 6).into(), 300, 1.);
+        assert_eq!(size, (300, 300).into());
+        assert_eq!(hotspot, (50, 75).into());
+    }
 
     #[test]
     fn cursor_48_samples_the_full_frame_and_scales_the_hotspot() -> Result<(), String> {

@@ -201,6 +201,7 @@ pub struct WlrScreencopyManagerState {
     )]
     global: GlobalId,
     pending_damage_frames: Vec<PendingWlrDamageFrame>,
+    deadline_armed: bool,
     /// Tracks per-output whether new damage has occurred since the last `copy_with_damage` frame.
     /// Absent key means no `copy_with_damage` has completed yet (first frame fires immediately).
     output_damage_dirty: IndexMap<OutputId, bool>,
@@ -216,6 +217,7 @@ impl WlrScreencopyManagerState {
         Self {
             global,
             pending_damage_frames: Vec::new(),
+            deadline_armed: false,
             output_damage_dirty: IndexMap::new(),
         }
     }
@@ -1021,6 +1023,40 @@ impl State {
                     spec,
                     buffer,
                 });
+            self.arm_copy_deadline();
+        }
+    }
+
+    // Coalesce parked copies. Real damage may drain the queue earlier. Never
+    // schedule a KMS commit or wake unrelated image-copy sessions on timeout.
+    fn arm_copy_deadline(&mut self) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        let manager = &mut self.core.protocols.wlr_screencopy_state;
+        if manager.deadline_armed || manager.pending_damage_frames.is_empty() {
+            return;
+        }
+        manager.deadline_armed = true;
+        if self
+            .core
+            .loop_handle
+            .insert_source(
+                Timer::from_duration(Duration::from_millis(33)),
+                |_, (), state| {
+                    state.finish_static_copies();
+                    TimeoutAction::Drop
+                },
+            )
+            .is_err()
+        {
+            self.finish_static_copies();
+        }
+    }
+
+    fn finish_static_copies(&mut self) {
+        let manager = &mut self.core.protocols.wlr_screencopy_state;
+        manager.deadline_armed = false;
+        for item in std::mem::take(&mut manager.pending_damage_frames) {
+            self.execute_wlr_screencopy_frame(&item.frame, &item.spec, &item.buffer, true);
         }
     }
 
@@ -2575,7 +2611,7 @@ mod tests {
             state::OutputRuntime,
         };
 
-        let (_evt_loop, mut display, mut state) = State::new_headless_for_test()?;
+        let (mut events, mut display, mut state) = State::new_headless_for_test()?;
 
         // Register a 90-degree rotated portrait output (`mode = 1920x1080`, `Transform::_90` -> logical `1080x1920`).
         let output = Output::new(
@@ -2731,6 +2767,83 @@ mod tests {
         // Logical `300x200` on 90-degree rotated output advertises swapped raw buffer `200x300` (stride 800)!
         assert_eq!(saw_buffer, Some((0, 200, 300, 800)));
         assert!(saw_buffer_done);
+
+        // Park a second request against the unchanged output using real SHM.
+        // Headless has no renderer, so expect terminal failed rather than ready.
+        use rustix::{
+            fs::{MemfdFlags, ftruncate, memfd_create},
+            net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg},
+        };
+        use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd, time::Duration};
+        let shm = find_global_id_in_wire(reg_slice, "wl_shm").ok_or("missing shm")?;
+        let fd = memfd_create("capture", MemfdFlags::CLOEXEC).map_err(|e| e.to_string())?;
+        ftruncate(&fd, 240000).map_err(|e| e.to_string())?;
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut ancillary = SendAncillaryBuffer::new(&mut space);
+        let fds = [fd.as_fd()];
+        assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
+        let mut msg = Vec::new();
+        for word in [2u32, 32 << 16, shm, 7] {
+            msg.extend(word.to_ne_bytes());
+        }
+        msg.extend(b"wl_shm  ");
+        for word in [
+            1u32,
+            6,
+            6,
+            16 << 16,
+            7,
+            240000,
+            7,
+            32 << 16,
+            8,
+            0,
+            200,
+            300,
+            800,
+            0,
+            5,
+            (12 << 16) | 2,
+            8,
+        ] {
+            msg.extend(word.to_ne_bytes());
+        }
+        state
+            .core
+            .protocols
+            .wlr_screencopy_state
+            .output_damage_dirty
+            .insert(out_id, false);
+        sendmsg(
+            &peer,
+            &[IoSlice::new(&msg)],
+            &mut ancillary,
+            SendFlags::empty(),
+        )
+        .map_err(|e| e.to_string())?;
+        display
+            .dispatch_clients(&mut state)
+            .map_err(|e| e.to_string())?;
+        assert!(state.core.protocols.wlr_screencopy_state.deadline_armed);
+        events
+            .dispatch(Duration::from_millis(120), &mut state)
+            .map_err(|e| e.to_string())?;
+        state.arm_copy_deadline();
+        let manager = &state.core.protocols.wlr_screencopy_state;
+        assert!(!manager.deadline_armed && manager.pending_damage_frames.is_empty());
+        assert!(matches!(
+            state.core.outputs.get(out_id).map(|o| &o.redraw_state),
+            Some(RedrawState::Idle)
+        ));
+        display.flush_clients().map_err(|e| e.to_string())?;
+        let n = peer.read(&mut resp).map_err(|e| e.to_string())?;
+        let failed = [5u32.to_ne_bytes(), ((8u32 << 16) | 3).to_ne_bytes()].concat();
+        assert!(
+            resp.get(..n)
+                .unwrap_or_default()
+                .windows(8)
+                .any(|msg| msg == failed)
+        );
         Ok(())
     }
 }

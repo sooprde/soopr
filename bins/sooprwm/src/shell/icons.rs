@@ -39,6 +39,9 @@ impl Icons {
         if !valid_id(name) {
             return None;
         }
+        if utility(name) {
+            return Some(vec![key(name)]);
+        }
         if let Some(path) = self.entries.get(name).and_then(|e| e.desktop.as_ref()) {
             return Some(vec![
                 "gio".into(),
@@ -46,11 +49,7 @@ impl Icons {
                 path.to_string_lossy().into_owned(),
             ]);
         }
-        let program = if utility(name) {
-            key(name)
-        } else {
-            name.strip_suffix(".desktop").unwrap_or(name).to_owned()
-        };
+        let program = name.strip_suffix(".desktop").unwrap_or(name).to_owned();
         Some(vec![program])
     }
 

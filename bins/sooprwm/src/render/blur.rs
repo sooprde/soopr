@@ -1087,6 +1087,7 @@ pub struct BlurMaskSurfaceInfo {
     pub dst: Rectangle<i32, Physical>,
     pub transform: Transform,
     pub ignore_alpha: f32,
+    pub attachment: Option<soopr_config::BarPosition>,
 }
 
 #[expect(
@@ -1161,6 +1162,12 @@ unsafe fn draw_blur_composite(
         gl.Uniform1f(comp.u_corner_radius_phys, corner_radius_phys.max(0.0));
         gl.Uniform1f(comp.u_alpha, alpha.clamp(0.0, 1.0));
         gl.Uniform1f(comp.u_has_mask, has_mask);
+        let seam = match mask.and_then(|m| m.attachment) {
+            None => 0.,
+            Some(soopr_config::BarPosition::Top) => 1.,
+            Some(soopr_config::BarPosition::Left) => 2.,
+        };
+        gl.Uniform1f(comp.u_seam, seam);
         gl.Uniform1f(comp.u_ignore_alpha, ignore_alpha);
 
         if comp.attrib_unit_pos >= 0 {
@@ -1169,14 +1176,19 @@ unsafe fn draw_blur_composite(
             gl.EnableVertexAttribArray(attr);
             gl.VertexAttribPointer(attr, 2, ffi::FLOAT, ffi::FALSE, 0, std::ptr::null());
 
-            for dmg in damage {
-                if dmg.size.w <= 0 || dmg.size.h <= 0 {
+            // A shared capture can span the output. Only shade the pixels
+            // inside each individual clip, especially the small fillets.
+            let clip = Rectangle::new(clip_origin_phys, clip_size_phys);
+            for region in damage {
+                let Some(dmg) =
+                    clip.intersection(Rectangle::new(dst.loc + region.loc, region.size))
+                else {
                     continue;
-                }
+                };
                 gl.Uniform4f(
                     comp.u_quad_phys,
-                    (dst.loc.x + dmg.loc.x) as f32,
-                    (dst.loc.y + dmg.loc.y) as f32,
+                    dmg.loc.x as f32,
+                    dmg.loc.y as f32,
                     dmg.size.w as f32,
                     dmg.size.h as f32,
                 );
@@ -1294,9 +1306,19 @@ where
     }
 }
 
+/// An additional contour on the same, untinted framebuffer capture.
+#[derive(Debug, Clone)]
+pub struct BlurClip {
+    pub bounds: Rectangle<i32, Physical>,
+    pub radius: f32,
+    pub alpha: f32,
+    pub mask: BlurMaskSurfaceInfo,
+}
+
 /// Live Dual Kawase blur element (`xray = false` / `ext-background-effect-v1`).
 #[derive(Debug, Clone)]
 pub struct LiveBlurElement {
+    pub attached: Vec<BlurClip>,
     pub id: Id,
     pub commit: CommitCounter,
     pub phys_geometry: Rectangle<i32, Physical>,
@@ -1495,21 +1517,39 @@ where
             gf.with_context(|gl| {
                 // SAFETY: `gl` is current and the cached texture belongs to this effect.
                 unsafe {
-                    draw_blur_composite(
-                        gl,
-                        &proj,
-                        &self.programs,
-                        &self.pyramid,
-                        tex.tex_id(),
-                        uv,
-                        dst,
-                        damage,
+                    let draw = |origin, size, radius, alpha, mask| {
+                        draw_blur_composite(
+                            gl,
+                            &proj,
+                            &self.programs,
+                            &self.pyramid,
+                            tex.tex_id(),
+                            uv,
+                            dst,
+                            damage,
+                            origin,
+                            size,
+                            radius,
+                            alpha,
+                            mask,
+                        );
+                    };
+                    draw(
                         self.clip_origin_phys,
                         self.clip_size_phys,
                         self.corner_radius_phys,
                         self.alpha,
                         self.mask.as_ref(),
                     );
+                    for clip in &self.attached {
+                        draw(
+                            clip.bounds.loc,
+                            clip.bounds.size,
+                            clip.radius,
+                            clip.alpha,
+                            Some(&clip.mask),
+                        );
+                    }
                 }
             })
         })
@@ -1737,6 +1777,92 @@ mod tests {
     }
 
     #[test]
+    fn gtk3_shadow_stops_at_the_seam_and_header_damage_tracks_the_client()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::render::{HeaderBuffer, HeaderStyle, LogicalRect, frame_geometry, native};
+        use smithay::backend::{
+            allocator::Fourcc,
+            renderer::{
+                Bind, Offscreen,
+                damage::OutputDamageTracker,
+                element::{
+                    Element, Id, Kind, solid::SolidColorRenderElement, utils::CropRenderElement,
+                },
+                gles::GlesTexture,
+                utils::CommitCounter,
+            },
+        };
+        use smithay::utils::Transform;
+
+        let mut renderer = test_renderer()?;
+        let scale = 1.25;
+        let rect = LogicalRect::new(32., 40., 300., 160.);
+        let frame = frame_geometry(rect, 28, (26, 23).into(), (0.8, 0.8), scale.into());
+        assert_eq!(frame.surface, (14, 62).into());
+        assert_eq!(
+            frame.header,
+            Rectangle::new((40, 50).into(), (375, 35).into())
+        );
+        assert_eq!(
+            frame.content,
+            Rectangle::new((40, 85).into(), (375, 165).into())
+        );
+        let client = SolidColorRenderElement::new(
+            Id::new(),
+            Rectangle::new(frame.surface, (427, 211).into()),
+            CommitCounter::default(),
+            [1.; 4],
+            Kind::Unspecified,
+        );
+        let cropped = CropRenderElement::from_element(client, scale, frame.content)
+            .ok_or("missing client")?;
+        assert_eq!(cropped.geometry(scale.into()), frame.content);
+        assert_eq!(
+            &*cropped.opaque_regions(scale.into()),
+            &[Rectangle::from_size(frame.content.size)]
+        );
+        let style = HeaderStyle {
+            width: 300,
+            controls_width: 300.,
+            scale,
+            radius: 12.,
+            hover: None,
+            maximized: false,
+            surface: native::Surface::new(
+                &Default::default(),
+                &Default::default(),
+                soopr_config::schema::LiquidLevel::Full,
+            ),
+        };
+        let header = HeaderBuffer::new(style, "Drawing — Inkscape").ok_or("missing header")?;
+        let mut tracker = OutputDamageTracker::new((480, 320), scale, Transform::Normal);
+        let mut output: GlesTexture =
+            renderer.create_buffer(Fourcc::Abgr8888, (480, 320).into())?;
+        let mut fb = renderer.bind(&mut output)?;
+        let mut commit = CommitCounter::default();
+        for step in 0..5 {
+            if step == 1 || step == 2 {
+                commit.increment();
+            }
+            let element = header
+                .buffer
+                .header(&mut renderer, frame.header, 1., commit)?;
+            let age = if step == 2 { 2 } else { 1 };
+            let result = tracker.render_output(&mut renderer, &mut fb, age, &[element], [0.; 4])?;
+            result.sync.wait()?;
+            match step {
+                0 => assert!(result.damage.is_some()),
+                1 | 2 => assert_eq!(
+                    result.damage.map(Vec::as_slice),
+                    Some([frame.header].as_slice())
+                ),
+                _ => assert!(result.damage.is_none(), "idle frame was damaged"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn damage_above_glass_reuses_capture_and_only_repaints_clock()
     -> Result<(), Box<dyn std::error::Error>> {
         use super::{LiveBlurElement, OutputBlurState};
@@ -1761,6 +1887,7 @@ mod tests {
         let bar = Rectangle::from_size((320, 24).into());
         let clock = Rectangle::new((144, 6).into(), (32, 12).into());
         let glass = LiveBlurElement {
+            attached: Vec::new(),
             id: Id::new(),
             commit: CommitCounter::default(),
             phys_geometry: bar,
@@ -1890,6 +2017,7 @@ mod tests {
         );
         let pyramid = state.pyramid.clone().ok_or("missing pyramid")?;
         let live = |rect: Rectangle<i32, Physical>| LiveBlurElement {
+            attached: Vec::new(),
             id: Id::new(),
             commit: CommitCounter::default(),
             phys_geometry: rect,

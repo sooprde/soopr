@@ -5,9 +5,10 @@ pub mod osd;
 
 use std::sync::Arc;
 
+use dock::preview::Command;
 use dock::{Action, App, Hit};
 use slotmap::Key;
-use soopr_core::id::OutputId;
+use soopr_core::id::{OutputId, WindowId};
 use soopr_ipc::{OsdKind, WorkspaceMode};
 
 use crate::state::State;
@@ -96,6 +97,27 @@ impl State {
         true
     }
 
+    pub fn fade_preview(&mut self) -> bool {
+        if !self.core.dock.preview.fade_out() {
+            return false;
+        }
+        if let Some(output) = self.core.dock.output {
+            self.schedule_output_redraw(output);
+        }
+        true
+    }
+
+    pub fn dismiss_preview(&mut self) -> bool {
+        if !self.core.dock.preview.dismiss() {
+            return false;
+        }
+        self.core.native.clear_preview();
+        if let Some(output) = self.core.dock.output {
+            self.schedule_output_redraw(output);
+        }
+        true
+    }
+
     pub fn dock_motion(&mut self, output: OutputId, x: f64, y: f64) {
         if !self.core.config.dock.active() || self.is_session_locked() {
             return;
@@ -104,14 +126,18 @@ impl State {
         if let Some(active) = self.core.dock.output
             && let Some(mon) = self.core.layout.monitors.get(&active)
         {
-            let area = mon.logical_rect;
+            let area = mon.non_exclusive_rect.unwrap_or(mon.logical_rect);
             let near = |px, py| area.contains_point(px, py) && py >= area.y + area.height - 120.;
-            if self.core.dock.menu.is_some() || near(x, y) || near(old.x, old.y) {
+            if self.core.dock.menu.is_some()
+                || self.core.dock.preview.popup.is_some()
+                || near(x, y)
+                || near(old.x, old.y)
+            {
                 self.schedule_output_redraw(active);
             }
         }
         if let Some(mon) = self.core.layout.monitors.get(&output) {
-            let area = mon.logical_rect;
+            let area = mon.non_exclusive_rect.unwrap_or(mon.logical_rect);
             // An empty monitor has no window to focus on hover.
             if y >= area.y + area.height - 2.
                 && area.contains_point(x, y)
@@ -126,8 +152,22 @@ impl State {
     }
 
     pub fn dock_click(&mut self, output: OutputId, button: u32, hit: Hit) {
+        if let Hit::Scroll(step) = hit {
+            if button == 0x110 && self.core.dock.preview.scroll(step as f64 * 15.) {
+                self.schedule_output_redraw(output);
+            }
+            return;
+        }
+        self.dismiss_preview();
         self.dismiss_menu();
         let result = match hit {
+            Hit::Preview(id, command) if button == 0x110 => match command {
+                Command::Activate => self.focus_dock_window(id),
+                Command::Close => {
+                    self.request_window_close(id);
+                    Ok(())
+                }
+            },
             Hit::App(app) if button == 0x111 => {
                 self.core.dock.menu = Some(app.name);
                 Ok(())
@@ -156,7 +196,9 @@ impl State {
                     .icons
                     .launch(&app.name)
                     .ok_or("invalid application ID")?;
-                if !self.try_spawn_command(&argv, false) {
+                if argv == ["soopr-files"] {
+                    self.spawn_command(&argv);
+                } else if !self.try_spawn_command(&argv, false) {
                     self.show_osd(
                         OsdKind::Custom,
                         app.name.clone(),
@@ -170,27 +212,7 @@ impl State {
                 let id = app.window.ok_or("application is not running")?.id;
                 let raw = id.data().as_ffi();
                 match action {
-                    Action::Focus => {
-                        // An explicit activation must expose the chosen window
-                        // even when another app owns its workspace fullscreen.
-                        if let Some(owner) = self
-                            .core
-                            .layout
-                            .window_workspace(&id)
-                            .and_then(|ws| self.core.layout.workspaces.get(ws))
-                            .and_then(|ws| ws.fullscreen.as_ref())
-                            .map(|fs| fs.window)
-                            .filter(|owner| *owner != id)
-                        {
-                            self.core
-                                .layout
-                                .apply(soopr_core::layout::LayoutOp::SetMode {
-                                    window: owner,
-                                    mode: soopr_core::layout::TargetMode::ToggleFullscreen,
-                                });
-                        }
-                        self.execute_ipc_dispatch(soopr_ipc::Action::FocusWindow { id: raw })
-                    }
+                    Action::Focus => self.focus_dock_window(id),
                     Action::Restore => self.restore_minimized(id),
                     Action::Minimize => self.minimize_window(id),
                     Action::Sticky | Action::Top => {
@@ -203,6 +225,33 @@ impl State {
                 }
             }
         }
+    }
+
+    fn focus_dock_window(&mut self, id: WindowId) -> Result<(), String> {
+        use soopr_core::layout::{LayoutOp, TargetMode};
+        let workspace = if let Some(saved) = self.core.minimized.get(&id) {
+            // Normal icon restore follows the user. A card explicitly selects
+            // the workspace shown by its badge, even for a detached tile.
+            let origin = saved.origin;
+            self.expose_workspace(origin);
+            Some(origin)
+        } else {
+            self.core.layout.window_workspace(&id)
+        };
+        if let Some(owner) = workspace
+            .and_then(|ws| self.core.layout.workspaces.get(ws))
+            .and_then(|ws| ws.fullscreen.as_ref())
+            .map(|fs| fs.window)
+            .filter(|owner| *owner != id)
+        {
+            self.core.layout.apply(LayoutOp::SetMode {
+                window: owner,
+                mode: TargetMode::ToggleFullscreen,
+            });
+        }
+        self.execute_ipc_dispatch(soopr_ipc::Action::FocusWindow {
+            id: id.data().as_ffi(),
+        })
     }
 
     pub fn active_mode(&self) -> Option<WorkspaceMode> {

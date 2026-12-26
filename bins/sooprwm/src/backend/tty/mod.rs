@@ -128,15 +128,27 @@ pub fn configure_libinput_device(device: &mut input::Device, cfg: &InputConfig) 
     if is_touchpad {
         let _ = device.config_tap_set_enabled(cfg.tap_to_click);
     }
-    if device.config_scroll_has_natural_scroll() && is_touchpad {
-        let _ = device.config_scroll_set_natural_scroll_enabled(cfg.natural_scroll_touchpad);
+    let (natural, speed, profile) = if is_touchpad {
+        (
+            cfg.natural_scroll_touchpad,
+            cfg.accel_speed_touchpad,
+            cfg.accel_profile_touchpad
+                .as_ref()
+                .unwrap_or(&cfg.accel_profile),
+        )
+    } else {
+        (cfg.natural_scroll, cfg.accel_speed, &cfg.accel_profile)
+    };
+    if device.config_scroll_has_natural_scroll() {
+        let _ = device.config_scroll_set_natural_scroll_enabled(natural);
     }
-    let desired_profile = if cfg.accel_profile.trim().eq_ignore_ascii_case("flat") {
+    let desired_profile = if profile == "flat" {
         AccelProfile::Flat
     } else {
         AccelProfile::Adaptive
     };
     let _ = device.config_accel_set_profile(desired_profile);
+    let _ = device.config_accel_set_speed(speed);
 }
 
 /// Bootstraps `LibSeatSession`, `UdevBackend`, `LibinputInputBackend`, `GpuManager`, the `1 Hz`
@@ -192,6 +204,11 @@ pub fn init_tty(
             match &mut event {
                 InputEvent::DeviceAdded { device } => {
                     configure_libinput_device(device, &state.core.config.input);
+                    if device.has_capability(input::DeviceCapability::Keyboard) {
+                        state.initialize_numlock();
+                        // A new device also needs the current mask when XKB didn't change.
+                        device.led_update(state.core.keyboard.led_state().into());
+                    }
                     if let Backend::Tty(ref mut tty) = state.backend {
                         tty.input_devices.push(device.clone());
                     }

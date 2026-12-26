@@ -1,4 +1,6 @@
 //! The last presented logical rectangles are also the pointer hit map.
+pub mod preview;
+
 use std::time::Duration;
 
 use indexmap::IndexMap;
@@ -17,8 +19,8 @@ pub fn key(id: &str) -> String {
     id.strip_prefix("org.soopr.").map_or_else(
         || id.to_owned(),
         |name| {
-            if name == "soopy" {
-                String::from("soopy")
+            if name == "soopy" || name.starts_with("soopr-") {
+                name.to_owned()
             } else {
                 format!("soopr-{name}")
             }
@@ -44,6 +46,30 @@ pub struct Target {
     pub top: bool,
 }
 
+pub fn targets<'a>(
+    windows: &'a slotmap::SlotMap<WindowId, crate::state::WindowCore>,
+    minimized_windows: &'a IndexMap<WindowId, crate::workspace::MinimizedWindow>,
+    focused_window: Option<WindowId>,
+) -> impl Iterator<Item = (&'a str, Target)> {
+    windows.iter().filter_map(move |(id, w)| {
+        let minimized = minimized_windows.contains_key(&id);
+        (w.is_mapped
+            && !w.is_overlay()
+            && w.app_id != "soopr-minimized-dock"
+            && (minimized || w.parent.is_none()))
+        .then_some((
+            w.app_id.as_str(),
+            Target {
+                id,
+                focused: focused_window == Some(id),
+                minimized,
+                sticky: w.sticky,
+                top: w.always_on_top,
+            },
+        ))
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct App {
     pub name: String,
@@ -51,9 +77,18 @@ pub struct App {
     pub window: Option<Target>,
 }
 
+#[cfg(test)]
+pub fn apps<'a>(cfg: &DockConfig, windows: impl Iterator<Item = (&'a str, Target)>) -> Vec<App> {
+    group_apps(cfg, windows, |_, _| {})
+}
+
 /// Keep pinned order, then append one entry per application across workspaces.
 /// Prefer the focused instance, then a minimized sibling, then another live window.
-pub fn apps<'a>(cfg: &DockConfig, windows: impl Iterator<Item = (&'a str, Target)>) -> Vec<App> {
+fn group_apps<'a>(
+    cfg: &DockConfig,
+    windows: impl Iterator<Item = (&'a str, Target)>,
+    mut member: impl FnMut(&str, WindowId),
+) -> Vec<App> {
     let mut entries = IndexMap::new();
     for name in cfg.pinned_apps.iter().filter(|id| valid_id(id)) {
         entries.entry(key(name)).or_insert_with(|| App {
@@ -86,6 +121,7 @@ pub fn apps<'a>(cfg: &DockConfig, windows: impl Iterator<Item = (&'a str, Target
             pinned: false,
             window: None,
         });
+        member(&app.name, target.id);
         if app.window.is_none_or(|previous| {
             (target.focused, target.minimized) > (previous.focused, previous.minimized)
         }) {
@@ -225,7 +261,7 @@ pub struct Frame {
     pub search: Option<Rect>,
     pub separators: Vec<f64>,
     pub icons: Vec<Icon>,
-    pub highlight: Option<f64>,
+    pub hovered_icon: Option<usize>,
     pub search_hover: bool,
     pub menu: Option<Menu>,
     /// Subtle vertical breathing expansion of the glass capsule synchronized with hover springs.
@@ -241,6 +277,8 @@ pub enum Hit {
     Search,
     App(App),
     Menu(App, Action),
+    Preview(WindowId, preview::Command),
+    Scroll(isize),
     Background,
 }
 
@@ -266,7 +304,7 @@ impl Frame {
     }
 
     /// Superelliptic quarter caps have zero curvature where they join the
-    /// straight base. Apply the same profile to the fill, mask and rims.
+    /// straight base. Apply the same profile to the fill, mask and shadow.
     pub fn contour_at(&self, x: f64, inset: f64) -> f64 {
         let radius = (CAPSULE_RADIUS.min(self.body.width * 0.5) - inset).max(0.001);
         let edge = (x - self.body.x).min(self.body.x + self.body.width - x) - inset;
@@ -324,6 +362,7 @@ pub struct Dock {
     pub output: Option<OutputId>,
     pub frame: Option<Frame>,
     pub menu: Option<String>,
+    pub preview: preview::Preview,
     revealed: bool,
     slide: Reveal,
     width: Spring,
@@ -331,6 +370,7 @@ pub struct Dock {
     last: Option<Duration>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Scene<'a> {
     pub area: Rect,
     pub cfg: &'a DockConfig,
@@ -365,6 +405,7 @@ impl Dock {
         self.frame
             .as_ref()?
             .hit(x, y)
+            .or_else(|| self.preview.hit(x, y))
             .or_else(|| self.menu.as_ref().map(|_| Hit::Background))
     }
 
@@ -376,6 +417,35 @@ impl Dock {
             && self.frame.is_none()
             && !self.revealed
             && y < area.y + area.height - 2.
+    }
+
+    pub fn update_running<'a>(
+        &mut self,
+        scene: Scene<'_>,
+        targets: impl Iterator<Item = (&'a str, Target)>,
+        windows: impl Iterator<Item = Rect>,
+        preview_area: Option<Rect>,
+    ) -> bool {
+        // Collect only the hovered group, using exactly the same alias resolution
+        // as the icon. There is no per-icon list retained in the idle Dock.
+        let group = self.preview.group();
+        let mut ids = Vec::new();
+        let apps = group_apps(scene.cfg, targets, |name, id| {
+            if Some(name) == group {
+                ids.push(id);
+            }
+        });
+        let mut dock_scene = scene;
+        if preview_area.is_some() && self.preview.contains(scene.pointer) {
+            // Keep the trigger magnified and an auto-hidden Dock revealed during traversal.
+            dock_scene.pointer = self.preview.anchor();
+        }
+        let moving = self.update(dock_scene, apps, windows);
+        let (Some(frame), Some(area), None) = (&self.frame, preview_area, &self.menu) else {
+            self.preview = Default::default();
+            return moving;
+        };
+        self.preview.update(Scene { area, ..scene }, frame, &ids) || moving
     }
 
     pub fn update(
@@ -510,7 +580,6 @@ impl Dock {
         };
         let mut frame = Frame {
             body,
-            highlight: (hover && level != LiquidLevel::Off).then_some(px.round()),
             lift,
             ..Frame::default()
         };
@@ -561,6 +630,9 @@ impl Dock {
                 menu.hover = menu.hit(px, py);
                 frame.menu = Some(menu);
             }
+            if hover && (slot.contains_point(px, py) || rect.contains_point(px, py)) {
+                frame.hovered_icon = Some(i);
+            }
             frame.icons.push(Icon { app, rect, slot });
             x += width * scale;
         }
@@ -601,6 +673,143 @@ mod tests {
             pointer: (-600., 250.),
             now: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn preview_delay_bridge_and_fade_quiesce_on_hidden_dock() -> Result<(), String> {
+        let cfg = DockConfig {
+            pinned_apps: vec!["firefox".into()],
+            search_pill: false,
+            ..Default::default()
+        };
+        let mut dock = Dock::default();
+        let t = target();
+        let tick = |dock: &mut Dock, ms, pointer, animate| {
+            dock.update_running(
+                Scene {
+                    now: Duration::from_millis(ms),
+                    mode: WorkspaceMode::Tiling,
+                    level: LiquidLevel::Off,
+                    pointer,
+                    animate,
+                    ..scene(&cfg)
+                },
+                [("org.mozilla.firefox", t)].into_iter(),
+                std::iter::empty(),
+                Some(scene(&cfg).area),
+            )
+        };
+        let icon = (-600., 806.);
+        tick(&mut dock, 0, (-600., 849.), false);
+        assert!(!tick(&mut dock, 10, icon, true));
+        assert!(!tick(&mut dock, 229, icon, true));
+        assert!(dock.preview.popup.is_none());
+        assert!(tick(&mut dock, 230, icon, true));
+        assert!(!tick(&mut dock, 400, icon, true));
+        let popup = dock.preview.popup.as_ref().ok_or("no popup")?;
+        let center = popup.rect.center();
+        assert_eq!(center.0, icon.0);
+        for y in (center.1 as i32..=805).rev() {
+            let pos = (icon.0, f64::from(y));
+            assert!(!tick(&mut dock, 1300 - y as u64, pos, true));
+            assert!(dock.preview.popup.is_some() && dock.frame.is_some());
+            assert_eq!(dock.preview.alpha, 1.);
+        }
+        assert_eq!(
+            dock.preview.hit(center.0, center.1),
+            Some(Hit::Preview(t.id, preview::Command::Activate))
+        );
+        let away = (-60., 60.);
+        assert!(tick(&mut dock, 800, away, true));
+        assert_eq!(dock.preview.hit(center.0, center.1), None);
+        for ms in [1000, 3000] {
+            let needs_redraw = tick(&mut dock, ms, away, true);
+            assert!(!needs_redraw);
+            assert!(dock.preview.popup.is_none() && dock.preview.group().is_none());
+            assert_eq!(dock.preview.alpha, 0.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preview_scroll_clamps_to_work_area_and_dismissal_blocks_reopen() -> Result<(), String> {
+        let cfg = DockConfig {
+            pinned_apps: vec![
+                "firefox".into(),
+                "kitty".into(),
+                "code".into(),
+                "other".into(),
+            ],
+            search_pill: false,
+            ..Default::default()
+        };
+        let mut dock = Dock::default();
+        let mut ids = SlotMap::<WindowId, ()>::with_key();
+        let windows: Vec<_> = (0..7)
+            .map(|_| {
+                (
+                    "Firefox",
+                    Target {
+                        id: ids.insert(()),
+                        ..target()
+                    },
+                )
+            })
+            .collect();
+        let area = Rect::new(48., 0., 520., 720.);
+        let tick = |dock: &mut Dock, ms, pointer, enabled: bool| {
+            dock.update_running(
+                Scene {
+                    area,
+                    now: Duration::from_millis(ms),
+                    pointer,
+                    ..scene(&cfg)
+                },
+                windows.iter().copied(),
+                std::iter::empty(),
+                enabled.then_some(area),
+            )
+        };
+        let away = area.center();
+        tick(&mut dock, 0, away, true);
+        let icon = dock
+            .frame
+            .as_ref()
+            .and_then(|f| f.icons.first())
+            .ok_or("no icon")?
+            .rect
+            .center();
+        tick(&mut dock, 1, icon, true);
+        tick(&mut dock, 221, icon, true);
+        let popup = dock.preview.popup.as_ref().ok_or("no popup")?;
+        assert!(popup.rect.x >= area.x && popup.rect.x + popup.rect.width <= area.x + area.width);
+        assert_eq!(popup.cards.len(), 2);
+        let arrow = popup
+            .arrows
+            .iter()
+            .flatten()
+            .next()
+            .ok_or("no arrow")?
+            .center();
+        assert_eq!(dock.preview.hit(arrow.0, arrow.1), Some(Hit::Scroll(1)));
+        assert!(dock.preview.scroll(150.));
+        tick(&mut dock, 240, arrow, true);
+        let popup = dock.preview.popup.as_ref().ok_or("scrolled away")?;
+        assert_eq!(
+            popup.cards.last().map(|c| c.id),
+            windows.last().map(|(_, t)| t.id)
+        );
+        assert!(!dock.preview.scroll(15.));
+        assert!(dock.preview.dismiss());
+        assert!(!tick(&mut dock, 600, icon, true));
+        assert!(dock.preview.group().is_none());
+        tick(&mut dock, 610, away, true);
+        tick(&mut dock, 620, icon, true);
+        tick(&mut dock, 850, icon, true);
+        assert!(dock.preview.popup.is_some());
+        tick(&mut dock, 851, icon, false);
+        assert!(dock.preview.popup.is_none());
+        Ok(())
     }
 
     #[test]
@@ -794,7 +1003,7 @@ mod tests {
         }
         let enlarged = dock.frame.as_ref().ok_or("missing hover")?;
         assert!(
-            !moving && enlarged.highlight.is_some() && enlarged.body.width > initial.body.width
+            !moving && enlarged.hovered_icon.is_some() && enlarged.body.width > initial.body.width
         );
         assert!(
             enlarged
@@ -939,7 +1148,7 @@ mod tests {
         let saver_frame = saver_dock.frame.as_ref().ok_or("missing saver frame")?;
         assert_eq!((saver_frame.lift, saver_frame.swell), (0., 0.));
         assert!(saver_frame.domes.is_empty());
-        assert!(saver_frame.highlight.is_none());
+        assert!(saver_frame.domes.is_empty());
         Ok(())
     }
 
@@ -990,6 +1199,68 @@ mod tests {
             .iter()
             .find(|a| a.name == "soopy")
             .ok_or("soopy entry missing")?;
+        assert_eq!(bound.click(), Action::Minimize);
+        Ok(())
+    }
+
+    #[test]
+    fn soopr_files_folder_dock_slot_resolves_launch_and_deduplicates() -> Result<(), String> {
+        use crate::shell::icons::{Icons, utility};
+
+        let cfg = DockConfig::default();
+        assert!(cfg.pinned_apps.iter().any(|p| p == "soopr-files"));
+        for alias in [
+            "soopr-files",
+            "soopr-files.desktop",
+            "org.soopr.files",
+            "org.soopr.Files.desktop",
+            "org.soopr.soopr-files",
+            "org.soopr.soopr-files.desktop",
+        ] {
+            assert_eq!(key(alias), "soopr-files");
+            assert!(utility(alias));
+            assert_eq!(
+                Icons::default().launch(alias),
+                Some(vec![String::from("soopr-files")])
+            );
+        }
+
+        let mut dock = Dock::default();
+        dock.update(
+            scene(&cfg),
+            apps(&cfg, std::iter::empty()),
+            std::iter::empty(),
+        );
+        let frame = dock.frame.as_ref().ok_or("missing dock frame")?;
+        let files_icon = frame
+            .icons
+            .iter()
+            .find(|i| i.app.name == "soopr-files")
+            .ok_or("soopr-files icon missing from default dock")?;
+        assert!(files_icon.app.pinned && files_icon.app.window.is_none());
+        assert_eq!(files_icon.app.click(), Action::Launch);
+        let (cx, cy) = files_icon.rect.center();
+        assert_eq!(frame.hit(cx, cy), Some(Hit::App(files_icon.app.clone())));
+
+        let unfocused = target();
+        let focused = Target {
+            focused: true,
+            ..target()
+        };
+        let running = apps(
+            &cfg,
+            [
+                ("soopr-files", unfocused),
+                ("org.soopr.Files.desktop", focused),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(running.len(), cfg.pinned_apps.len());
+        let bound = running
+            .iter()
+            .find(|a| a.name == "soopr-files")
+            .ok_or("soopr-files entry missing")?;
+        assert_eq!(bound.window, Some(focused));
         assert_eq!(bound.click(), Action::Minimize);
         Ok(())
     }

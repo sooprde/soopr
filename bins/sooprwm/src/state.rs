@@ -201,6 +201,7 @@ impl State {
     /// Atomically swaps in a freshly parsed and pre-compiled [`ValidatedConfig`], updating layout
     /// metrics, output scales, XKB keyboard configuration, and dynamic window rules in $< 1\text{ ms}$.
     pub fn apply_validated_config(&mut self, validated: ValidatedConfig) {
+        self.cancel_media_repeat();
         self.core.clock.sync_live();
         let now = self.core.clock.now();
 
@@ -214,6 +215,9 @@ impl State {
 
         let cursor_changed =
             self.core.config.theme.cursor_size != validated.config.theme.cursor_size;
+        if cursor_changed || !validated.config.input.shake_cursor {
+            self.core.shake = Default::default();
+        }
         if self.core.config.workspace.default_mode != validated.config.workspace.default_mode {
             self.core.workspace_modes.refresh_pending = true;
         }
@@ -281,8 +285,13 @@ impl State {
                 options: (!inp.kb_options.is_empty()).then(|| inp.kb_options.clone()),
             };
             let keyboard = self.core.keyboard.clone();
+            // Rebuilding XKB resets locks. Preserve the user's live toggle.
+            let numlock = keyboard.led_state().num == Some(true);
             match keyboard.set_xkb_config(self, xkb) {
                 Ok(()) => {
+                    if numlock {
+                        self.enable_numlock();
+                    }
                     self.core
                         .ipc
                         .mark_kb_layout_changed(inp.kb_layout.clone(), 0);
@@ -301,7 +310,17 @@ impl State {
 
         // 4. Re-evaluate dynamic window rules (`opacity`, `blur`, `rounding`, `border_color`, etc.).
         self.core.rule_overrides.clear();
-        for (win_id, win) in &self.core.windows {
+        let mut changed_frames = Vec::new();
+        for (win_id, win) in &mut self.core.windows {
+            let previous_frame = win.frame_mode();
+            win.decoration_rule = crate::shell::decorations::rule_mode(
+                &self.core.placement_rules,
+                &win.app_id,
+                &win.title,
+            );
+            if previous_frame != win.frame_mode() {
+                changed_frames.push(win_id);
+            }
             let dyn_rules = self.core.rules.evaluate_dynamic(
                 truncate_match_subject(&win.app_id),
                 truncate_match_title(&win.title),
@@ -309,6 +328,10 @@ impl State {
             if dyn_rules != DynamicRuleOverrides::default() {
                 self.core.rule_overrides.insert(win_id, dyn_rules);
             }
+        }
+
+        for id in changed_frames {
+            self.core.refresh_floating_constraints(id);
         }
 
         // 5. Refresh theme backdrop, blur cache dirty state, and active animation policy (`[animations]`).
@@ -620,8 +643,14 @@ impl BarMotion {
         target: LogicalRect,
         pointer: Point<f64, Logical>,
         anchor: soopr_config::schema::WindowAnchor,
-    ) -> f64 {
+    ) -> Point<f64, Logical> {
         use soopr_config::schema::WindowAnchor;
+        if bar.height > bar.width {
+            if anchor == WindowAnchor::TopLeft {
+                return (0., 0.).into();
+            }
+            return (0., (pointer.y - target.y).clamp(0., target.height.max(0.))).into();
+        }
         let width = target.width.max(0.);
         let inset = 16_f64.min(width * 0.5);
         let x = if (bar.x..=bar.x + bar.width).contains(&pointer.x)
@@ -635,18 +664,18 @@ impl BarMotion {
                 WindowAnchor::TopCursor => width * 0.5,
             }
         };
-        x.clamp(inset, width - inset)
+        (x.clamp(inset, width - inset), 0.).into()
     }
 
-    pub fn compact(self, rect: LogicalRect, pivot: f64) -> LogicalRect {
-        // Keep the top seam pinned while the bottom edge slides down or retracts.
+    pub fn compact(self, rect: LogicalRect, pivot: Point<f64, Logical>) -> LogicalRect {
+        // The pivot lies on the seam, keeping that edge fixed throughout the spring.
         let (sx, sy) = match self {
             Self::Open => (0.38, 0.28),
             Self::Retract => (0.36, 0.26),
         };
         LogicalRect::new(
-            rect.x + pivot * (1. - sx),
-            rect.y,
+            rect.x + pivot.x * (1. - sx),
+            rect.y + pivot.y * (1. - sy),
             rect.width * sx,
             rect.height * sy,
         )
@@ -656,7 +685,7 @@ impl BarMotion {
     pub fn sample_open(
         opened: &mut Option<Duration>,
         target: LogicalRect,
-        pivot: f64,
+        pivot: Point<f64, Logical>,
         now: Duration,
         duration: Duration,
     ) -> (LogicalRect, f32) {
@@ -750,7 +779,7 @@ pub struct BarEffects {
 }
 
 pub struct BarSurface {
-    pub pivot: f64,
+    pub pivot: Point<f64, Logical>,
     pub target: LogicalRect,
     pub layer: ClosingLayer,
     pub surface: WlSurface,
@@ -784,6 +813,17 @@ pub struct WindowVisualState {
 }
 
 impl CoreState {
+    // A new panel replaces any retracting panel immediately. Keep unrelated
+    // animations (including floating windows and Waybar tooltips) intact.
+    pub fn clear_retracting_panels(&mut self) {
+        self.closing_windows.retain(|animation| {
+            !matches!(
+                animation.frame.layer,
+                ClosingLayer::ControlCenter(_) | ClosingLayer::Anchored(_)
+            )
+        });
+    }
+
     pub fn enqueue_close(
         &mut self,
         layer: ClosingLayer,
@@ -898,22 +938,26 @@ pub enum HeaderPress {
     PendingDrag(WindowId, smithay::utils::Serial),
 }
 
-/// The layout rectangle includes the frame. All Wayland surface origins start below it.
-pub const HEADER_HEIGHT: i32 = 28;
+#[derive(Clone, Copy)]
+pub struct HeaderClick {
+    pub window: WindowId,
+    pub time_ms: u32,
+    pub pos: Point<f64, Logical>,
+}
 
-// Clients without xdg-decoration (notably GTK and Firefox) still need
-// compositor controls on normal floats. Never send a protocol configure
-// for an object that doesn't exist, or frame undecorated shell popups.
-pub fn frame_mode(
-    tier: soopr_config::schema::WindowTier,
-    decoration: Option<DecorationMode>,
-) -> Option<DecorationMode> {
-    if tier == soopr_config::schema::WindowTier::Workspace {
-        decoration.or(Some(DecorationMode::ServerSide))
-    } else {
-        decoration
+impl HeaderClick {
+    pub fn follows(self, previous: Option<Self>) -> bool {
+        previous.is_some_and(|prev| {
+            let delta = self.pos - prev.pos;
+            self.window == prev.window
+                && self.time_ms.wrapping_sub(prev.time_ms) <= 400
+                && delta.x.hypot(delta.y) <= 5.
+        })
     }
 }
+
+/// The layout rectangle includes the frame. All Wayland surface origins start below it.
+pub const HEADER_HEIGHT: i32 = 28;
 
 pub fn header_height(decoration: Option<DecorationMode>, placement: WindowPlacement) -> i32 {
     if decoration == Some(DecorationMode::ServerSide) && placement == WindowPlacement::Floating {
@@ -921,6 +965,17 @@ pub fn header_height(decoration: Option<DecorationMode>, placement: WindowPlacem
     } else {
         0
     }
+}
+
+/// Large GTK minimum sizes can put the right edge beyond the output.
+/// Keep the buttons reachable without resizing the client's content.
+pub fn visible_header(mut rect: LogicalRect, output_right: f64) -> LogicalRect {
+    rect.width = rect.width.min(output_right - rect.x).max(0.);
+    rect
+}
+
+pub fn header_button_radius(width: f64) -> f64 {
+    (width / 6.).min(9.5)
 }
 
 pub fn header_buttons(width: f64) -> [(HeaderAction, f64); 3] {
@@ -963,11 +1018,21 @@ impl WindowCore {
         Some(motion.compact(target, pivot))
     }
 
-    pub fn header_height(&self, placement: WindowPlacement) -> i32 {
-        if self.is_overlay() || self.top_anchor.is_some() {
-            return 0;
+    pub fn frame_mode(&self) -> Option<DecorationMode> {
+        if self.is_overlay()
+            || self.top_anchor.is_some()
+            || crate::protocols::xdg::is_search_panel(&self.app_id)
+        {
+            return None;
         }
-        header_height(frame_mode(self.tier, self.decoration), placement)
+        Some(
+            self.decoration
+                .frame_mode(&self.app_id, self.decoration_rule),
+        )
+    }
+
+    pub fn header_height(&self, placement: WindowPlacement) -> i32 {
+        header_height(self.frame_mode(), placement)
     }
 
     pub fn client_size(
@@ -1043,8 +1108,10 @@ impl EdgeHandle {
 /// Primary window arena record stored exactly once in `SlotMap<WindowId, WindowCore>`.
 pub struct WindowCore {
     pub toplevel: ToplevelSurface,
-    /// Negotiated protocol state, separate from native frame policy.
-    pub decoration: Option<DecorationMode>,
+    pub decoration: crate::shell::decorations::Decoration,
+    pub decoration_rule: Option<DecorationMode>,
+    /// Last mode sent on this xdg-decoration object, including unacked configures.
+    pub last_sent_decoration: Option<DecorationMode>,
     pub foreign_toplevel_handle: Option<ForeignToplevelHandle>,
     pub app_id: String,
     pub title: String,
@@ -1057,6 +1124,7 @@ pub struct WindowCore {
     pub always_on_top: bool,
     pub snap: Option<soopr_ipc::SnapTarget>,
     pub is_maximized: bool,
+    pub restore_tiled: bool,
     /// Anchor and desktop pointer sampled once at map, never on hover.
     pub top_anchor: Option<(soopr_config::schema::WindowAnchor, f64)>,
     pub trigger_y: f64,
@@ -1119,6 +1187,7 @@ pub struct CoreState {
     pub pending_config_write: Option<Arc<SooprConfig>>,
     pub night_light: crate::render::night_light::NightLight,
     pub performance: crate::performance::Performance,
+    pub sysmon: crate::sysmon::History,
     pub config: Arc<SooprConfig>,
     pub rules: RuleEngine,
     pub placement_rules: Vec<soopr_config::schema::PlacementRule>,
@@ -1132,7 +1201,7 @@ pub struct CoreState {
     // --- Primary Arena, Subsystem Secondary Tables, & Pure Layout Engine ---
     pub windows: SlotMap<WindowId, WindowCore>,
     /// Insertion order defines "latest". Metadata stays live in the window arena.
-    pub minimized: indexmap::IndexMap<WindowId, soopr_core::layout::ElementInfo>,
+    pub minimized: indexmap::IndexMap<WindowId, crate::workspace::MinimizedWindow>,
     pub anim_tracks: SecondaryMap<WindowId, WindowAnimTrack>,
     pub window_visuals: SecondaryMap<WindowId, WindowVisualState>,
     pub rule_overrides: SparseSecondaryMap<WindowId, DynamicRuleOverrides>,
@@ -1154,6 +1223,7 @@ pub struct CoreState {
     pub keyboard: KeyboardHandle<State>,
     pub pointer: PointerHandle<State>,
     pub touch: TouchHandle<State>,
+    pub(crate) shake: crate::input::shake::Shake,
     pub cursor_status: CursorImageStatus,
     pub edge: EdgeHandle,
     pub dock: crate::shell::dock::Dock,
@@ -1165,10 +1235,13 @@ pub struct CoreState {
     pub pending_resize: Option<crate::input::resize::PendingResize>,
     pub snap_preview: Option<crate::workspace::snap::Preview>,
     pub preview_visual: crate::render::PreviewVisual,
+    pub logo_hover: Option<ObjectId>,
     pub header_hover: Option<(WindowId, HeaderAction)>,
     pub header_button: Option<HeaderPress>,
+    pub last_header_click: Option<HeaderClick>,
     pub dnd_icon: Option<WlSurface>,
     pub suppressed_keys: Vec<Keycode>,
+    pub media_repeat: Option<(Keycode, calloop::RegistrationToken)>,
     pub clipboard_suppression_counter: u32,
     /// Number of clipboard/primary selection changes that were *not* classified as echoes.
     pub clipboard_effective_changes: u64,
@@ -1179,6 +1252,7 @@ pub struct CoreState {
     pub cursor_position_hint: Option<(WlSurface, Point<f64, Logical>)>,
     /// Shortcut inhibitor currently active for the keyboard-focused surface (focus-gated).
     pub active_shortcut_inhibitor: Option<KeyboardShortcutsInhibitor>,
+    pub greeter: Option<crate::greeter::Greeter>,
     pub spawned_children: Vec<Child>,
 
     // --- Output Arena ---
@@ -1250,6 +1324,7 @@ impl State {
                 pending_config_write: None,
                 night_light: Default::default(),
                 performance: Default::default(),
+                sysmon: Default::default(),
                 config: validated.config,
                 rules: validated.rules,
                 placement_rules: validated.placement_rules,
@@ -1280,6 +1355,7 @@ impl State {
                 keyboard: initialized_seat.keyboard,
                 pointer: initialized_seat.pointer,
                 touch: initialized_seat.touch,
+                shake: Default::default(),
                 cursor_status: CursorImageStatus::default_named(),
                 edge: Default::default(),
                 dock: Default::default(),
@@ -1290,22 +1366,26 @@ impl State {
                 pending_resize: None,
                 snap_preview: None,
                 preview_visual: Default::default(),
+                logo_hover: None,
                 header_hover: None,
                 header_button: None,
+                last_header_click: None,
                 dnd_icon: None,
                 suppressed_keys: Vec::new(),
+                media_repeat: None,
                 clipboard_suppression_counter: 0,
                 clipboard_effective_changes: 0,
                 last_host_pointer_pos: None,
                 cursor_position_hint: None,
                 active_shortcut_inhibitor: None,
+                greeter: None,
                 spawned_children: Vec::new(),
                 outputs: SlotMap::with_key(),
                 session_lock: SessionLockRuntimeState::default(),
                 idle: IdleRuntimeState::default(),
                 capture: CaptureRuntimeState::default(),
                 xwayland_satellite: XWaylandSatelliteSupervisor::disabled(sat_cfg),
-                ipc: IpcServerState::disabled_for_test(),
+                ipc: IpcServerState::disabled(),
                 protocols,
             },
         };
@@ -1424,23 +1504,23 @@ mod tests {
         let bar = LogicalRect::new(0., 0., 1200., 32.);
         use soopr_config::schema::WindowAnchor::{TopCursor, TopLeft, TopRight};
         let pivot = BarMotion::pivot(bar, rect, (119., 56.).into(), TopRight);
-        assert_eq!(pivot, 19.);
+        assert_eq!(pivot.x, 19.);
         assert_eq!(
-            BarMotion::pivot(bar, rect, (900., 16.).into(), TopCursor),
+            BarMotion::pivot(bar, rect, (900., 16.).into(), TopCursor).x,
             284.
         );
         assert_eq!(
-            BarMotion::pivot(bar, rect, (10., 16.).into(), TopRight),
+            BarMotion::pivot(bar, rect, (10., 16.).into(), TopRight).x,
             16.
         );
         for (anchor, x) in [(TopCursor, 150.), (TopLeft, 24.), (TopRight, 276.)] {
-            assert_eq!(BarMotion::pivot(bar, rect, (200., 57.).into(), anchor), x);
+            assert_eq!(BarMotion::pivot(bar, rect, (200., 57.).into(), anchor).x, x);
         }
         let compact = BarMotion::Open.compact(rect, pivot);
         let mut track = BarMotion::Open.track(rect, compact, 1., now, open);
         let (start, alpha) = track.tick(now);
         assert_eq!(start, compact);
-        assert_eq!(start.x + pivot * 0.38, 119.);
+        assert_eq!(start.x + pivot.x * 0.38, 119.);
         assert!(
             (start.width - 114.).abs() < 1e-6
                 && start.y == rect.y
@@ -1450,7 +1530,7 @@ mod tests {
         let mut peak = 0.0_f64;
         for step in 1..100 {
             let (frame, alpha) = track.tick(now + open * step / 100);
-            assert!((frame.x + pivot * frame.width / rect.width - 119.).abs() < 0.001);
+            assert!((frame.x + pivot.x * frame.width / rect.width - 119.).abs() < 0.001);
             assert!((0.0..=1.0).contains(&alpha));
             peak = peak.max(frame.width / rect.width);
         }
@@ -1475,7 +1555,7 @@ mod tests {
         let rect = LogicalRect::new(100., 40., 300., 200.);
         let now = Duration::from_secs(3);
         let close = BarMotion::Retract.duration(&AnimationsConfig::default());
-        let compact = BarMotion::Retract.compact(rect, 19.);
+        let compact = BarMotion::Retract.compact(rect, (19., 0.).into());
         assert_eq!(
             (compact.width, compact.height, compact.y),
             (108., 52., rect.y)

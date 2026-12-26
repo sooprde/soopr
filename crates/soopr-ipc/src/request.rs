@@ -143,6 +143,14 @@ pub enum Action {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum VolumeAction {
+    Up,
+    Down,
+    Mute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OsdKind {
     Volume,
     Brightness,
@@ -161,10 +169,11 @@ impl OsdKind {
         {
             return Err("expected a value and single-line text up to 512 bytes".into());
         }
+        let limit = if self == Self::Volume { 200 } else { 100 };
         if matches!(self, Self::Volume | Self::Brightness)
-            && !value.parse::<u8>().is_ok_and(|n| n <= 100)
+            && !value.parse::<u8>().is_ok_and(|n| n <= limit)
         {
-            return Err("volume and brightness require a percentage from 0 to 100".into());
+            return Err(format!("expected a percentage from 0 to {limit}"));
         }
         Ok(())
     }
@@ -194,6 +203,7 @@ pub enum Request {
         #[serde(default)]
         persist: bool,
     },
+    Volume(VolumeAction),
     OsdShow {
         kind: OsdKind,
         value: String,
@@ -201,6 +211,8 @@ pub enum Request {
     },
     CaffeineStatus,
     CaffeineToggle,
+    SysmonHistory,
+    SysmonLatest,
     PerfStatus,
     PerfSet {
         profile: String,

@@ -140,6 +140,7 @@ class Clipboard(popup.Panel):
     hint = "↑ ↓   Select     ↵   Copy     Del   Delete"
 
     def __init__(self, window):
+        window.add_css_class("bar-popup")
         self.entries, self.message = history()
         self.pins = load_pins(PINS)
         self.pending = []
@@ -149,6 +150,10 @@ class Clipboard(popup.Panel):
                                sensitive=bool(self.entries), focusable=False)
         self.clear.connect("clicked", lambda *_: self.edit("wipe"))
         self.footer.append(self.clear)
+        ui.style(window, ui.BAR_CSS)
+        panel = window.get_child()
+        width = panel.measure(Gtk.Orientation.HORIZONTAL, -1).natural
+        ui.fit_bar_popup(window, width, panel.measure(Gtk.Orientation.VERTICAL, width).natural)
         window.connect("close-request", self.stop)
 
     def stop(self, *_):
@@ -268,4 +273,4 @@ class Clipboard(popup.Panel):
 
 
 if __name__ == "__main__":
-    sys.exit(ui.run("soopr-clipboard", Clipboard, fullscreen=False))
+    sys.exit(ui.run("soopr-clipboard", Clipboard, fullscreen=False, panel=True))

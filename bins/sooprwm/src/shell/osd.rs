@@ -9,9 +9,15 @@ use calloop::{
     RegistrationToken, channel,
     timer::{TimeoutAction, Timer},
 };
+#[cfg(test)]
+use soopr_config::BarPosition;
+use soopr_core::geometry::LogicalRect as Rect;
 use soopr_ipc::OsdKind;
 
-use crate::state::State;
+use crate::{
+    input::volume::{Detent, MAX_BOOST_VOLUME, Press, SINK},
+    state::State,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -22,6 +28,14 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn boosted(&self) -> bool {
+        self.kind == OsdKind::Volume && self.percent.is_some_and(|pct| pct > 100)
+    }
+
+    pub fn percentage(&self) -> String {
+        format!("{}%", self.value)
+    }
+
     fn new(kind: OsdKind, value: String, label: Option<String>) -> Self {
         let percent = match kind {
             OsdKind::Brightness | OsdKind::Volume => value.parse().ok(),
@@ -44,6 +58,54 @@ impl Message {
             percent,
         }
     }
+}
+
+/// Smithay snaps the layer origin and extent separately. Snapping their sum
+/// instead can skip or overlap the last physical row/column at fractional scale.
+pub fn snapped_edge(origin: f64, extent: f64, output: f64, scale: f64) -> f64 {
+    output + (((origin - output) * scale).round() + (extent * scale).round()) / scale
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Island {
+    pub rect: Rect,
+}
+
+impl Island {
+    pub fn layout(bar: Rect, output: Rect, scale: f64, level: bool, t: f64) -> Option<Self> {
+        // A vertical rail leaves the top bezel free. Use the very same
+        // horizontal spring and shoulders as a top bar, local to this output.
+        let rail = bar.height > bar.width;
+        let y = if rail {
+            output.y
+        } else {
+            snapped_edge(bar.y, bar.height, output.y, scale).max(output.y)
+        };
+        let width = if level { 340. } else { 292. };
+        let span = if rail { output.width } else { bar.width };
+        let w = (64. + t * (width - 64.))
+            .min(span)
+            .round()
+            .min(output.width.floor());
+        let h = (46. * t)
+            .round()
+            .min((output.y + output.height - y).floor());
+        if w <= 0. || h <= 0. {
+            return None;
+        }
+        let x = (output.center().0 - w / 2.)
+            .round()
+            .clamp(output.x, (output.x + output.width - w).max(output.x));
+        Some(Self {
+            rect: Rect::new(x, y, w, h),
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Frame {
+    pub island: Option<Island>,
+    pub needs_redraw: bool,
 }
 
 pub struct Pill {
@@ -74,8 +136,20 @@ impl Pill {
             .min(self.ramp)
     }
 
+    pub fn frame(&self, now: Duration, bar: Rect, output: Rect, scale: f64) -> Frame {
+        let Some((t, needs_redraw)) = self.sample(now) else {
+            return Frame::default();
+        };
+        // The first frame can be zero pixels wide/tall. It must still
+        // request the next frame, independently of the visible geometry.
+        Frame {
+            island: Island::layout(bar, output, scale, self.message.percent.is_some(), t),
+            needs_redraw,
+        }
+    }
+
     /// The steady interval sleeps until the one-shot timer starts the exit.
-    pub fn sample(&self, now: Duration) -> Option<(f64, bool)> {
+    fn sample(&self, now: Duration) -> Option<(f64, bool)> {
         let age = now.saturating_sub(self.start);
         if age >= self.duration {
             return None;
@@ -155,6 +229,7 @@ impl MediaQuery {
 }
 
 struct MediaJob {
+    press: Option<Press>,
     kind: OsdKind,
     microphone: bool,
     change: Command,
@@ -163,6 +238,7 @@ struct MediaJob {
 
 #[derive(Default)]
 struct MediaQueueState {
+    detent: Detent,
     jobs: VecDeque<MediaJob>,
     running: bool,
 }
@@ -172,6 +248,12 @@ pub struct Osd {
     pub pill: Option<Pill>,
     timer: Option<RegistrationToken>,
     media_queue: Arc<Mutex<MediaQueueState>>,
+}
+
+impl Osd {
+    pub(crate) fn media_busy(&self) -> bool {
+        self.media_queue.lock().is_ok_and(|queue| queue.running)
+    }
 }
 
 impl State {
@@ -230,20 +312,51 @@ impl State {
         self.schedule_all_outputs_redraw();
     }
 
+    pub fn volume_press(&mut self, action: soopr_ipc::VolumeAction) -> Result<(), String> {
+        self.queue_volume("wpctl", Press::new(action, false))
+    }
+
+    fn queue_volume(&mut self, program: &str, press: Press) -> Result<(), String> {
+        let mut query = Command::new(program);
+        query.args(["get-volume", SINK]);
+        let mut change = Command::new(program);
+        self.apply_session_env(&mut query);
+        self.apply_session_env(&mut change);
+        self.queue_media(MediaJob {
+            kind: OsdKind::Volume,
+            microphone: false,
+            press: Some(press),
+            change,
+            query: MediaQuery::Wpctl(query),
+        })
+        .then_some(())
+        .ok_or_else(|| "could not queue volume change".into())
+    }
+
     /// Run the configured media keybind sequentially off the Wayland thread and query the
     /// resulting level without racing out-of-order under rapid key-repeat bursts.
-    pub fn media_bind(&mut self, argv: &[String]) -> bool {
+    pub fn media_bind(&mut self, argv: &[String], is_repeat: bool) -> bool {
         let Some((program, args)) = argv.split_first() else {
             return false;
         };
-        if !self.core.config.osd.enabled || self.is_session_locked() {
-            return false;
-        }
         let name = std::path::Path::new(program)
             .file_name()
             .and_then(|p| p.to_str());
 
-        let (kind, microphone, mut query) = match name {
+        // Safety is independent of OSD visibility. Never fall back to an uncapped spawn.
+        if name == Some("wpctl")
+            && let Some(press) = Press::from_wpctl(args, is_repeat)
+        {
+            if let Err(error) = self.queue_volume(program, press) {
+                tracing::warn!("{error}");
+            }
+            return true;
+        }
+        if !self.core.config.osd.enabled || self.is_session_locked() {
+            return false;
+        }
+
+        let (kind, microphone, query) = match name {
             Some("wpctl")
                 if args
                     .first()
@@ -334,18 +447,20 @@ impl State {
             _ => return false,
         };
 
-        let _ = &mut query;
         let mut change = Command::new(program);
         change.args(args);
         self.apply_session_env(&mut change);
 
-        let job = MediaJob {
+        self.queue_media(MediaJob {
+            press: None,
             kind,
             microphone,
             change,
             query,
-        };
+        })
+    }
 
+    fn queue_media(&mut self, job: MediaJob) -> bool {
         let queue_arc = Arc::clone(&self.core.osd.media_queue);
         let should_spawn = {
             let Ok(mut guard) = queue_arc.lock() else {
@@ -386,6 +501,12 @@ impl State {
         if std::thread::Builder::new()
             .name("soopr-media".into())
             .spawn(move || {
+                let Ok(mut detent) = worker_queue
+                    .lock()
+                    .map(|mut q| std::mem::take(&mut q.detent))
+                else {
+                    return;
+                };
                 loop {
                     let next_job = {
                         let Ok(mut guard) = worker_queue.lock() else {
@@ -394,11 +515,18 @@ impl State {
                         if let Some(job) = guard.jobs.pop_front() {
                             job
                         } else {
+                            guard.detent = detent;
                             guard.running = false;
                             return;
                         }
                     };
                     let mut active = next_job;
+                    if let Some(press) = active.press.take() {
+                        if let Some((value, label)) = active.run_volume(&press, &mut detent) {
+                            let _ = sender.send((active.kind, value, label));
+                        }
+                        continue;
+                    }
                     let mut ok = active.change.status().is_ok_and(|st| st.success());
                     // Coalesce back-to-back repeats of the same target before reading level once.
                     loop {
@@ -407,7 +535,9 @@ impl State {
                                 return;
                             };
                             if guard.jobs.front().is_some_and(|j| {
-                                j.kind == active.kind && j.microphone == active.microphone
+                                j.press.is_none()
+                                    && j.kind == active.kind
+                                    && j.microphone == active.microphone
                             }) {
                                 guard.jobs.pop_front()
                             } else {
@@ -437,6 +567,49 @@ impl State {
     }
 }
 
+impl MediaJob {
+    fn run_volume(
+        &mut self,
+        press: &Press,
+        detent: &mut Detent,
+    ) -> Option<(String, Option<String>)> {
+        let MediaQuery::Wpctl(query) = &mut self.query else {
+            return None;
+        };
+        let read = |cmd: &mut Command| {
+            let out = cmd.output().ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let mut raw = read(query)?;
+        let level = wpctl_percent(&raw)?;
+        if let Some(args) = detent.command(press, level) {
+            if !self.change.args(args).status().is_ok_and(|st| st.success()) {
+                return None;
+            }
+            raw = read(query)?;
+            detent.observe(wpctl_percent(&raw)?);
+        } else if press.is_repeat {
+            // A blocked hold must not keep refreshing the island.
+            return None;
+        }
+        if let Some(progress) = detent.progress() {
+            return Some(("100".into(), Some(progress)));
+        }
+        read_level(OsdKind::Volume, &raw, false)
+    }
+}
+
+fn wpctl_percent(raw: &str) -> Option<u8> {
+    let level = raw.split_whitespace().nth(1)?.parse::<f64>().ok()?;
+    level.is_finite().then(|| {
+        (level * 100.)
+            .round()
+            .clamp(0., f64::from(MAX_BOOST_VOLUME)) as u8
+    })
+}
+
 fn read_level(kind: OsdKind, raw: &str, microphone: bool) -> Option<(String, Option<String>)> {
     if kind == OsdKind::Brightness {
         let percent = raw
@@ -448,18 +621,14 @@ fn read_level(kind: OsdKind, raw: &str, microphone: bool) -> Option<(String, Opt
         return Some((percent.min(100).to_string(), None));
     }
     let muted = raw.contains("[MUTED]");
-    let value = raw.split_whitespace().nth(1)?.parse::<f64>().ok()?;
+    let value = wpctl_percent(raw)?;
     let label = match (microphone, muted) {
         (true, true) => Some("Mic muted".into()),
         (true, false) => Some("Microphone".into()),
         (false, true) => Some("Muted".into()),
         _ => None,
     };
-    let pct = if muted {
-        0
-    } else {
-        (value * 100.).round().clamp(0., 100.) as u8
-    };
+    let pct = if muted { 0 } else { value };
     Some((pct.to_string(), label))
 }
 
@@ -480,7 +649,11 @@ fn read_pactl_level(
         (false, true) => Some("Muted".into()),
         _ => None,
     };
-    let pct = if muted { 0 } else { parsed_pct.min(100) as u8 };
+    let pct = if muted {
+        0
+    } else {
+        parsed_pct.min(u16::from(MAX_BOOST_VOLUME)) as u8
+    };
     Some((pct.to_string(), label))
 }
 
@@ -515,7 +688,85 @@ mod tests {
     }
 
     #[test]
+    fn both_morphs_stay_attached_through_overshoot_and_sleep_at_rest() -> Result<(), String> {
+        let ms = Duration::from_millis;
+        for (kind, value, label) in [
+            (OsdKind::Volume, "100", "Volume · 1/5"),
+            (OsdKind::Volume, "100", "Volume · 2/5"),
+            (OsdKind::Volume, "100", "Volume · 3/5"),
+            (OsdKind::Volume, "100", "Volume · 4/5"),
+            (OsdKind::Volume, "200", "Volume"),
+            (OsdKind::Volume, "0", "Muted"),
+            (OsdKind::Brightness, "55", "Brightness"),
+            (OsdKind::Custom, "On", "CapsLock"),
+            (OsdKind::Custom, "Off", "NumLock"),
+            (OsdKind::Custom, "Paused", "Media"),
+            (OsdKind::Caffeine, "On", "Caffeine"),
+        ] {
+            let msg = Message::new(kind, value.into(), Some(label.into()));
+            let pill = Pill::new(msg, ms(0), ms(1500), ms(180));
+            for scale in [1., 1.25, 1.5, 1.75, 2.] {
+                for width in [320., 1280.] {
+                    let output = Rect::new(-1280., 31., width, 720.);
+                    for (side, bar) in [
+                        (BarPosition::Left, Rect::new(-1271., 41., 35., 660.)),
+                        (BarPosition::Top, Rect::new(-1270., 40., width - 20., 27.)),
+                    ] {
+                        let frame = |t| pill.frame(ms(t), bar, output, scale);
+                        assert!(frame(0).needs_redraw && frame(0).island.is_none());
+                        let open = frame(180).island.ok_or("missing hold")?.rect;
+                        let early = frame(30).island.ok_or("missing entrance")?.rect;
+                        assert!(early.height < open.height);
+                        for t in 0..=180 {
+                            let enter = frame(t);
+                            let exit = frame(1500 - t);
+                            assert_eq!(enter.island, exit.island);
+                            assert_eq!(enter.needs_redraw, t < 180);
+                            assert_eq!(exit.needs_redraw, t > 0);
+                            let Some(Island { rect }) = enter.island else {
+                                continue;
+                            };
+                            assert!(rect.x >= output.x && rect.y >= output.y);
+                            assert!(rect.x + rect.width <= output.x + output.width);
+                            assert!(rect.y + rect.height <= output.y + output.height);
+                            let seam = if side == BarPosition::Left {
+                                0.
+                            } else {
+                                (9. * scale).round() + (bar.height * scale).round()
+                            };
+                            assert!(((rect.y - output.y) * scale - seam).abs() < 1e-6);
+                            assert!((rect.center().0 - output.center().0).abs() <= 0.5);
+                        }
+                        assert!(!frame(800).needs_redraw);
+                        for t in [1500, 1501, 5000] {
+                            assert!(!frame(t).needs_redraw && frame(t).island.is_none());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn media_readback_and_ipc_validation() {
+        for (pct, boosted) in [(100, false), (125, true), (200, true)] {
+            let (value, label) = read_level(
+                OsdKind::Volume,
+                &format!("Volume: {}", f64::from(pct) / 100.),
+                false,
+            )
+            .unwrap_or_default();
+            assert_eq!(
+                read_pactl_level(&format!("{pct}%"), "Mute: no", false),
+                Some((value.clone(), None))
+            );
+            assert!(OsdKind::Volume.validate(&value, None).is_ok());
+            let msg = Message::new(OsdKind::Volume, value, label);
+            assert_eq!(msg.boosted(), boosted);
+            assert_eq!(msg.percentage(), format!("{pct}%"));
+        }
+        assert!(OsdKind::Volume.validate("201", None).is_err());
         assert_eq!(
             read_level(OsdKind::Volume, "Volume: 0.67", false),
             Some(("67".into(), None))
@@ -594,6 +845,158 @@ mod tests {
             fs::remove_file(path)?;
         }
         fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn media_timer_cancels_on_release_and_volume_worker_only_boosts_on_taps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let (mut events, _display, mut state) = State::new_headless_for_test()?;
+        let dir = std::env::temp_dir().join(format!("soopr-boost-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let level = dir.join("level");
+        let program = dir.join("wpctl");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+f="$(dirname "$0")/level"
+v=$(cat "$f")
+if test "$1" = get-volume; then
+    echo "$v" >> "$(dirname "$0")/reads"
+    printf 'Volume: %d.%02d\n' "$((v / 100))" "$((v % 100))"
+    exit 0
+fi
+case "$5" in
+    5%+) v=$((v + 5));;
+    5%-) v=$((v - 5));;
+    *) exit 1;;
+esac
+case "$3" in
+    1.0) max=100;;
+    2.0) max=200;;
+    *) exit 1;;
+esac
+if test "$v" -gt "$max"; then v=$max; fi
+echo "$v" > "$f"
+"#,
+        )?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        // Exercise intercepted keyboard events through calloop and the worker.
+        // Each successful change reads twice, a blocked repeat reads once.
+        use smithay::backend::input::{InputTime, KeyState, Keycode};
+        let config = include_str!("../../../../defaults/soopr.toml")
+            .replace("\"wpctl\"", &format!("\"{}\"", program.display()));
+        state.core.keymap =
+            soopr_config::schema::parse_and_validate_str(&config, &dir.join("soopr.toml"))?.keymap;
+        Arc::make_mut(&mut state.core.config).input.repeat_delay_ms = 30;
+        for (code, start, end, steps) in [(115, 30, 100, 14), (114, 150, 0, 30)] {
+            fs::write(&level, start.to_string())?;
+            fs::write(dir.join("reads"), "")?;
+            let key = Keycode::new(code + 8);
+            state.handle_key(key, KeyState::Pressed, InputTime::now(), false);
+            assert!(state.core.media_repeat.is_some());
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            while std::time::Instant::now() < until {
+                events.dispatch(Duration::from_millis(40), &mut state)?;
+                if fs::read_to_string(dir.join("reads"))?.lines().count() >= steps * 2 + 2 {
+                    break;
+                }
+            }
+            state.handle_key(key, KeyState::Released, InputTime::now(), false);
+            assert!(state.core.media_repeat.is_none());
+            for _ in 0..30 {
+                events.dispatch(Duration::from_millis(10), &mut state)?;
+                if !state.core.osd.media_busy() {
+                    break;
+                }
+            }
+            assert!(!state.core.osd.media_busy());
+            let reads = fs::read_to_string(dir.join("reads"))?;
+            assert!(reads.lines().count() >= steps * 2 + 2);
+            let levels = reads
+                .lines()
+                .skip(1)
+                .step_by(2)
+                .take(steps)
+                .map(str::parse::<i32>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let expected = (1..=steps)
+                .map(|n| start + n as i32 * if code == 115 { 5 } else { -5 })
+                .collect::<Vec<_>>();
+            assert_eq!(levels, expected);
+            assert_eq!(fs::read_to_string(&level)?.trim(), end.to_string());
+            assert!(
+                state
+                    .core
+                    .osd
+                    .media_queue
+                    .lock()
+                    .is_ok_and(|q| q.detent.progress().is_none())
+            );
+            let until = std::time::Instant::now() + Duration::from_millis(120);
+            while std::time::Instant::now() < until {
+                events.dispatch(Duration::from_millis(30), &mut state)?;
+            }
+            assert_eq!(reads, fs::read_to_string(dir.join("reads"))?);
+        }
+        fs::write(&level, "98")?;
+        let mut press = |step: &str,
+                         repeat: bool,
+                         pct: u8,
+                         label: &str|
+         -> Result<(), Box<dyn std::error::Error>> {
+            state.clear_osd();
+            let argv = [
+                program.to_string_lossy().into_owned(),
+                "set-volume".into(),
+                "-l".into(),
+                "1.5".into(),
+                SINK.into(),
+                step.into(),
+            ];
+            assert!(state.media_bind(&argv, repeat));
+            for _ in 0..30 {
+                events.dispatch(Duration::from_millis(35), &mut state)?;
+                if repeat && step == "5%+" && pct >= 100 && !state.core.osd.media_busy() {
+                    assert!(state.core.osd.pill.is_none());
+                    assert_eq!(fs::read_to_string(&level)?.trim(), pct.to_string());
+                    return Ok(());
+                }
+                if state.core.osd.pill.is_some() {
+                    break;
+                }
+            }
+            let msg = &state
+                .core
+                .osd
+                .pill
+                .as_ref()
+                .ok_or("missing volume OSD")?
+                .message;
+            assert_eq!(msg.percentage(), format!("{pct}%"));
+            assert_eq!(msg.label, label);
+            assert_eq!(msg.boosted(), pct > 100);
+            Ok(())
+        };
+        press("5%+", false, 100, "Volume")?;
+        press("5%+", true, 100, "Volume")?;
+        for n in 1..=4 {
+            press("5%+", false, 100, &format!("Volume · {n}/5"))?;
+        }
+        press("5%+", false, 105, "Volume")?;
+        press("5%+", true, 105, "Volume")?;
+        for pct in (110..=200).step_by(5) {
+            press("5%+", false, pct, "Volume")?;
+            if pct == 130 || pct == 200 {
+                press("5%+", true, pct, "Volume")?;
+            }
+        }
+        press("5%-", true, 195, "Volume")?;
+        fs::write(&level, "105")?;
+        press("5%-", false, 100, "Volume")?;
+        press("5%+", false, 100, "Volume · 1/5")?;
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

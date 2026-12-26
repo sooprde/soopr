@@ -105,7 +105,7 @@ def color_values(query):
 
 ACTIONS = {
     **{name: ("soopr-quick-settings", "--expand", name) for name in ("wifi", "bluetooth", "hotspot")},
-    "lock": ("hyprlock",), "wallpaper": ("soopr-wallpaper-picker",),
+    "lock": ("soopr-lock",), "wallpaper": ("soopr-wallpaper-picker",),
     "night light": ("sooprctl", "night-light", "set", "toggle", "--persist"),
     "caffeine": ("sooprctl", "caffeine", "toggle"), "settings": ("soopr-settings",),
     **{name: ("sooprctl", "perf", "set", name.replace(" ", "_"), "--persist")
@@ -139,7 +139,20 @@ class Result:
 
 
 class Spotlight(popup.Panel):
-    hint = "↑ ↓   Select     ↵   Open or copy     Esc   Close"
+    hint = "↑ ↓   Select     Click or Enter   Open or copy     Esc   Close"
+
+    def result_row(self, main, item, index):
+        # One focusless button covers the padding, icon, title and detail.
+        main.add_css_class("result")
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda *_: self.hover(index))
+        main.add_controller(motion)
+        return main
+
+    def hover(self, index):
+        if self.index != index:
+            self.index = index
+            self.highlight()
 
     def __init__(self, window):
         self.apps = []

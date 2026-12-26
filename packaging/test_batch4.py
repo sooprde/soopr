@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -463,6 +463,18 @@ class SooprCatalogAndSha256Tests(unittest.TestCase):
 
 
 class SoopyUiTests(unittest.TestCase):
+    def test_store_user_catalog_never_routes_to_pkexec(self):
+        SoopyWindow = soopy_mod["SoopyWindow"]
+        window = Mock(busy_action=False)
+        for kind in ("theme", "tarball", "binary", "meta"):
+            app = Mock(source="soopr", install_type=kind)
+            SoopyWindow.trigger_install_or_update(window, app)
+            SoopyWindow.trigger_install_or_update(window, app, update=True)
+            SoopyWindow.trigger_remove(window, app)
+        self.assertEqual(window._run_soopr_install.call_count, 8)
+        self.assertEqual(window._run_soopr_remove.call_count, 4)
+        window.run_pacman_action.assert_not_called()
+
     def test_css_and_adaptive_presets_have_zero_errors(self):
         palettes = [
             ("#1e1e2e", "#f4f5ff", "#89b4fa", "#11111b", True),   # Dark / Mocha
@@ -609,6 +621,10 @@ class InstallerBatch4Tests(unittest.TestCase):
         self.assertIn("[Step 3/3]", tui_res.stdout)
         self.assertIn("catppuccin-mocha", tui_res.stdout)
         self.assertIn("Installing Soopy glass app shop", tui_res.stdout)
+        self.assertEqual(tui_res.stdout.count("Select [1-"), 4)
+        self.assertIn("systemctl enable greetd.service", tui_res.stdout)
+        for choice in ("Login Screen", "TTY1", "Keep existing Display Manager", "Launch soopr now?"):
+            self.assertNotIn(choice, tui_res.stdout)
 
     def test_staged_prebuilt_sha256_pass_reject_and_soopy_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -657,8 +673,15 @@ class InstallerBatch4Tests(unittest.TestCase):
                 dest_good / "usr/local/bin/sooprwm",
                 dest_good / "usr/local/bin/sooprctl",
                 dest_good / "usr/local/bin/sooprtheme",
+                dest_good / "usr/local/bin/soopr-greeter",
+                dest_good / "usr/local/bin/soopr-greeter-session",
+                dest_good / "etc/greetd/config.toml",
+                dest_good / "etc/soopr/greeter.toml",
                 dest_good / "usr/local/bin/soopy",
                 dest_good / "usr/local/bin/soopy_store.py",
+                dest_good / "etc/pam.d/soopr-lock",
+                dest_good / "etc/polkit-1/rules.d/50-soopr-soopy.rules",
+                dest_good / "usr/lib/systemd/system/soopr-hotspot.service",
                 dest_good / "usr/lib/soopr/soopy-helper",
                 dest_good / "usr/share/polkit-1/actions/org.soopr.soopy.policy",
                 dest_good / "usr/local/share/applications/soopy.desktop",
@@ -760,6 +783,10 @@ class InstallerBatch4Tests(unittest.TestCase):
                 subprocess.run(cmd, env=env, capture_output=True, text=True, check=True, timeout=30)
                 baks_second = sorted((xdg_cfg / "soopr").glob("soopr.toml.bak.*"))
                 self.assertEqual(baks_second, baks_first)
+                self.assertIn("sooprwm --greeter", (dest / "usr/local/bin/soopr-greeter-session").read_text())
+                self.assertIn('user = "greeter"', (dest / "etc/greetd/config.toml").read_text())
+                self.assertIn("surface_opacity = 0.48", (dest / "etc/soopr/greeter.toml").read_text())
+                self.assertFalse(list((dest / "etc").rglob("*.bak.*")))
 
 
 if __name__ == "__main__":

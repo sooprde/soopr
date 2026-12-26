@@ -89,7 +89,7 @@
         {
           "label": "󰌾  Lock",
           "type": "normal",
-          "command": "sh -c 'swaync-client -cp -sw; hyprlock'"
+          "command": "sh -c 'swaync-client -cp -sw; soopr-lock || hyprlock'"
         }
       ]
     },

@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Native ext-session-lock client. Only PAM success may unlock the session."""
+import os
+import pwd
+from pathlib import Path
+import sys
+
+if __name__ == "__main__":
+    import ctypes
+    import gi
+    try:
+        import pam
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+        gi.require_version("Gtk4SessionLock", "1.0")
+        from gi.repository import Gtk4SessionLock
+    except (ImportError, ValueError, OSError):
+        os.execlp("hyprlock", "hyprlock")
+
+import soopr_login as login
+from soopr_ui import Gdk, GLib, Gtk
+
+
+def verify_password(client, user, password):
+    # GTK consumes Enter. Preserve spaces, composed characters and UTF-8 verbatim.
+    if any(ch in password for ch in ("\x00", "\n", "\r")):
+        return False
+    if client.authenticate(user, password, service="soopr-lock", resetcreds=False):
+        return True
+    # Only bad credentials should be reported as a mistyped password.
+    if client.code in (7, 10):  # PAM_AUTH_ERR, PAM_USER_UNKNOWN
+        return False
+    return None
+
+
+class LockScreen:
+    def __init__(self, window, lock, authenticate):
+        self.lock, self.authenticate = lock, authenticate
+        self.form, self.power = login.surface(window, {}, locked=True)
+        self.prompt = login.Prompt(self.form, self.submit)
+        self.prompt.entry.grab_focus()
+        window.connect("close-request", lambda *_: True)
+
+    def submit(self):
+        if not self.lock.is_locked() or not self.form.get_sensitive():
+            return
+        password = self.prompt.entry.get_text()
+        self.prompt.entry.set_text("")
+        self.form.set_sensitive(False)
+
+        def check():
+            try:
+                return self.authenticate(password)
+            except Exception:
+                return None
+        login.work(check, self.finished)
+
+    def finished(self, success):
+        if success is True:
+            self.lock.unlock()
+        else:
+            self.form.set_sensitive(True)
+            self.prompt.feedback("Incorrect password" if success is False else "Authentication unavailable", True)
+            if not self.power.open:
+                self.prompt.entry.grab_focus()
+
+
+def main():
+    GLib.set_prgname("soopr-lock")
+    Gtk.init()
+    if not Gtk4SessionLock.is_supported() or not Path("/etc/pam.d/soopr-lock").is_file():
+        os.execlp("hyprlock", "hyprlock")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    loop = GLib.MainLoop()
+    lock = Gtk4SessionLock.Instance.new()
+
+    def authenticate(password):
+        return verify_password(pam.pam(), user, password)
+
+    def monitor(instance, output):
+        window = Gtk.Window(decorated=False, css_classes=["shell"])
+        instance.assign_window_to_monitor(window, output)
+        LockScreen(window, lock, authenticate)
+        window.present()
+
+    lock.connect("monitor", monitor)
+    lock.connect("failed", lambda *_: loop.quit())
+    lock.connect("unlocked", lambda *_: loop.quit())
+    if not lock.lock():
+        return 1
+    loop.run()
+    Gdk.Display.get_default().sync()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transient GTK 4 settings for soopr. All configuration writes go through sooprctl."""
+"""Transient GTK 4 settings for soopr. TOML writes go through sooprctl."""
 import argparse
 import codecs
 from datetime import datetime
@@ -22,9 +22,10 @@ import tomllib
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import soopr_network as network
-from soopr_wifi import WifiPanel, ellipsized
+from soopr_wifi import BluetoothPanel, HotspotPanel, WifiPanel, ellipsized
 import soopr_swap as swap
 import soopr_ui as ui
+import soopr_sound as sound
 
 import cairo
 import gi
@@ -47,6 +48,41 @@ PRESET_POLARITY = {"dark": "dark", "light": "light",
                    "catppuccin-mocha": "dark", "catppuccin-latte": "light"}
 AUTO_OPACITY = {"dark": {"glass": 0.48, "frosted": 0.74, "solid": 1.0},
                 "light": {"glass": 0.62, "frosted": 0.80, "solid": 1.0}}
+BACKEND_LABELS = {"zram": "Active: ZRAM", "zswap": "Active: Zswap + Disk Swap",
+                  "disk": "Active: Disk Swap", "none": "No Swap Active"}
+RECLAIM_HINTS = {
+    "zram": {
+        "conservative": "Keeps more pages in main RAM before compressing them into ZRAM.",
+        "balanced": "Compresses idle pages into ZRAM as active apps need more memory.",
+        "aggressive": "Compresses idle tabs and background apps into ZRAM earlier to free main RAM.",
+    },
+    "zswap": {
+        "conservative": "Favors main RAM and limits the Zswap cache to 15% of memory.",
+        "balanced": "Caches compressed pages in up to 20% of RAM before writing to disk.",
+        "aggressive": "Compresses idle pages sooner and lets Zswap use up to 30% of RAM.",
+    },
+    "disk": {
+        "conservative": "Keeps idle pages in RAM longer to minimize disk writes.",
+        "balanced": "Moves idle pages to disk as memory pressure rises.",
+        "aggressive": "Moves idle pages to disk earlier to free RAM for active apps.",
+    },
+}
+
+
+def reclaim_summary(kind, values):
+    parts = [f"{key}  {values[key] or '—'}" for key in ("swappiness", "page-cluster")]
+    if kind == "zswap":
+        pool = values["max_pool_percent"]
+        parts.append(f"Zswap pool  {pool}%" if pool else "Zswap pool  —")
+        if values["shrinker_enabled"]:
+            parts.append("Shrinker  " + values["shrinker_enabled"])
+        if (values["pool_total_size"] or "").isdecimal():
+            parts.append(f"{int(values['pool_total_size']) / 1048576:.1f} MiB used")
+    elif "ratio" in values:
+        parts.append(f"Compression  {values['ratio']:.2f}×")
+    return "    ·    ".join(parts)
+
+
 CATEGORIES = (
     ("Appearance", "appearance"),
     ("Display & Input", "display"),
@@ -56,6 +92,7 @@ CATEGORIES = (
     ("Security", "security"),
     ("System & Updates", "updates"),
     ("Swap / Memory", "swap"),
+    ("Sound", "sound"),
 )
 
 
@@ -146,7 +183,17 @@ def memory_icon(cr):
         cr.line_to(x, 16)
 
 
-ICON_PATHS = {"swap": memory_icon, "appearance": appearance, "display": display, "workspaces": workspaces,
+def sound_icon(cr):
+    for x, y in ((3, 6), (9, 12), (15, 8)):
+        cr.move_to(x, 2)
+        cr.line_to(x, y - 2)
+        cr.move_to(x, y + 2)
+        cr.line_to(x, 16)
+        cr.new_sub_path()
+        cr.arc(x, y, 1.8, 0, 2 * pi)
+
+
+ICON_PATHS = {"sound": sound_icon, "swap": memory_icon, "appearance": appearance, "display": display, "workspaces": workspaces,
               "clock": clock, "connectivity": connectivity, "security": security,
               "updates": updates}
 
@@ -180,6 +227,7 @@ window.settings { background: transparent; box-shadow: none; color: @window_fg_c
     font-family: Inter, "Noto Sans", sans-serif; font-size: 13px; }
 .settings .panel { background: @soopr_panel_bg; border: 1px solid @soopr_panel_border;
     border-radius: 18px; }
+window.settings.maximized .panel, window.settings.fullscreen .panel { border-radius: 0; border: none; }
 .settings .header { border-bottom: 1px solid @soopr_panel_border; padding: 0 16px 0 22px; }
 .settings .heading { font-weight: 700; font-size: 16px; }
 .settings .sidebar { background: @soopr_card_bg; border-right: 1px solid @soopr_panel_border;
@@ -203,6 +251,9 @@ window.settings { background: transparent; box-shadow: none; color: @window_fg_c
 .settings button.selected { background: @accent_bg_color; color: @accent_fg_color; }
 .settings .presets button { padding: 1px 7px; }
 .settings button.reset { color: @error_color; }
+.settings .card.reclaim { background: alpha(@window_bg_color, .48); border: none; padding-bottom: 12px; }
+.settings .reclaim button { outline: none; }
+.settings .reclaim button:focus-visible { box-shadow: inset 0 0 0 2px alpha(@accent, .45); }
 .settings .swap-info button { padding: 3px; min-width: 26px; border-radius: 50%; }
 .settings spinbutton {
     background: alpha(@window_fg_color, .07); border: 1px solid @soopr_panel_border;
@@ -215,10 +266,12 @@ window.settings { background: transparent; box-shadow: none; color: @window_fg_c
 }
 .settings spinbutton > text { padding: 0 10px; font-variant-numeric: tabular-nums; }
 .settings spinbutton > button {
-    min-width: 26px; border-radius: 50%; background: alpha(@window_fg_color, .08);
+    min-width: 28px; min-height: 28px; padding: 0; border-radius: 9999px;
+    background: alpha(@window_fg_color, .08);
     margin-left: 3px;
 }
 .settings spinbutton > button:hover { background: alpha(@accent_bg_color, .28); }
+.settings .inline + .inline { border-top: 1px solid @soopr_panel_border; padding-top: 12px; }
 .settings .net-row { background: transparent; padding: 4px 9px; }
 .settings .net-row:hover { background: alpha(@window_fg_color, .10); }
 .settings .net-row.connected { background: alpha(@accent_bg_color, .16); }
@@ -233,7 +286,7 @@ window.settings { background: transparent; box-shadow: none; color: @window_fg_c
 .settings button.refresh { font-size: 12px; min-height: 24px; }
 .settings scale { padding: 8px; }
 .settings scale trough { background: alpha(@window_fg_color, .17); min-height: 6px; border: none; }
-.settings scale highlight, .settings switch:checked { background: @accent_bg_color; }
+.settings scale highlight { background: @accent_bg_color; }
 .settings scale slider { min-height: 16px; min-width: 16px; margin: -5px;
     border: none; background: white; box-shadow: 0 1px 4px alpha(black, .25); }
 .settings .panel.auth { padding: 22px; background: mix(@window_bg_color, @soopr_panel_bg, .55); }
@@ -294,8 +347,29 @@ def launch(*args):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+MANAGERS = {
+    "soopr-files": ("Soopr Files", "soopr-files.desktop"),
+    "dolphin": ("Dolphin", "org.kde.dolphin.desktop"),
+    "thunar": ("Thunar", "thunar.desktop"),
+    "nautilus": ("Nautilus", "org.gnome.Nautilus.desktop"),
+}
+
+
 def persist(key, value):
-    run("sooprctl", "set-config", key, json.dumps(value), "--persist", timeout=4)
+    previous = None
+    if key == "default_apps.file_manager":
+        previous = run("xdg-mime", "query", "default", "inode/directory")
+        run("xdg-mime", "default", MANAGERS[value][1], "inode/directory")
+    try:
+        run("sooprctl", "set-config", key, json.dumps(value), "--persist", timeout=4)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        if previous:
+            run("xdg-mime", "default", previous, "inode/directory")
+        raise
+    # SetConfig already applies the validated input settings in sooprwm.
+    # The theme transaction publishes both panel files before signaling Waybar.
+    if key == "appearance.bar_position":
+        run("sooprtheme", "reload", timeout=50)
     if key == "appearance.activate_linux_watermark":
         run("sooprctl", "reload")
 
@@ -307,7 +381,7 @@ def hypridle_config(seconds, source=""):
     if not re.search(r"(?m)^\s*general\s*\{", source):
         source = """# Default soopr hypridle configuration (powered by ext-idle-notify-v1 + sooprctl DPMS)
 general {
-    lock_cmd = pidof hyprlock || hyprlock
+    lock_cmd = soopr-lock
     before_sleep_cmd = loginctl lock-session
     after_sleep_cmd = sooprctl dispatch dpms on
     ignore_dbus_inhibit = false
@@ -315,7 +389,8 @@ general {
 }
 
 """ + source
-    managed = r"(?m)^[ \t]*on-timeout\s*=\s*(?:loginctl lock-session|hyprlock|sooprctl dispatch dpms off)\s*(?:#.*)?$"
+    source = source.replace("lock_cmd = pidof hyprlock || hyprlock", "lock_cmd = soopr-lock")
+    managed = r"(?m)^[ \t]*on-timeout\s*=\s*(?:loginctl lock-session|soopr-lock|hyprlock|sooprctl dispatch dpms off)\s*(?:#.*)?$"
     source = re.sub(r"(?ms)^[ \t]*listener\s*\{.*?^[ \t]*\}[ \t]*\n?",
                     lambda m: "" if re.search(managed, m[0]) else m[0], source).rstrip()
     if not seconds:
@@ -395,7 +470,13 @@ def sync_waybar_clock():
     path = (Path(GLib.get_user_config_dir()) / "waybar/config.jsonc").resolve()
     if not path.is_file():
         return
-    settings = tomllib.loads(CONFIG.read_text()).get("clock", {})
+    config = tomllib.loads(CONFIG.read_text())
+    if config.get("appearance", {}).get("bar_position") == "left":
+        # The two-line clock has a fixed format. Update the saved horizontal one.
+        path = path.with_name("soopr-top.jsonc")
+        if not path.is_file():
+            return
+    settings = config.get("clock", {})
     source = path.read_text()
     updated = waybar_clock(source, settings.get("use_24h", False), settings.get("show_seconds", False))
     if updated != source:
@@ -542,10 +623,10 @@ def lock_screen(config):
         if (binding.get("key", "").lower() == "l" and binding.get("mods") == ["SUPER"]
                 and isinstance(action, dict)):
             command = action.get("spawn", [])
-            if command and Path(command[0]).name in ("swaylock", "hyprlock", "gtklock"):
+            if command and Path(command[0]).name in ("soopr-lock", "swaylock", "hyprlock", "gtklock"):
                 launch(*command)
                 return
-    launch("swaylock" if shutil.which("swaylock") else "hyprlock")
+    launch("soopr-lock")
 
 
 def socket_status():
@@ -658,7 +739,7 @@ class UpdatePanel(Gtk.Box):
         self.append(self.output)
         self.load()
 
-    def load(self):
+    def load(self, auto=False):
         self.details.set_expanded(False)
         self.details.set_child(None)
         self.timestamp.set_text("")
@@ -671,7 +752,9 @@ class UpdatePanel(Gtk.Box):
             if cache["status"] != "ok":
                 self.summary.add_css_class("error")
                 self.summary.set_text("Offline · Try again later" if cache["status"] == "offline"
-                                      else "Update check failed")
+                                      else cache.get("error") or "Update check failed")
+                if auto and cache["status"] == "offline":
+                    self.refresh(automatic=True)
                 return
             packages = cache["packages"]
             if not isinstance(packages, list) or len(packages) != cache["count"]:
@@ -684,9 +767,11 @@ class UpdatePanel(Gtk.Box):
                 self.details.set_child(self.package_list)
                 self.summary.set_text("1 update available" if count == 1 else f"{count} updates available")
             else:
-                self.summary.set_text("System is up to date")
+                self.summary.set_text("Up to date")
         except FileNotFoundError:
             self.summary.set_text("No update check yet")
+            if auto:
+                self.refresh(automatic=True)
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
             self.summary.add_css_class("error")
             self.summary.set_text("Unable to read update information")
@@ -706,14 +791,17 @@ class UpdatePanel(Gtk.Box):
         self.progress.pulse()
         return True
 
-    def refresh(self):
+    def refresh(self, automatic=False):
+        if self.upgrading or (automatic and self.timer):
+            return
         self.busy("Checking for updates…")
 
         def done(*_):
             self.load()
             self.busy()
 
-        self.window.submit(lambda: run("soopr-check-updates", timeout=60), done,
+        mode = "--if-online" if automatic else "--now"
+        self.window.submit(lambda: run("soopr-check-updates", mode, timeout=105), done,
                            queue=self.window.updates, on_error=done)
 
     def append_log(self, text):
@@ -747,14 +835,21 @@ class UpdatePanel(Gtk.Box):
                               finished, self.append_log)
 
 
-def control_icon(close):
+def control_icon(action):
     def paint(widget, cr, width, height):
         Gdk.cairo_set_source_rgba(cr, widget.get_color())
         cr.translate(width / 2, height / 2)
         cr.set_line_width(1.65)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        if close:
+        if action == "Maximize":
+            cr.rectangle(-4, -4, 8, 8)
+        elif action == "Restore":
+            cr.rectangle(-4.5, -2.5, 7, 7)
+            cr.move_to(-2.5, -4.5)
+            cr.line_to(4.5, -4.5)
+            cr.line_to(4.5, 2.5)
+        elif action == "Close":
             cr.move_to(-4, -4)
             cr.line_to(4, 4)
             cr.move_to(4, -4)
@@ -790,8 +885,20 @@ class Connectivity(WifiPanel):
             self.radios[key] = status, toggle, toggle.connect("notify::active", self.change, key)
         self.subpanel_box = column(7, margin_top=10, margin_bottom=12, css_classes=["inline"])
         window.card.append(self.subpanel_box)
+        self.bluetooth = BluetoothPanel(self)
+        self.bluetooth.box.add_css_class("inline")
+        window.card.append(self.bluetooth.box)
+        self.hotspot = HotspotPanel(self, self.update)
+        self.hotspot.box.add_css_class("inline")
+        window.card.append(self.hotspot.box)
         self.poll()
-        GLib.timeout_add_seconds(5, self.poll)
+        self.poll_source = GLib.timeout_add_seconds(5, self.poll)
+
+    def close(self):
+        if self.poll_source:
+            GLib.source_remove(self.poll_source)
+            self.poll_source = 0
+        self.bluetooth.close()
 
     def current(self):
         return not self.window.closed and self.window.page == self.page
@@ -811,7 +918,7 @@ class Connectivity(WifiPanel):
                            on_error=finished)
 
     def snapshot(self):
-        return network.query_connectivity_snapshot(list_bt_devices=False)
+        return network.query_connectivity_snapshot(inspect_hotspot=True)
 
     def poll(self):
         if not self.current():
@@ -822,10 +929,14 @@ class Connectivity(WifiPanel):
 
     def update(self, snap, force=False):
         old, self.conn_state = self.conn_state, snap
+        self.hotspot.render()
+        if (not self.bluetooth.box.get_first_child() or old["bt_powered"] != snap["bt_powered"]
+                or old["bt_available"] != snap["bt_available"] or old["bt_connected"] != snap["bt_connected"]):
+            self.bluetooth.refresh()
         for key, (status, toggle, handler) in self.radios.items():
             if key == "wifi":
                 enabled, available = snap["wifi_enabled"], bool(snap["wifi_backend"])
-                detail = snap["wifi_ssid"] or ("Hotspot active" if snap["hotspot_active"] else "")
+                detail = network.wifi_detail(snap) or ("Hotspot active" if snap["hotspot_active"] else "")
             else:
                 enabled, available, detail = snap["bt_powered"], snap["bt_available"], ""
             status.set_text(detail or (("On" if enabled else "Off") if available else "Check service"))
@@ -874,9 +985,11 @@ class Settings(Gtk.ApplicationWindow):
     def __init__(self, app, tab=None):
         monitor = Gdk.Display.get_default().get_monitors().get_item(0)
         width = min(840, monitor.get_geometry().width - 24) if monitor else 840
-        super().__init__(application=app, title="Settings", decorated=False, resizable=False,
+        super().__init__(application=app, title="Settings", decorated=False, resizable=True,
                          default_width=width, default_height=560, css_classes=["settings"])
         self.closed = False
+        self.equalizer = None
+        self.wireless = None
         self.pending = {}
         self.theme_jobs = 0
         self.clock_timer = None
@@ -918,17 +1031,22 @@ class Settings(Gtk.ApplicationWindow):
         self.notice.set_ellipsize(Pango.EllipsizeMode.END)
         header.append(self.notice)
         controls = Gtk.Box(spacing=6)
-        for tooltip, action in (("Minimize", self.minimize), ("Close", self.close)):
+        for tooltip, action in (("Minimize", self.minimize), ("Maximize", self.toggle_maximize),
+                                ("Close", self.close)):
             control = button("", action, "close")
-            control.set_child(control_icon(tooltip == "Close"))
+            control.set_child(control_icon(tooltip))
+            if tooltip == "Maximize":
+                self.maximize_button = control
+                self.connect("notify::maximized", self.sync_maximize)
             control.set_tooltip_text(tooltip)
             controls.append(control)
         header.append(controls)
-        body.append(header)
+        body.append(Gtk.WindowHandle(child=header))
         main = Gtk.Box(vexpand=True)
         body.append(main)
         sidebar = column(4, width_request=205 if width >= 840 else 172, css_classes=["sidebar"])
-        main.append(sidebar)
+        main.append(Gtk.ScrolledWindow(child=sidebar, propagate_natural_width=True,
+                                        hscrollbar_policy=Gtk.PolicyType.NEVER))
         self.nav = []
         for index, (name, icon) in enumerate(CATEGORIES):
             item = button("", lambda i=index: self.show_page(i), "nav")
@@ -938,17 +1056,28 @@ class Settings(Gtk.ApplicationWindow):
             item.set_child(content)
             sidebar.append(item)
             self.nav.append(item)
-        self.scroll = Gtk.ScrolledWindow(hexpand=True, kinetic_scrolling=True,
-                                         hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.scroll = Gtk.ScrolledWindow(hexpand=True, kinetic_scrolling=True)
         pointer(self.scroll.get_vscrollbar())
         adj = self.scroll.get_vadjustment()
         adj.connect("changed", self.scroll_step)
         main.append(self.scroll)
         self.read_config()
         self.load_style()
-        self.show_page({"workspaces": 2, "date-time": 3, "security": 5, "swap": 7}.get(tab, 0))
+        self.show_page({"workspaces": 2, "date-time": 3, "connectivity": 4, "security": 5, "swap": 7,
+                        "sound": 8, "equalizer": 8}.get(tab, 0))
         for queue in (self.edits, self.actions, self.reads, self.updates):
             Thread(target=worker, args=(queue,), daemon=queue is not self.edits).start()
+
+    def toggle_maximize(self):
+        if self.is_maximized():
+            self.unmaximize()
+        else:
+            self.maximize()
+
+    def sync_maximize(self, *_):
+        action = "Restore" if self.is_maximized() else "Maximize"
+        self.maximize_button.set_tooltip_text(action)
+        self.maximize_button.set_child(control_icon(action))
 
     def set_app_id(self, *_):
         surface = self.get_surface()
@@ -971,9 +1100,13 @@ class Settings(Gtk.ApplicationWindow):
             return True
         self.update_panel.busy()
         self.closed = True
+        if self.wireless:
+            self.wireless.close()
         self.tick_clock = None
         self.update_clock_timer()
         self.monitor.cancel()
+        if self.equalizer is not None:
+            self.equalizer.close()
         self.flush_sliders()
         for queue in (self.edits, self.actions, self.reads, self.updates):
             queue.put(None)
@@ -1043,7 +1176,7 @@ class Settings(Gtk.ApplicationWindow):
 """
         if "@define-color accent " not in theme:
             theme += "\n@define-color accent @accent_bg_color;"
-        self.provider.load_from_string(ui.FALLBACK + theme + ui.BASE + CSS)
+        self.provider.load_from_string(ui.FALLBACK + theme + ui.BASE + CSS + sound.CSS)
 
     def message(self, text, error=False):
         self.notice.set_text(text.replace("\n", " "))
@@ -1139,7 +1272,20 @@ class Settings(Gtk.ApplicationWindow):
         entry.grab_focus()
         dialog.present()
 
+    def sound_page(self):
+        self.page.append(label("Sound", "section"))
+        if self.equalizer is None:
+            self.equalizer = sound.Equalizer(lambda err: self.message(err, bool(err)))
+        self.page.append(self.equalizer)
+
     def show_page(self, index):
+        if self.wireless:
+            self.wireless.close()
+            self.wireless = None
+        if self.equalizer is not None and self.equalizer.get_parent():
+            if self.equalizer.pending:
+                self.equalizer.flush()
+            self.page.remove(self.equalizer)
         self.flush_sliders()
         self.index = index
         for i, item in enumerate(self.nav):
@@ -1152,7 +1298,7 @@ class Settings(Gtk.ApplicationWindow):
         self.scroll.get_vadjustment().set_value(0)
         self.tick_clock = None
         (self.appearance, self.display, self.workspaces, self.date_time, self.connectivity,
-         self.security, self.system, self.swap_page)[index]()
+         self.security, self.system, self.swap_page, self.sound_page)[index]()
         self.update_clock_timer()
 
     def group(self, title):
@@ -1271,7 +1417,10 @@ class Settings(Gtk.ApplicationWindow):
         def update(widget, write=True):
             raw = widget.get_value()
             value = round(raw, 2) if isinstance(default, float) else round(raw)
-            number.set_text(f"{value:.0%}" if step < 1 else f"{value:.0f}{unit}")
+            if step < 1 and key.startswith("input."):
+                number.set_text(f"{value:.2f}{unit}")
+            else:
+                number.set_text(f"{value:.0%}" if step < 1 else f"{value:.0f}{unit}")
             if write:
                 if key in self.pending:
                     GLib.source_remove(self.pending.pop(key)[0])
@@ -1288,6 +1437,8 @@ class Settings(Gtk.ApplicationWindow):
 
         box.append(scale)
         box.append(number)
+        if key.startswith("input.accel_speed"):
+            box.append(button("Reset", lambda: scale.set_value(default)))
         self.row(title, box)
         return box, set_value
 
@@ -1343,8 +1494,17 @@ class Settings(Gtk.ApplicationWindow):
                 self.change(key, "auto")
 
         opacity_box.prepend(button("Auto", reset_opacity))
-        self.row("Wallpaper", button("Choose Wallpaper...", lambda: self.submit(
-            lambda: launch("soopr-wallpaper-picker"))))
+        self.row("Wallpaper", button("Choose Wallpaper...", self.choose_wallpaper))
+        self.group("Panel")
+        self.row("Panel Position", self.choices(
+            {"top": "Top", "left": "Left"}, self.value("appearance.bar_position", "top"),
+            lambda position: self.change("appearance.bar_position", position)))
+        self.group("Default Apps")
+        self.default_app("Default File Manager", "file_manager",
+                         {key: title for key, (title, _) in MANAGERS.items()
+                          if key == "soopr-files" or shutil.which(key)})
+        self.default_app("Default File Picker", "file_picker",
+                         {"soopr-files": "Soopr Files", "gtk": "System GTK Dialog"})
         self.group("Night Light")
         self.switch("Night Light", "night_light.enabled", False)
         self.slider("Color Temperature", "night_light.temperature_k", 2500, 6500, 4500, " K")
@@ -1355,6 +1515,22 @@ class Settings(Gtk.ApplicationWindow):
         self.slider("Corner Radius", "decoration.corner_radius", 0, 24, 10.0, " px")
         self.slider("Window Gaps", "general.gaps_in", 0, 32, 5.0, " px")
         self.slider("Cursor Size", "theme.cursor_size", 16, 48, 24, " px")
+
+    def default_app(self, title, name, options):
+        key = "default_apps." + name
+        keys = list(options)
+        active = self.value(key, "soopr-files")
+        selector = pointer(Gtk.DropDown(model=Gtk.StringList.new(list(options.values())),
+                                        valign=Gtk.Align.CENTER))
+        selector.set_selected(keys.index(active) if active in keys else 0)
+        selector.connect("notify::selected", lambda widget, _: self.change(key, keys[widget.get_selected()]))
+        self.row(title, selector)
+
+    def choose_wallpaper(self):
+        try:
+            launch("soopr-wallpaper-picker")
+        except OSError as error:
+            self.message(str(error), True)
 
     def display(self):
         self.group("Displays")
@@ -1391,9 +1567,21 @@ class Settings(Gtk.ApplicationWindow):
         self.group("Keyboard")
         self.slider("Keyboard Repeat Rate", "input.repeat_rate_hz", 1, 200, 35, " Hz")
         self.slider("Repeat Delay", "input.repeat_delay_ms", 50, 5000, 220, " ms", 10)
-        self.group("Touchpad")
-        self.switch("Natural Scroll", "input.natural_scroll_touchpad", True)
-        self.switch("Tap to Click", "input.tap_to_click", True)
+        self.group("Pointer")
+        self.switch("Shake to Locate Cursor", "input.shake_cursor", True)
+        self.slider("Maximum Cursor Size", "input.shake_cursor_max_size", 96, 320, 300, " px")
+        self.page.append(label("Mouse & Touchpad", "section"))
+        for device, suffix in (("Mouse", ""), ("Touchpad", "_touchpad")):
+            self.group(device)
+            self.slider("Cursor Sensitivity", "input.accel_speed" + suffix, -1, 1, 0.0, step=0.05)
+            self.slider("Scroll Sensitivity", "input.scroll_factor" + suffix, 0.25, 3, 1.0, "×", 0.05)
+            key = "input.accel_profile" + suffix
+            profile = self.value(key, self.value("input.accel_profile", "adaptive"))
+            self.row("Pointer Acceleration", self.choices(
+                {"adaptive": "Adaptive", "flat": "Flat"}, profile,
+                lambda value, key=key: self.change(key, value)))
+            self.switch("Natural Scrolling", "input.natural_scroll" + suffix, bool(suffix))
+        self.switch("Tap-to-Click", "input.tap_to_click", True)
 
     def workspaces(self):
         page = self.page
@@ -1646,7 +1834,7 @@ class Settings(Gtk.ApplicationWindow):
 
     def connectivity(self):
         self.group("Wireless")
-        Connectivity(self)
+        self.wireless = Connectivity(self)
 
     def security(self):
         self.group("Session security")
@@ -1688,54 +1876,107 @@ class Settings(Gtk.ApplicationWindow):
         self.card.append(summary)
         self.card.append(state)
 
+        self.group("Background Compression & Reclaim")
+        self.card.add_css_class("reclaim")
+        badge = label("", "badge", valign=Gtk.Align.CENTER)
+        self.row("Detected Backend", badge)
+        hint = label("", "detail", wrap=True, margin_top=8)
+        effective = label("", "detail", wrap=True, margin_top=6)
+        fields = {}
+
+        def choose_profile(profile):
+            def change():
+                return run("/usr/bin/pkexec", "/usr/lib/soopr/soopr-swap-helper",
+                           "set-profile", profile, timeout=None)
+
+            def finished(result):
+                refresh()
+                self.message(result)
+
+            self.message("Authorizing memory profile…")
+            self.submit(change, finished, control=page, on_error=refresh)
+
+        selector = self.choices({key: key.title() for key in swap.PROFILES}, None, choose_profile)
+        selector.add_css_class("segments")
+        selector.set_homogeneous(True)
+        for widget in (selector, hint, effective):
+            self.card.append(widget)
+
         def refresh():
             if self.closed or self.page != page:
                 return False
-            if self.is_active() or not self.get_mapped():
-                try:
-                    total, used, size, taken = swap.usage(swap.memory())
-                    paths = swap.devices()
-                    mode = swap.mode(paths, swap.enabled())
-                    summary.set_text(f"{mode}     RAM  {used / 1048576:.1f} / {total / 1048576:.1f} GiB"
-                                     f"     Swap  {taken / 1024:.0f} / {size / 1024:.0f} MiB")
-                    if mode in ("None", "ZRAM", "Conflicting swap devices"):
-                        status = "Unavailable · requires disk swap"
-                    elif "disk" not in Path("/sys/power/state").read_text().split():
-                        status = "Unavailable · kernel lacks disk sleep"
-                    elif Path("/sys/power/resume").read_text().strip() == "0:0":
-                        status = "Check resume device and offset"
-                    elif swap.DISK in paths and Path("/sys/power/resume_offset").read_text().strip() == "0":
-                        status = "Check resume_offset"
-                    elif size - taken < used:
-                        status = "Check free disk swap space"
+            try:
+                paths = swap.devices()
+                cached = swap.enabled()
+                kind = swap.backend(paths, cached)
+                profile = swap.saved_profile()
+                values = swap.live_settings(kind, paths)
+                badge.set_text(BACKEND_LABELS[kind])
+                selector.set_sensitive(kind != "none")
+                for key, item in zip(swap.PROFILES, selector):
+                    if key == profile:
+                        item.add_css_class("selected")
                     else:
-                        status = "Resume configured · confirm availability in Power"
-                    pool = ""
-                    if mode == "Zswap + Swapfile":
-                        limit = (swap.ZSWAP / "max_pool_percent").read_text().strip()
-                        pool = f"Pool limit {limit}%     "
-                    state.set_text(pool + "Hibernate   " + status)
-                except (OSError, ValueError) as error:
-                    state.set_text(str(error))
+                        item.remove_css_class("selected")
+                fields["zswap_max_pool_percent"].set_value(swap.POOLS[profile])
+                if kind == "none":
+                    hint.set_text("Enable swap below to choose a memory profile.")
+                else:
+                    detail = RECLAIM_HINTS[kind][profile]
+                    vm, params = swap.profile_settings(kind, profile, values.get("shrinker_enabled") is not None)
+                    if any(values[key] != str(value) for key, value in (vm | params).items() if key in values):
+                        detail += " Live settings differ. Select the profile to apply it."
+                    hint.set_text(detail)
+                effective.set_text(reclaim_summary(kind, values))
+            except (OSError, ValueError) as error:
+                selector.set_sensitive(False)
+                badge.set_text("Unavailable")
+                hint.set_text(str(error))
+                effective.set_text("")
+                return True
+            try:
+                total, used, size, taken = swap.usage(swap.memory())
+                summary.set_text(f"RAM  {used / 1048576:.1f} / {total / 1048576:.1f} GiB"
+                                 f"     Swap  {taken / 1024:.0f} / {size / 1024:.0f} MiB")
+                if kind in ("none", "zram"):
+                    status = "Unavailable · requires disk swap"
+                elif "disk" not in Path("/sys/power/state").read_text().split():
+                    status = "Unavailable · kernel lacks disk sleep"
+                elif Path("/sys/power/resume").read_text().strip() == "0:0":
+                    status = "Check resume device and offset"
+                elif swap.DISK in paths and Path("/sys/power/resume_offset").read_text().strip() == "0":
+                    status = "Check resume_offset"
+                elif size - taken < used:
+                    status = "Check free disk swap space"
+                else:
+                    status = "Resume configured · confirm availability in Power"
+                state.set_text("Hibernate   " + status)
+            except (OSError, ValueError) as error:
+                state.set_text(str(error))
             return True
 
-        refresh()
-        GLib.timeout_add_seconds(5, refresh)
-        self.group("Swap profile")
+        def tick():
+            if self.closed or self.page != page:
+                return False
+            return not self.is_active() or refresh()
+
+        self.group("Swap devices")
         mode = self.value("swap.mode", "zram")
-        fields = {}
         note = label("", "detail", wrap=True, max_width_chars=55, selectable=True)
 
         def select(key):
             nonlocal mode
             mode = key
             for name, spin in fields.items():
-                spin.set_sensitive((name == "zram_size_mb") == (key == "zram"))
+                spin.set_sensitive(key != "none" and (name == "zram_size_mb") == (key == "zram"))
+            if key == "none":
+                note.set_text("Drain managed swap and remove its swapfile. Hibernate will be unavailable.")
+                return
             note.set_text("Compressed RAM only. Hibernate will be unavailable." if key == "zram" else
                           "Allow enough disk space for Hibernate. Apply to get resume and "
                           "resume_offset parameters for your bootloader.")
 
-        controls = self.choices({"zram": "ZRAM", "zswap": "Zswap + Disk Swapfile"}, mode, select)
+        controls = self.choices({"zram": "ZRAM", "zswap": "Zswap + Disk Swapfile", "none": "Off"}, mode, select)
         info = pointer(Gtk.MenuButton(child=ui.vector("info", 22), valign=Gtk.Align.CENTER,
                                       css_classes=["swap-info"], tooltip_text="Compare swap modes"))
         popover = Gtk.Popover(position=Gtk.PositionType.BOTTOM)
@@ -1757,17 +1998,33 @@ class Settings(Gtk.ApplicationWindow):
             spin = Gtk.SpinButton.new_with_range(low, high, 1 if high < 100 else 128)
             spin.set_value(self.value("swap." + key, default))
             spin.set_valign(Gtk.Align.CENTER)
+            ui.center_steppers(spin)
             spin.set_numeric(True)
             spin.set_width_chars(6)
             spin.set_alignment(1.0)
             fields[key] = spin
-            self.row(title, spin)
+            detail = None
+            if key == "zswap_max_pool_percent":
+                # A read-only preview of the limit applied on the next switch.
+                spin.set_editable(False)
+                spin.set_can_target(False)
+                spin.set_focusable(False)
+                for child in spin:
+                    if isinstance(child, Gtk.Button):
+                        child.set_visible(False)
+                detail = "Set by the memory profile above"
+            self.row(title, spin, detail)
         select(mode)
+        refresh()
+        GLib.timeout_add_seconds(5, tick)
 
         def apply():
             args = [mode, *(str(spin.get_value_as_int()) for spin in fields.values())]
             try:
-                swap.validate(args)
+                if mode == "none":
+                    args = ["disable"]
+                else:
+                    swap.validate(args)
                 swap.guard(swap.memory())
             except (ValueError, OSError) as error:
                 self.message(str(error), True)
@@ -1776,6 +2033,8 @@ class Settings(Gtk.ApplicationWindow):
 
             def change():
                 result = run("/usr/bin/pkexec", "/usr/lib/soopr/soopr-swap-helper", *args, timeout=None)
+                if args == ["disable"]:
+                    return result
                 try:
                     run("sooprctl", "config", "swap", *args)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -1794,9 +2053,12 @@ class Settings(Gtk.ApplicationWindow):
                     spin.set_sensitive(False)
                 controls.set_sensitive(False)
 
+            def failed():
+                refresh()
+                note.set_text(self.notice.get_text())
+
             self.message("Authorizing swap change…")
-            self.submit(change, finished, control=page,
-                        on_error=lambda: note.set_text(self.notice.get_text()))
+            self.submit(change, finished, control=page, on_error=failed)
 
         footer = Gtk.Box(spacing=12)
         note.set_hexpand(True)
@@ -1824,7 +2086,7 @@ class Settings(Gtk.ApplicationWindow):
         if parent := panel.get_parent():
             parent.remove(panel)
         if not panel.timer:
-            panel.load()
+            panel.load(auto=True)
         self.card.append(panel)
         self.group("Configuration")
         self.row("Apply Changes", button("Reload Config", lambda: self.submit(
@@ -2049,7 +2311,8 @@ def test_workspace_page():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tab", choices=["date-time", "workspaces", "security", "swap"])
+    parser.add_argument("--tab", "--page", choices=["date-time", "workspaces", "connectivity",
+                                                    "security", "swap", "sound", "equalizer"])
     args = parser.parse_args()
     GLib.set_prgname(APP_ID)
     try:

@@ -120,7 +120,9 @@ impl CoreState {
             .monitors
             .iter()
             .find(|(_, m)| m.logical_rect.contains_point(x, y))?;
-        let target = zone(mon.logical_rect, x, y, self.config.floating)?;
+        let area = mon.non_exclusive_rect.unwrap_or(mon.logical_rect);
+        // Both the panel seam and the physical edge remain reachable drag targets.
+        let target = zone(area, x.max(area.x), y.max(area.y), self.config.floating)?;
         let rect = self.snap_rect(id, output, target)?;
         Some(Preview {
             output,
@@ -191,6 +193,7 @@ impl State {
                 .get(ws)
                 .and_then(|w| w.floating.raw_local_rect_of(&id));
         }
+        win.restore_tiled = false;
         win.snap = Some(target);
         win.is_maximized = target == SnapTarget::Top;
         resize_floating(&mut self.core.layout, id, rect);
@@ -226,6 +229,15 @@ impl State {
         }
         win.snap = None;
         win.is_maximized = false;
+        if std::mem::take(&mut win.restore_tiled)
+            && drag.is_none()
+            && win.applied_workspace_mode == Some(soopr_ipc::WorkspaceMode::Tiling)
+        {
+            layout.apply(LayoutOp::SetMode {
+                window: id,
+                mode: soopr_core::layout::TargetMode::Tiled,
+            });
+        }
         self.sync_layout_and_focus();
         true
     }

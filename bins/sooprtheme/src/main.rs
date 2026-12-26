@@ -34,8 +34,8 @@ use soopr_theme::{
     default_daemon_socket_path, default_palette_cache_dir, default_preset_search_dirs,
     default_template_search_dirs, default_theme_output_dir, default_user_config_root,
     default_wallpaper_search_dirs, discover_bundled_wallpapers, extract_palette_cached,
-    extract_palette_uncached, orchestrate_live_sync, render_templates_to_cache,
-    resolve_default_bundled_wallpaper, resolve_wallpaper_reference, sample_wallpaper_bar_alpha_for,
+    extract_palette_uncached, orchestrate_live_sync, resolve_default_bundled_wallpaper,
+    resolve_wallpaper_reference, sample_wallpaper_bar_alpha_for, template::render_panel_templates,
     wcag_contrast_ratio,
 };
 use tracing_subscriber::EnvFilter;
@@ -78,7 +78,11 @@ enum Commands {
     #[command(visible_alias = "apply")]
     Set(SetArgs),
     /// Reapply active settings without changing the wallpaper or polarity policies.
-    Reload,
+    Reload {
+        /// Prepare the saved theme and panel before session autostart.
+        #[arg(long)]
+        no_sync: bool,
+    },
     /// Extract and inspect the 24 semantic tokens + 16 ANSI colors + WCAG/APCA scores without modifying desktop state.
     Extract(ExtractArgs),
     /// Query the active theme state from the running daemon or cached state file.
@@ -347,7 +351,10 @@ fn execute_theme_application(
     sync: SyncMode,
 ) -> Result<(SemanticPalette, ThemeApplySummary), ThemeError> {
     let started = Instant::now();
-    let theme = load_wm_theme_settings();
+    let config = soopr_config::load_and_validate_config(&soopr_config::default_config_path())
+        .map(|validated| validated.config)
+        .unwrap_or_default();
+    let theme = &config.theme;
     let configured_bar_polarity = bar_policy(theme.bar_polarity);
 
     let adaptive = SemanticPalette::adaptive_policy(preset);
@@ -420,12 +427,24 @@ fn execute_theme_application(
     if let Some(size) = theme.cursor_size {
         palette.gtk.cursor_size = size;
     }
-    let rendered = render_templates_to_cache(
+    let left = config.appearance.bar_position == soopr_config::BarPosition::Left;
+    let rendered = render_panel_templates(
         &palette,
         effective_wallpaper.as_deref(),
         &paths.template_dirs,
         &paths.output_dir,
+        left,
     )?;
+
+    if paths.output_dir == default_theme_output_dir()
+        && let Some(root) = default_user_config_root()
+    {
+        soopr_theme::waybar::sync_waybar(&root.join("waybar"), left)?;
+        if let Err(error) = soopr_theme::waybar::sync_swaync(&root.join("swaync"), left) {
+            tracing::warn!(%error, "Could not update SwayNC positioning");
+        }
+        soopr_theme::sync::sync_gtk3_files(&root, &paths.output_dir, &palette)?;
+    }
 
     // Palette cache hits only save extraction work. Every live Set must reach img.
     let (compositor_updated, qt_updated, wallpaper_applied) = if sync != SyncMode::CacheOnly {
@@ -1018,8 +1037,9 @@ fn run_extract(args: ExtractArgs, as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn run_reload(as_json: bool) -> Result<(), String> {
-    let summary = if let Ok(stream) = UnixStream::connect(default_daemon_socket_path()) {
+fn run_reload(as_json: bool, no_sync: bool) -> Result<(), String> {
+    let summary = if !no_sync && let Ok(stream) = UnixStream::connect(default_daemon_socket_path())
+    {
         exchange_daemon_request(stream, &ThemeDaemonRequest::Reload)
     } else {
         let paths = EnginePaths::from_defaults();
@@ -1030,7 +1050,11 @@ fn run_reload(as_json: bool) -> Result<(), String> {
             state.wallpaper.as_deref(),
             state.mode,
             state.bar_polarity,
-            SyncMode::Refresh,
+            if no_sync {
+                SyncMode::CacheOnly
+            } else {
+                SyncMode::Refresh
+            },
         )
         .map(|(_, summary)| summary)
     }
@@ -1241,7 +1265,7 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Some(Commands::Daemon(args)) => run_daemon(args),
         Some(Commands::Set(args)) => run_set(args, cli.json),
-        Some(Commands::Reload) => run_reload(cli.json),
+        Some(Commands::Reload { no_sync }) => run_reload(cli.json, no_sync),
         Some(Commands::Extract(args)) => run_extract(args, cli.json),
         Some(Commands::Status(args)) => run_status(args, cli.json),
         Some(Commands::Presets) => run_presets(cli.json),

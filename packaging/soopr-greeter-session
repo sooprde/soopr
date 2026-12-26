@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+export XDG_SESSION_TYPE=wayland
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+fi
+export PATH=/usr/local/bin:/usr/bin
+exec /usr/local/bin/sooprwm --greeter /usr/local/bin/soopr-greeter

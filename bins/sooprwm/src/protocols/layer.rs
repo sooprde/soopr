@@ -8,9 +8,7 @@ use smithay::{
         multigpu::MultiTexture,
         utils::DamageBag,
     },
-    desktop::{
-        LayerSurface as DesktopLayerSurface, PopupKind, WindowSurfaceType, layer_map_for_output,
-    },
+    desktop::{LayerSurface as DesktopLayerSurface, WindowSurfaceType, layer_map_for_output},
     output::Output,
     reexports::{
         calloop::timer::{TimeoutAction, Timer},
@@ -45,6 +43,15 @@ use crate::{
     state::State,
 };
 
+/// Waybar uses its configured CSS name as the layer-shell namespace.
+/// Both managed orientations share the user's Waybar rules.
+pub fn panel_namespace(namespace: &str) -> &str {
+    match namespace {
+        "soopr-left" => "waybar",
+        other => other,
+    }
+}
+
 /// Per-layer-surface tracking record stored in `CoreState::tracked_layers` (keyed by `wl_surface` `ObjectId`).
 #[derive(Debug, Clone)]
 pub struct TrackedLayerSurface {
@@ -55,6 +62,72 @@ pub struct TrackedLayerSurface {
     previous_layer: WlrLayer,
     keyboard: KeyboardInteractivity,
     pub blur_ids: CachedBlurElementIds,
+    pub center: Option<ControlCenter>,
+}
+
+/// SwayNC keeps a full-width transparent input surface for outside clicks.
+/// Resolve its painted subrectangle when it maps, including after a reload.
+#[derive(Debug, Clone, Copy)]
+pub struct ControlCenter {
+    width: i32,
+    right: Option<i32>,
+    bottom: i32,
+    height: i32,
+}
+
+impl ControlCenter {
+    fn load() -> Option<Self> {
+        let path = soopr_config::default_xdg_config_root().join("swaync/config.json");
+        let data = std::fs::read(path).ok()?;
+        Self::parse(&data)
+    }
+
+    fn parse(data: &[u8]) -> Option<Self> {
+        let config: serde_json::Value = serde_json::from_slice(data).ok()?;
+        if !config.get("layer-shell-cover-screen")?.as_bool()? {
+            return None;
+        }
+        let pixels = |key: &str| i32::try_from(config.get(key)?.as_u64()?).ok();
+        let right = match (
+            config.get("control-center-positionX")?.as_str()?,
+            config.get("control-center-positionY")?.as_str()?,
+        ) {
+            ("right", "top") if pixels("control-center-margin-top")? == 0 => {
+                Some(pixels("control-center-margin-right")?)
+            }
+            ("left", "bottom") if pixels("control-center-margin-left")? == 0 => None,
+            _ => return None,
+        };
+        Some(Self {
+            width: pixels("control-center-width")?,
+            right,
+            bottom: pixels("control-center-margin-bottom").unwrap_or(0),
+            height: pixels("control-center-height")
+                .filter(|h| *h > 0)
+                .unwrap_or(i32::MAX),
+        })
+    }
+
+    pub fn panel(self, size: Size<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
+        if self.width <= 0 {
+            return None;
+        }
+        // Cover-screen surfaces include the transparent outside-click region.
+        // Crop both orientations to the painted card, excluding its margin.
+        let bottom = size.h.saturating_sub(self.bottom);
+        if bottom <= 0 {
+            return None;
+        }
+        let height = self.height.min(bottom);
+        if let Some(right) = self.right {
+            let x = size.w.checked_sub(self.width)?.checked_sub(right)?;
+            return (x >= 0).then(|| Rectangle::new((x, 0).into(), (self.width, height).into()));
+        }
+        Some(Rectangle::new(
+            (0, bottom - height).into(),
+            (self.width.min(size.w), height).into(),
+        ))
+    }
 }
 
 /// Fast-path GPU-uploaded texture for `Layer::Background` `wl_shm` surfaces (`awww` optimization,
@@ -128,6 +201,7 @@ impl WlrLayerShellHandler for State {
         self.core.tracked_layers.insert(
             surf_id,
             TrackedLayerSurface {
+                center: None,
                 desktop_layer,
                 output,
                 initial_configure_sent: false,
@@ -147,10 +221,10 @@ impl WlrLayerShellHandler for State {
     }
 
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
+        // XdgShellHandler already tracked the parentless popup. Smithay
+        // attaches it on commit after get_popup assigns the layer parent.
+        // Registering it again draws both the tooltip and its fillets twice.
         self.unconstrain_popup(&popup);
-        if let Err(err) = self.core.popups.track_popup(PopupKind::from(popup)) {
-            tracing::warn!(error = %err, "Failed to track wlr_layer_shell xdg_popup");
-        }
     }
 
     fn ack_configure(&mut self, surface: WlSurface, configure: LayerSurfaceConfigure) {
@@ -333,6 +407,12 @@ impl State {
             cached.last_acked.is_some() && surface_has_standard_or_fast_buffer(surface);
         let newly_mapped = !was_mapped && is_now_mapped;
         let newly_unmapped = was_mapped && !is_now_mapped;
+        if newly_mapped
+            && (desktop_layer.namespace() == "soopr-launcher"
+                || crate::protocols::xdg::is_search_panel(desktop_layer.namespace()))
+        {
+            self.dismiss_preview();
+        }
 
         let mut layer_changed = false;
         let mut left_background = false;
@@ -345,9 +425,16 @@ impl State {
             tracked.previous_layer = desktop_layer.layer();
             tracked.keyboard = cached.keyboard_interactivity;
             tracked.is_mapped = is_now_mapped;
+            if newly_mapped && desktop_layer.namespace() == "swaync-control-center" {
+                tracked.center = ControlCenter::load();
+            }
             if newly_unmapped {
                 tracked.initial_configure_sent = false;
             }
+        }
+
+        if newly_mapped && desktop_layer.namespace() == "swaync-control-center" {
+            self.core.clear_retracting_panels();
         }
 
         let (non_excl_zone, zone_changed, moved) = {
@@ -974,6 +1061,30 @@ fn finish_layer_resize<T>(
 #[cfg(test)]
 mod tests {
     use super::{Duration, OutputBlurState, finish_layer_resize};
+
+    #[test]
+    fn named_rail_uses_the_same_layer_rules_as_the_top_bar() {
+        assert_eq!(super::panel_namespace("soopr-left"), "waybar");
+        assert_eq!(super::panel_namespace("waybar"), "waybar");
+        assert_eq!(super::panel_namespace("soopr-launcher"), "soopr-launcher");
+    }
+
+    #[test]
+    fn control_center_uses_painted_width_inside_click_catcher() -> Result<(), String> {
+        let config = include_bytes!("../../../../defaults/swaync/config.json");
+        let panel = super::ControlCenter::parse(config).ok_or("invalid control center")?;
+        let rect = panel.panel((1280, 720).into()).ok_or("missing panel")?;
+        assert_eq!(rect.loc.x, 904);
+        assert_eq!(rect.size, (340, 600).into());
+        assert_eq!(panel.panel((1280, 480).into()).map(|r| r.size.h), Some(472));
+        assert_eq!(panel.panel((340, 600).into()), None);
+        let left = super::ControlCenter::parse(br#"{"layer-shell-cover-screen":true,"control-center-positionX":"left","control-center-positionY":"bottom","control-center-margin-left":0,"control-center-margin-bottom":36,"control-center-width":340,"control-center-height":420}"#).ok_or("missing rail")?;
+        let rect = left.panel((1236, 720).into()).ok_or("missing panel")?;
+        assert_eq!(rect.loc, (0, 264).into());
+        assert_eq!(rect.size, (340, 420).into());
+        assert_eq!(rect.loc.y + rect.size.h, 720 - 36);
+        Ok(())
+    }
 
     #[test]
     fn bar_damage_and_empty_commits_do_not_invalidate_wallpaper() {

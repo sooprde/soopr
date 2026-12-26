@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use smithay::{
     desktop::{
@@ -12,8 +12,11 @@ use smithay::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
             shell::server::xdg_toplevel,
         },
+        wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::{
+            Mode as KdeMode, OrgKdeKwinServerDecoration,
+        },
         wayland_server::{
-            Resource,
+            Resource, WEnum,
             protocol::{wl_output, wl_seat, wl_surface::WlSurface},
         },
     },
@@ -22,6 +25,7 @@ use smithay::{
         compositor,
         foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState},
         fractional_scale::{self, FractionalScaleHandler},
+        shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState},
         shell::xdg::{
             Configure, PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface,
             XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
@@ -51,7 +55,11 @@ use soopr_ipc::WorkspaceMode;
 
 use crate::{
     input::KeyboardFocusTarget,
-    protocols::{compositor::resolve_surface_blur_region, layer::main_layer_surface_logical_rect},
+    protocols::{
+        compositor::resolve_surface_blur_region,
+        layer::{main_layer_surface_logical_rect, panel_namespace},
+    },
+    shell::decorations::{Decoration, negotiated_decoration, rule_mode},
     state::{BarEffects, BarMotion, ClosingLayer, State, WindowCore, WindowMode},
 };
 
@@ -59,10 +67,13 @@ use crate::{
 const MAX_ACTIVATION_TOKEN_AGE: Duration = Duration::from_secs(10);
 
 fn is_top_right_popup(app_id: &str) -> bool {
-    matches!(app_id, "soopr-power" | "soopr-quick-settings")
+    matches!(
+        app_id,
+        "soopr-power" | "soopr-quick-settings" | "soopr-clipboard"
+    )
 }
 
-fn is_search_panel(app_id: &str) -> bool {
+pub(crate) fn is_search_panel(app_id: &str) -> bool {
     matches!(app_id, "soopr-spotlight" | "soopr-clipboard")
 }
 
@@ -83,6 +94,18 @@ fn search_panel_rect(area: LogicalRect, size: (f64, f64), dock_top: Option<f64>)
     )
 }
 
+pub(crate) fn is_monitor(app: &str) -> bool {
+    matches!(app, "soopr-monitor" | "soopr-sysmon")
+}
+
+pub(crate) fn workspace_picker(app: &str) -> bool {
+    matches!(app, "soopr-wallpaper-picker" | "soopr-files-picker")
+}
+
+fn workspace_app(app: &str) -> bool {
+    workspace_picker(app) || app == "soopr-settings"
+}
+
 fn dialog_constraints(constraints: SizeConstraints) -> bool {
     matches!(constraints.min_size, Some((w,h)) if w > 0.0 && h > 0.0)
         && constraints.min_size == constraints.max_size
@@ -95,7 +118,11 @@ fn classify_tier(
     dialog: bool,
     constraints: SizeConstraints,
 ) -> WindowTier {
-    if dialog || is_search_panel(app_id) || dialog_constraints(constraints) {
+    // Fixed GTK size hints and legacy popup rules must not pin a main window.
+    if app_id == "soopr-files-picker" || (!dialog && workspace_app(app_id)) {
+        return WindowTier::Workspace;
+    }
+    if is_monitor(app_id) || dialog || is_search_panel(app_id) || dialog_constraints(constraints) {
         return WindowTier::Popup;
     }
     if let Some(tier) = rules
@@ -110,9 +137,7 @@ fn classify_tier(
     let app = truncate_match_subject(app_id).to_ascii_lowercase();
     if matches!(
         app.as_str(),
-        "soopr-settings"
-            | "soopr-wallpaper-picker"
-            | "soopr-minimized-dock"
+        "soopr-minimized-dock"
             | "soopr-power"
             | "soopr-quick-settings"
             | "soopr-launcher"
@@ -147,7 +172,7 @@ struct InitialPlacement {
 impl InitialPlacement {
     /// A fixed-size SSD client still needs its full requested content height.
     fn with_frame(mut self, decoration: Option<DecorationMode>) -> Self {
-        if crate::state::frame_mode(self.tier, decoration) == Some(DecorationMode::ServerSide)
+        if decoration == Some(DecorationMode::ServerSide)
             && self.anchor.is_none()
             && matches!(self.mode, InitialRuleMode::Floating)
         {
@@ -176,26 +201,54 @@ fn popup_area(handle: &Output) -> LogicalRect {
     )
 }
 
-/// Use the actual lower edge of Waybar. The exclusive zone may include a
-/// bottom margin or a second reservation, neither belongs in the seam.
-fn bar_popup_area(handle: &Output) -> LogicalRect {
+/// Use the same painted edge as the renderer, independent of the reserved zone.
+fn bar_popup_area(handle: &Output, left: bool) -> (LogicalRect, bool) {
     let area = popup_area(handle);
-    let bar = {
+    let layer = {
         let map = smithay::desktop::layer_map_for_output(handle);
         map.layers()
-            .find(|l| l.namespace() == "waybar")
-            .and_then(|l| map.layer_geometry(l))
+            .find(|l| panel_namespace(l.namespace()) == "waybar")
+            .cloned()
     };
-    let Some(bar) = bar.filter(|g| g.size.h > 0 && g.size.w > 0) else {
-        return area;
+    let Some(bar) = layer
+        .map(|l| main_layer_surface_logical_rect(handle, &l))
+        .filter(|g| g.height > 0. && g.width > 0.)
+    else {
+        return (area, left);
     };
-    let origin = handle.current_location();
-    let y = f64::from(origin.y + bar.loc.y + bar.size.h);
+    if bar.height > bar.width {
+        return (rail_area(area, bar), true);
+    }
+    let y = bar.y + bar.height;
+    (
+        LogicalRect::new(bar.x, y, bar.width, (area.y + area.height - y).max(1.)),
+        false,
+    )
+}
+
+fn rail_area(area: LogicalRect, bar: LogicalRect) -> LogicalRect {
+    let x = bar.x + bar.width;
+    // Clear both rounded endcaps (12px) and the two concave joins (14px).
+    let inset = 26_f64.min(((bar.height - 1.) * 0.5).max(0.));
+    let y = area.y.max(bar.y + inset);
+    let bottom = (area.y + area.height).min(bar.y + bar.height - inset);
     LogicalRect::new(
-        f64::from(origin.x + bar.loc.x),
+        x,
         y,
-        f64::from(bar.size.w),
-        (area.y + area.height - y).max(1.),
+        (area.x + area.width - x).max(1.),
+        (bottom - y).max(1.),
+    )
+}
+
+fn left_popup_rect(area: LogicalRect, size: (f64, f64), trigger_y: f64) -> LogicalRect {
+    let width = size.0.min(area.width.max(1.));
+    let height = size.1.min(area.height.max(1.));
+    let bottom = (area.y + area.height - height).max(area.y);
+    LogicalRect::new(
+        area.x,
+        (trigger_y - height * 0.5).clamp(area.y, bottom),
+        width,
+        height,
     )
 }
 
@@ -237,7 +290,9 @@ impl XdgShellHandler for State {
 
         let win_id = self.core.windows.insert(WindowCore {
             toplevel: surface,
-            decoration: None,
+            decoration: Decoration::Absent,
+            last_sent_decoration: None,
+            decoration_rule: rule_mode(&self.core.placement_rules, &app_id, &title),
             foreign_toplevel_handle: None,
             app_id,
             title,
@@ -249,6 +304,7 @@ impl XdgShellHandler for State {
             always_on_top: false,
             snap: None,
             is_maximized: false,
+            restore_tiled: false,
             top_anchor: None,
             trigger_y: 0.,
             applied_workspace_mode: None,
@@ -268,48 +324,7 @@ impl XdgShellHandler for State {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        let surface_id = surface.wl_surface().id();
-        let Some(win_id) = self.core.surface_to_window.remove(&surface_id) else {
-            return;
-        };
-        self.core.rule_overrides.remove(win_id);
-        self.core.forget_minimized(win_id);
-        let removed_win = self.core.windows.remove(win_id);
-        if let Some(ref w) = removed_win
-            && let Some(ref ft_handle) = w.foreign_toplevel_handle
-        {
-            self.core
-                .protocols
-                .foreign_toplevel_list_state
-                .remove_toplevel(ft_handle);
-        }
-        let was_mapped = removed_win.as_ref().is_some_and(|w| w.is_mapped);
-        let (last_rect, last_mode, last_ws) = removed_win
-            .map_or((LogicalRect::default(), WindowMode::Tiled, None), |w| {
-                (w.render_rect, w.mode, w.workspace)
-            });
-
-        self.cleanup_window_visuals_and_spawn_closing(
-            win_id, was_mapped, last_rect, last_mode, last_ws,
-        );
-        if self.core.popup_blur_ids.len() > 64 {
-            self.core.popup_blur_ids.clear();
-        }
-
-        self.stop_capture_sessions_for_window(win_id);
-        self.core.popups.cleanup();
-        self.core.reap_children();
-
-        if was_mapped {
-            self.core.ipc.mark_window_closed(win_id);
-            self.core
-                .layout
-                .apply(LayoutOp::RemoveWindow { window: win_id });
-            self.sync_layout_and_focus();
-        } else {
-            self.refresh_idle_inhibition();
-        }
-        tracing::debug!(?win_id, was_mapped, "Cleaned up destroyed xdg_toplevel");
+        self.forget_toplevel(surface);
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
@@ -325,6 +340,7 @@ impl XdgShellHandler for State {
                     ft.send_done();
                 }
             }
+            win.decoration_rule = rule_mode(&self.core.placement_rules, &win.app_id, &win.title);
             let dyn_rules = self.core.rules.evaluate_dynamic(
                 truncate_match_subject(&win.app_id),
                 truncate_match_title(&win.title),
@@ -352,6 +368,7 @@ impl XdgShellHandler for State {
                     ft.send_done();
                 }
             }
+            win.decoration_rule = rule_mode(&self.core.placement_rules, &win.app_id, &win.title);
             let dyn_rules = self.core.rules.evaluate_dynamic(
                 truncate_match_subject(&win.app_id),
                 truncate_match_title(&win.title),
@@ -645,50 +662,167 @@ impl XdgShellHandler for State {
     }
 }
 
+impl WindowCore {
+    fn wire_mode(&self, placement: WindowPlacement) -> Option<DecorationMode> {
+        negotiated_decoration(self.decoration.preference(self.decoration_rule), placement)
+    }
+
+    // Fold the mode into the same configure as the client size and tiled
+    // edges. Never compare against the client's potentially much older ack.
+    fn send_window_configure(&mut self, placement: WindowPlacement) {
+        let mode = self.wire_mode(placement);
+        if self.last_sent_decoration != mode {
+            self.toplevel
+                .with_pending_state(|state| state.decoration_mode = mode);
+        }
+        // On object destruction Smithay already cleared the mode, so no
+        // configure is necessary to forget the previous object's history.
+        if self.toplevel.send_pending_configure().is_some() || mode.is_none() {
+            self.last_sent_decoration = mode;
+        }
+    }
+}
+
 impl State {
-    fn set_decoration(&mut self, toplevel: ToplevelSurface, mode: Option<DecorationMode>) {
+    fn set_decoration(&mut self, toplevel: ToplevelSurface, decoration: Decoration) {
         let Some(&id) = self.core.surface_to_window.get(&toplevel.wl_surface().id()) else {
             return;
         };
         let Some(win) = self.core.windows.get_mut(id) else {
             return;
         };
-        // ServerSide remains negotiated while tiled: ClientSide would ask
-        // the toolkit to draw its own frame. Placement decides the SSD inset.
-        let mode = negotiated_decoration(mode);
-        win.decoration = mode;
-        toplevel.with_pending_state(|state| state.decoration_mode = mode);
-        if win.is_mapped {
-            if self.core.layout.window_placement(&id) == Some(WindowPlacement::Floating) {
-                self.core.refresh_floating_constraints(id);
-            }
-            self.sync_layout_and_focus();
+        if win.decoration == decoration {
+            return;
         }
-        if toplevel.is_initial_configure_sent() {
-            let _ = toplevel.send_pending_configure();
+        let old_frame = win.frame_mode();
+        win.decoration = decoration;
+        if !toplevel.is_initial_configure_sent() {
+            // The initial surface commit determines placement and size.
+            return;
+        }
+        // A request may arrive between the initial configure and map.
+        let placement = self.core.layout.window_placement(&id).unwrap_or_else(|| {
+            toplevel.with_pending_state(|state| {
+                if state.states.contains(xdg_toplevel::State::TiledLeft)
+                    || state.states.contains(xdg_toplevel::State::Fullscreen)
+                {
+                    WindowPlacement::Tiled
+                } else {
+                    WindowPlacement::Floating
+                }
+            })
+        });
+        let inset_delta =
+            crate::state::header_height(old_frame, placement) - win.header_height(placement);
+        if win.is_mapped && inset_delta != 0 {
+            self.core.refresh_floating_constraints(id);
+            self.sync_layout_and_focus();
+        } else if win.wire_mode(placement) != win.last_sent_decoration {
+            if inset_delta != 0 {
+                // Preserve the predicted outer size before the first buffer.
+                toplevel.with_pending_state(|pending| {
+                    if let Some(size) = &mut pending.size {
+                        size.h = size.h.saturating_add(inset_delta).max(1);
+                    }
+                });
+            }
+            win.send_window_configure(placement);
         }
     }
 }
 
-fn negotiated_decoration(request: Option<DecorationMode>) -> Option<DecorationMode> {
-    request.map(|_| DecorationMode::ServerSide)
+// GTK3 can create this object before assigning the xdg_toplevel role.
+// Keep its preference on wl_surface and apply it atomically at commit.
+#[derive(Default)]
+struct LegacyFrame(Cell<Option<KdeMode>>);
+
+fn set_legacy_frame(surface: &WlSurface, mode: Option<KdeMode>) -> bool {
+    compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get_or_insert(LegacyFrame::default)
+            .0
+            .replace(mode)
+            != mode
+    })
+}
+
+fn committed_decoration(surface: &WlSurface, current: Decoration) -> Decoration {
+    if matches!(current, Decoration::Automatic | Decoration::Requested(_)) {
+        return current;
+    }
+    compositor::with_states(surface, |states| {
+        // A shadow is only a fallback hint for unbound clients. GTK can
+        // remove its margins while tiled, so remember it until unmap.
+        if let Some(mode) = states
+            .data_map
+            .get::<LegacyFrame>()
+            .and_then(|frame| frame.0.get())
+        {
+            return Decoration::Legacy(if mode == KdeMode::Server {
+                DecorationMode::ServerSide
+            } else {
+                DecorationMode::ClientSide
+            });
+        }
+        if current == Decoration::ClientFrame
+            || states
+                .cached_state
+                .get::<SurfaceCachedState>()
+                .current()
+                .geometry
+                .is_some_and(|g| g.loc.x > 0 && g.loc.y > 0)
+        {
+            Decoration::ClientFrame
+        } else {
+            Decoration::Absent
+        }
+    })
+}
+
+impl KdeDecorationHandler for State {
+    fn kde_decoration_state(&self) -> &KdeDecorationState {
+        &self.core.protocols.kde_decoration_state
+    }
+
+    fn new_decoration(&mut self, surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration) {
+        set_legacy_frame(surface, Some(KdeMode::Server));
+        decoration.mode(KdeMode::Server);
+    }
+
+    fn request_mode(
+        &mut self,
+        surface: &WlSurface,
+        decoration: &OrgKdeKwinServerDecoration,
+        mode: WEnum<KdeMode>,
+    ) {
+        if let WEnum::Value(mode) = mode
+            && set_legacy_frame(surface, Some(mode))
+        {
+            decoration.mode(mode);
+        }
+    }
+
+    fn release(&mut self, _: &OrgKdeKwinServerDecoration, surface: &WlSurface) {
+        set_legacy_frame(surface, None);
+    }
 }
 
 impl XdgDecorationHandler for State {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        self.set_decoration(toplevel, Some(DecorationMode::ServerSide));
+        self.set_decoration(toplevel, Decoration::Automatic);
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
-        self.set_decoration(toplevel, Some(mode));
+        self.set_decoration(toplevel, Decoration::Requested(mode));
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        self.set_decoration(toplevel, Some(DecorationMode::ServerSide));
+        self.set_decoration(toplevel, Decoration::Automatic);
     }
 
     fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
-        self.set_decoration(toplevel, None);
+        self.set_decoration(toplevel, Decoration::Absent);
     }
 }
 
@@ -862,6 +996,63 @@ impl XdgSystemBellHandler for State {
 }
 
 impl State {
+    /// All user close actions follow the same XDG path. The picker has no
+    /// unsaved document or close veto. Retire its scene entry immediately,
+    /// so late thumbnail commits cannot remap it during shutdown.
+    pub(crate) fn request_window_close(&mut self, id: WindowId) {
+        if let Some(win) = self.core.windows.get(id) {
+            win.toplevel.send_close();
+            if workspace_picker(&win.app_id) && win.parent.is_none() {
+                self.forget_toplevel(win.toplevel.clone());
+            }
+        }
+    }
+
+    fn forget_toplevel(&mut self, surface: ToplevelSurface) {
+        let surface_id = surface.wl_surface().id();
+        let Some(win_id) = self.core.surface_to_window.remove(&surface_id) else {
+            return;
+        };
+        self.core.rule_overrides.remove(win_id);
+        self.core.forget_minimized(win_id);
+        let removed_win = self.core.windows.remove(win_id);
+        if let Some(ref w) = removed_win
+            && let Some(ref ft_handle) = w.foreign_toplevel_handle
+        {
+            self.core
+                .protocols
+                .foreign_toplevel_list_state
+                .remove_toplevel(ft_handle);
+        }
+        let was_mapped = removed_win.as_ref().is_some_and(|w| w.is_mapped);
+        let (last_rect, last_mode, last_ws) = removed_win
+            .map_or((LogicalRect::default(), WindowMode::Tiled, None), |w| {
+                (w.render_rect, w.mode, w.workspace)
+            });
+
+        self.cleanup_window_visuals_and_spawn_closing(
+            win_id, was_mapped, last_rect, last_mode, last_ws,
+        );
+        if self.core.popup_blur_ids.len() > 64 {
+            self.core.popup_blur_ids.clear();
+        }
+
+        self.stop_capture_sessions_for_window(win_id);
+        self.core.popups.cleanup();
+        self.core.reap_children();
+
+        if was_mapped {
+            self.core.ipc.mark_window_closed(win_id);
+            self.core
+                .layout
+                .apply(LayoutOp::RemoveWindow { window: win_id });
+            self.sync_layout_and_focus();
+        } else {
+            self.refresh_idle_inhibition();
+        }
+        tracing::debug!(?win_id, was_mapped, "Cleaned up destroyed xdg_toplevel");
+    }
+
     /// Resolves the output fractional scale appropriate for `surface`.
     #[must_use]
     pub fn preferred_scale_for_surface(&self, surface: &WlSurface) -> f64 {
@@ -891,14 +1082,13 @@ impl State {
     /// Handles `wl_surface.commit` for an `xdg_toplevel` strictly obeying `xdg_wm_base` v7
     /// ack-before-commit semantics via `with_committed_state` (`last_acked`).
     pub fn handle_toplevel_commit(&mut self, win_id: WindowId) {
-        let Some((toplevel, was_mapped, is_modal, pending_fs, decoration)) =
+        let Some((toplevel, was_mapped, is_modal, pending_fs)) =
             self.core.windows.get(win_id).map(|w| {
                 (
                     w.toplevel.clone(),
                     w.is_mapped,
                     w.is_modal_dialog,
                     w.pending_fullscreen_request,
-                    w.decoration,
                 )
             })
         else {
@@ -907,12 +1097,26 @@ impl State {
 
         let (app_id, title) = read_toplevel_metadata(&toplevel);
         let constraints = read_size_constraints(&toplevel);
+        let parent_surface = toplevel.parent();
+        let mut frame_changed = false;
+        if let Some(win) = self.core.windows.get_mut(win_id) {
+            let before = win.frame_mode();
+            if !was_mapped || win.app_id != app_id || win.title != title {
+                win.decoration_rule = rule_mode(&self.core.placement_rules, &app_id, &title);
+            }
+            win.decoration = committed_decoration(toplevel.wl_surface(), win.decoration);
+            frame_changed = before != win.frame_mode();
+        }
+        let frame_mode = self
+            .core
+            .windows
+            .get(win_id)
+            .and_then(WindowCore::frame_mode);
         if was_mapped
             && self.core.layout.window_placement(&win_id) == Some(WindowPlacement::Floating)
         {
             self.core.refresh_floating_constraints(win_id);
         }
-        let parent_surface = toplevel.parent();
         let parent = parent_surface
             .as_ref()
             .and_then(|p| self.core.surface_to_window.get(&p.id()).copied());
@@ -922,7 +1126,10 @@ impl State {
             win.parent = parent;
             if was_mapped
                 && win.tier == WindowTier::Workspace
-                && (parent_surface.is_some() || is_modal || dialog_constraints(constraints))
+                && app_id != "soopr-files-picker"
+                && (parent_surface.is_some()
+                    || is_modal
+                    || (!workspace_app(&app_id) && dialog_constraints(constraints)))
             {
                 win.tier = WindowTier::Popup;
                 relationship_changed = true;
@@ -1010,7 +1217,10 @@ impl State {
                             pending_fs,
                             constraints,
                         )
-                        .with_frame(decoration);
+                        .with_frame(frame_mode);
+                    if anchor.is_some() {
+                        self.core.clear_retracting_panels();
+                    }
                     let workspace_mode = target_ws.map(|id| self.core.workspace_mode(id));
                     if let Some(win) = self.core.windows.get_mut(win_id) {
                         win.tier = tier;
@@ -1072,7 +1282,7 @@ impl State {
                     self.sync_layout_and_focus();
                 } else if self.core.minimized.contains_key(&win_id) {
                     self.core.ipc.pending.minimized_dirty |= relationship_changed;
-                } else if relationship_changed {
+                } else if relationship_changed || frame_changed {
                     self.core.ipc.mark_workspaces_dirty();
                     self.notify_window_capture_damage(win_id);
                     self.sync_layout_and_focus();
@@ -1103,8 +1313,13 @@ impl State {
                         last_mode = win.mode;
                         last_ws = win.workspace;
                         win.is_mapped = false;
+                        win.last_sent_decoration = None;
+                        if win.decoration == Decoration::ClientFrame {
+                            win.decoration = Decoration::Absent;
+                        }
                         win.snap = None;
                         win.is_maximized = false;
+                        win.restore_tiled = false;
                         win.last_acked_size = None;
                         win.foreign_toplevel_handle.take()
                     });
@@ -1142,7 +1357,7 @@ impl State {
                             pending_fs,
                             constraints,
                         )
-                        .with_frame(decoration);
+                        .with_frame(frame_mode);
                     let predicted_size =
                         if !is_modal && parent.is_none() && app_id == "soopr-launcher" {
                             self.core
@@ -1180,13 +1395,12 @@ impl State {
                             was_floating: false,
                         },
                     };
-                    let Some(win) = self.core.windows.get(win_id) else {
+                    let Some(win) = self.core.windows.get_mut(win_id) else {
                         return;
                     };
                     toplevel.with_pending_state(|pending| {
                         pending.size = (predicted_size != (0, 0))
                             .then(|| win.client_size(placement, predicted_size));
-                        pending.decoration_mode = win.decoration;
                         pending
                             .capabilities
                             .set(xdg_toplevel::WmCapabilities::Minimize);
@@ -1198,7 +1412,7 @@ impl State {
                             pending.states.set(xdg_toplevel::State::Fullscreen);
                         }
                     });
-                    toplevel.send_configure();
+                    win.send_window_configure(placement);
                 }
             }
         }
@@ -1235,29 +1449,40 @@ impl State {
             || self.core.default_workspace_mode(),
             |id| self.core.workspace_mode(id),
         );
-        let mode = if tier == WindowTier::Popup {
+        let sysmon = is_monitor(app_id);
+        let mode = if tier == WindowTier::Popup || workspace_picker(app_id) {
             InitialRuleMode::Floating
         } else if pending_fs || matches!(rule.initial_mode, Some(InitialRuleMode::Fullscreen)) {
             InitialRuleMode::Fullscreen
-        } else if workspace_mode == WorkspaceMode::Floating {
+        } else if workspace_mode == WorkspaceMode::Floating
+            || (app_id != "soopr-settings"
+                && matches!(rule.initial_mode, Some(InitialRuleMode::Floating)))
+        {
             InitialRuleMode::Floating
         } else {
             InitialRuleMode::Tiled
         };
-        let anchor = self
-            .core
-            .placement_rules
-            .iter()
-            .rev()
-            .find(|r| r.anchor.is_some() && r.matches(app_id, title))
-            .and_then(|r| r.anchor)
-            .or_else(|| {
-                (is_top_right_popup(app_id) || matches!(app_id, "soopr-clock" | "org.soopr.Clock"))
+        let anchor = if sysmon {
+            Some(WindowAnchor::TopLeft)
+        } else if workspace_app(app_id) {
+            None
+        } else {
+            self.core
+                .placement_rules
+                .iter()
+                .rev()
+                .find(|r| r.anchor.is_some() && r.matches(app_id, title))
+                .and_then(|r| r.anchor)
+                .or_else(|| {
+                    (is_top_right_popup(app_id)
+                        || matches!(app_id, "soopr-clock" | "org.soopr.Clock"))
                     .then_some(WindowAnchor::TopRight)
-            });
+                })
+        };
         // Fixed-size GTK popups supply their own natural size at map.
         let rect = rule
             .size
+            .or_else(|| sysmon.then_some((860., 580.)))
             .or_else(|| {
                 constraints
                     .min_size
@@ -1290,7 +1515,8 @@ impl State {
                 preferred_floating_size: rule.size,
             },
             anchor,
-            center: anchor.is_none() && (rule.center || tier == WindowTier::Popup),
+            center: anchor.is_none()
+                && (rule.center || tier == WindowTier::Popup || app_id == "soopr-files-picker"),
         }
     }
 
@@ -1389,7 +1615,7 @@ impl State {
                 if win.is_overlay() {
                     item.render_rect = mon.logical_rect;
                     anchored = true;
-                } else if is_search_panel(&win.app_id) {
+                } else if is_search_panel(&win.app_id) && win.top_anchor.is_none() {
                     let area = self
                         .core
                         .outputs
@@ -1409,11 +1635,12 @@ impl State {
                     item.render_rect = search_panel_rect(area, size, dock_top);
                     anchored = true;
                 } else if let Some((anchor, x)) = win.top_anchor {
-                    let area = self
-                        .core
-                        .outputs
-                        .get(out_id)
-                        .map_or(mon.logical_rect, |rt| bar_popup_area(&rt.output));
+                    let left =
+                        self.core.config.appearance.bar_position == soopr_config::BarPosition::Left;
+                    let (area, left) = self.core.outputs.get(out_id).map_or(
+                        (mon.non_exclusive_rect.unwrap_or(mon.logical_rect), left),
+                        |rt| bar_popup_area(&rt.output, left),
+                    );
                     let mut size = (item.render_rect.width, item.render_rect.height);
                     if (win.app_id == "soopr-minimized-dock" || is_top_right_popup(&win.app_id))
                         && let Some(natural) = read_size_constraints(&win.toplevel).min_size
@@ -1422,9 +1649,21 @@ impl State {
                     {
                         size = natural;
                     }
-                    item.render_rect = top_popup_rect(area, size, anchor, x);
+                    item.render_rect = if left {
+                        left_popup_rect(
+                            area,
+                            size,
+                            if is_monitor(&win.app_id) {
+                                area.y
+                            } else {
+                                win.trigger_y
+                            },
+                        )
+                    } else {
+                        top_popup_rect(area, size, anchor, x)
+                    };
                     // Without a bar there is no seam to attach to.
-                    if area.y == mon.logical_rect.y {
+                    if !left && area.y == mon.logical_rect.y {
                         item.render_rect.y +=
                             8_f64.min((area.height - item.render_rect.height).max(0.));
                     }
@@ -1457,7 +1696,6 @@ impl State {
                     let desired_size = win.client_size(item.placement, item.configure_size);
                     win.toplevel.with_pending_state(|pending| {
                         pending.size = Some(desired_size);
-                        pending.decoration_mode = win.decoration;
                         apply_xdg_placement_states(
                             pending,
                             item.placement,
@@ -1471,7 +1709,7 @@ impl State {
                     });
 
                     if win.toplevel.is_initial_configure_sent() {
-                        let _ = win.toplevel.send_pending_configure();
+                        win.send_window_configure(item.placement);
                     }
                     (prev_mode, is_resizing, is_dragging)
                 })
@@ -1543,9 +1781,33 @@ impl State {
             }
         }
 
+        if new_focus
+            .and_then(|id| self.core.windows.get(id))
+            .is_some_and(|win| {
+                matches!(win.mode, WindowMode::Fullscreen { .. })
+                    || win.is_overlay()
+                    || is_search_panel(&win.app_id)
+            })
+        {
+            self.dismiss_preview();
+        }
         let desired_kb_target = self.resolve_desired_keyboard_focus(new_focus);
 
         let keyboard = self.core.keyboard.clone();
+        // Hidden workspaces need not receive an Activated configure. Close
+        // the transient on the focus transition, including exclusive layers.
+        if let Some(id) = self.core.focused_window
+            && let Some(win) = self.core.windows.get(id)
+            && is_monitor(&win.app_id)
+            && (Some(id) != new_focus
+                || (!keyboard.is_grabbed()
+                    && keyboard.current_focus() != desired_kb_target
+                    && keyboard
+                        .current_focus()
+                        .is_some_and(|old| old.wl_surface_ref() == win.toplevel.wl_surface())))
+        {
+            win.toplevel.send_close();
+        }
         if !keyboard.is_grabbed() && keyboard.current_focus() != desired_kb_target {
             let serial = SERIAL_COUNTER.next_serial();
             keyboard.set_focus(self, desired_kb_target, serial);
@@ -1734,10 +1996,10 @@ impl State {
                 });
                 let layer_rect =
                     main_layer_surface_logical_rect(&tracked.output, &tracked.desktop_layer);
-                if tracked.desktop_layer.namespace() == "waybar"
+                if panel_namespace(tracked.desktop_layer.namespace()) == "waybar"
                     && popup.get_parent_surface().as_ref() == Some(&root)
                 {
-                    waybar = Some(layer_rect);
+                    waybar = Some((layer_rect, popup_area(&tracked.output)));
                 }
                 out_rect.map(|r| {
                     (
@@ -1765,8 +2027,23 @@ impl State {
 
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
-            if let Some(bar) = waybar {
+            if let Some((bar, area)) = waybar {
                 let geo = &mut state.geometry;
+                if bar.height > bar.width {
+                    let rect = left_popup_rect(
+                        rail_area(area, bar),
+                        (f64::from(geo.size.w), f64::from(geo.size.h)),
+                        self.core.pointer.current_location().y,
+                    );
+                    // XDG geometry is parent-relative, including on offset outputs.
+                    geo.loc = (
+                        (rect.x - bar.x).round() as i32,
+                        (rect.y - bar.y).round() as i32,
+                    )
+                        .into();
+                    geo.size = (rect.width as i32, rect.height as i32).into();
+                    return;
+                }
                 geo.loc.y = bar.height.round() as i32;
                 let extra = (bar.width.round() as i32 - geo.size.w).max(0);
                 let margin = 26.min(extra / 2);
@@ -1912,17 +2189,13 @@ mod placement_tests {
     use super::{LogicalRect, WindowAnchor, top_popup_rect};
 
     #[test]
-    fn client_side_request_keeps_ssd_through_placement_switches() {
+    fn floating_frame_requires_a_server_side_client() {
         use super::{
             DecorationMode, WindowPlacement, apply_xdg_placement_states, negotiated_decoration,
             xdg_toplevel,
         };
-        let mode = negotiated_decoration(Some(DecorationMode::ClientSide));
-        assert_eq!(mode, Some(DecorationMode::ServerSide));
-        assert_eq!(negotiated_decoration(None), None);
-        use soopr_config::schema::WindowTier;
-        assert_eq!(crate::state::frame_mode(WindowTier::Workspace, None), mode);
-        assert_eq!(crate::state::frame_mode(WindowTier::Popup, None), None);
+        let client = Some(DecorationMode::ClientSide);
+        let server = Some(DecorationMode::ServerSide);
         let mut pending = smithay::wayland::shell::xdg::ToplevelState::default();
         for (placement, height) in [
             (WindowPlacement::Tiled, 0),
@@ -1931,7 +2204,21 @@ mod placement_tests {
             (WindowPlacement::Tiled, 0),
         ] {
             apply_xdg_placement_states(&mut pending, placement, true, false, false);
-            assert_eq!(crate::state::header_height(mode, placement), height);
+            for request in [None, client, server] {
+                let mode = negotiated_decoration(request, placement);
+                assert_eq!(
+                    mode,
+                    if placement == WindowPlacement::Floating || request.is_none() {
+                        request
+                    } else {
+                        server
+                    }
+                );
+                assert_eq!(
+                    crate::state::header_height(mode, placement),
+                    if request == server { height } else { 0 }
+                );
+            }
             for edge in [
                 xdg_toplevel::State::TiledLeft,
                 xdg_toplevel::State::TiledTop,
@@ -1992,6 +2279,21 @@ mod placement_tests {
             classify("editor", "File", false, normal),
             WindowTier::Workspace
         );
+        for app in ["soopr-settings", "soopy", "soopr-files", "org.soopr.files"] {
+            assert_eq!(classify(app, "", false, normal), WindowTier::Workspace);
+        }
+        for app in ["soopr-wallpaper-picker", "soopr-settings"] {
+            let fixed = SizeConstraints {
+                min_size: Some((740., 480.)),
+                max_size: Some((740., 480.)),
+            };
+            assert_eq!(classify(app, "", false, fixed), WindowTier::Workspace);
+            assert_eq!(classify(app, "", true, fixed), WindowTier::Popup);
+        }
+        assert_eq!(
+            classify("soopr-files-picker", "Save", true, normal),
+            WindowTier::Workspace
+        );
         assert_eq!(classify("editor", "File", true, normal), WindowTier::Popup);
         assert_eq!(
             classify("util", "Chooser", false, normal),
@@ -2023,8 +2325,8 @@ mod placement_tests {
             "soopr-clock",
             "soopr-power",
             "soopr-quick-settings",
-            "soopr-settings",
-            "soopr-wallpaper-picker",
+            "soopr-monitor",
+            "soopr-sysmon",
             "polkit-gnome-authentication-agent-1",
         ] {
             assert_eq!(classify(app, "", false, normal), WindowTier::Popup);
@@ -2034,6 +2336,109 @@ mod placement_tests {
             WindowTier::Popup
         );
         Ok(())
+    }
+
+    #[test]
+    fn sysmon_is_an_attached_popup_inside_the_rail_zone() -> Result<(), String> {
+        use super::{
+            InitialRuleMode, LayoutOp, SizeConstraints, State, WindowPlacement, WindowTier,
+        };
+        use slotmap::SlotMap;
+        use soopr_core::{
+            geometry::OutputScale,
+            id::{OutputId, WindowId},
+        };
+        let (_events, _display, mut state) = State::new_headless_for_test()?;
+        let cfg = soopr_config::parse_and_validate_str(
+            soopr_config::DEFAULT_SOOPR_TOML,
+            std::path::Path::new("soopr.toml"),
+        )
+        .map_err(|e| e.to_string())?;
+        state.core.placement_rules = cfg.placement_rules;
+        state.core.rules = cfg.rules;
+        std::sync::Arc::make_mut(&mut state.core.config)
+            .appearance
+            .bar_position = soopr_config::BarPosition::Left;
+        let id = SlotMap::<OutputId, ()>::with_key().insert(());
+        let window = SlotMap::<WindowId, ()>::with_key().insert(());
+        state.core.layout.apply(LayoutOp::AddOutput {
+            id,
+            logical_rect: LogicalRect::new(0., 0., 1000., 720.),
+            scale: OutputScale::new(1.),
+        });
+        state
+            .core
+            .layout
+            .apply(LayoutOp::UpdateOutputExclusiveZone {
+                id,
+                non_exclusive_rect: Some(LogicalRect::new(44., 0., 956., 720.)),
+            });
+        let p = state.initial_placement(
+            "soopr-sysmon",
+            "",
+            None,
+            false,
+            false,
+            SizeConstraints::default(),
+        );
+        assert_eq!(p.tier, WindowTier::Popup);
+        assert!(matches!(p.mode, InitialRuleMode::Floating));
+        assert_eq!(p.anchor, Some(WindowAnchor::TopLeft));
+        assert!(!p.center);
+        assert_eq!(
+            state
+                .core
+                .rules
+                .evaluate_dynamic("soopr-sysmon", "")
+                .rounding,
+            Some(0.)
+        );
+        state.core.layout.apply(LayoutOp::InsertFloating {
+            window,
+            info: p.info,
+            rect: p.rect,
+            center: p.center,
+            target_ws: p.target_ws,
+        });
+        let visible = state.core.layout.visible_windows_for_output(id);
+        let item = visible.first().ok_or("missing sysmon")?;
+        assert_eq!(item.placement, WindowPlacement::Floating);
+        let area = super::rail_area(
+            LogicalRect::new(44., 0., 956., 720.),
+            LogicalRect::new(8., 10., 36., 700.),
+        );
+        let r = super::left_popup_rect(
+            area,
+            (item.render_rect.width, item.render_rect.height),
+            area.y,
+        );
+        assert_eq!((r.x, r.y), (44., 36.));
+        Ok(())
+    }
+
+    #[test]
+    fn left_popups_follow_trigger_and_clamp_to_work_area() {
+        let bar = LogicalRect::new(-992., 40., 36., 748.);
+        let area = super::rail_area(LogicalRect::new(-946., 30., 946., 768.), bar);
+        assert_eq!(area.y, bar.y + 26.);
+        assert_eq!(area.y + area.height, bar.y + bar.height - 26.);
+        for y in [-50., 410., 1000.] {
+            for size in [
+                (208., 42.),
+                (356., 396.),
+                (530., 455.),
+                (268., 248.),
+                (1200., 900.),
+            ] {
+                let rect = super::left_popup_rect(area, size, y);
+                assert_eq!(rect.x, bar.x + bar.width);
+                if y == 410. && size.1 < area.height {
+                    assert_eq!(rect.center().1, y);
+                }
+                assert!(rect.y >= area.y && rect.y + rect.height <= area.y + area.height);
+                assert!(rect.x + rect.width <= area.x + area.width);
+            }
+        }
     }
 
     #[test]

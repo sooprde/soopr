@@ -1,0 +1,56 @@
+/* Imported from the generated theme directory. Keep the 36px rail symmetric. */
+window#waybar.soopr-left > box {
+    padding: 6px 0;
+}
+window#waybar.soopr-left #workspaces button {
+    padding: 4px 0;
+    margin: 1px 0;
+}
+window#waybar.soopr-left #custom-soopr,
+window#waybar.soopr-left #custom-launcher,
+window#waybar.soopr-left #tray,
+window#waybar.soopr-left #custom-recording,
+window#waybar.soopr-left #custom-minimized,
+window#waybar.soopr-left #custom-ws-mode,
+window#waybar.soopr-left #custom-control-center,
+window#waybar.soopr-left #custom-clipboard,
+window#waybar.soopr-left #wireplumber,
+window#waybar.soopr-left #custom-network,
+window#waybar.soopr-left #custom-battery,
+window#waybar.soopr-left #custom-power {
+    min-width: 28px;
+    padding: 0;
+    /* Waybar reserves one extra pixel for a custom module's image
+       before the first update. Keep the target centered at x=18. */
+    margin: 2px 3px 2px 4px;
+    min-height: 23px;
+    border-radius: 7px;
+}
+window#waybar.soopr-left #custom-soopr {
+    min-height: 28px;
+    background-image: url("icons/soopr.svg");
+    background-size: 24px 24px;
+    background-position: center;
+    background-repeat: no-repeat;
+}
+window#waybar.soopr-left #tray.empty { min-height: 0; margin: 0; }
+window#waybar.soopr-left #clock {
+    min-width: 28px;
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 14px;
+    margin: 5px 4px;
+}
+window#waybar.soopr-left #custom-launcher,
+window#waybar.soopr-left #custom-clipboard,
+window#waybar.soopr-left #wireplumber {
+    font-family: "JetBrainsMono Nerd Font";
+    font-size: 15px;
+}
+window#waybar.soopr-left #custom-soopr:hover,
+window#waybar.soopr-left #custom-launcher:hover,
+window#waybar.soopr-left #custom-clipboard:hover,
+window#waybar.soopr-left #wireplumber:hover,
+window#waybar.soopr-left #clock:hover {
+    background-color: @bar_hover;
+}

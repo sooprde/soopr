@@ -477,6 +477,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
         close_btn = pointer(Gtk.Button(child=control_icon(True), tooltip_text="Close", css_classes=["close"]))
         close_btn.connect("clicked", lambda *_: self.close())
         controls.append(close_btn)
+        ui.watch_window_controls(self, min_btn, close_btn)
 
         header.append(controls)
         panel.append(header)
@@ -700,7 +701,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
         def load_task():
             desktop_idx = build_desktop_index()
             soopr_items, catalog_src = store.load_soopr_apps(
-                self.paths, refresh_remote=refresh_remote
+                self.paths, refresh_remote=refresh_remote, detect_system=True
             )
             pacman_items = store.query_pacman_apps()
             return soopr_items, pacman_items, desktop_idx, catalog_src
@@ -831,7 +832,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
         local_bin = self.paths.bin_dir / app.pkg_name
         if local_bin.is_file() and os.access(local_bin, os.X_OK):
             return True
-        return app.source == "soopr" and app.install_type == "binary" and bool(shutil.which(app.pkg_name))
+        return app.source == "soopr" and bool(shutil.which(app.pkg_name))
 
     def launch_installed_app(self, app: store.StoreApp):
         try:
@@ -993,11 +994,12 @@ class SoopyWindow(Gtk.ApplicationWindow):
                 )
                 upd_btn.connect("clicked", lambda _b, a=app: self.trigger_install_or_update(a, update=True))
                 box.append(upd_btn)
-            rem_btn = pointer(
-                Gtk.Button(label="Remove", sensitive=sensitive, css_classes=["danger"])
-            )
-            rem_btn.connect("clicked", lambda _b, a=app: self.trigger_remove(a))
-            box.append(rem_btn)
+            if not app.extra.get("bundled_system"):
+                rem_btn = pointer(
+                    Gtk.Button(label="Remove", sensitive=sensitive, css_classes=["danger"])
+                )
+                rem_btn.connect("clicked", lambda _b, a=app: self.trigger_remove(a))
+                box.append(rem_btn)
         else:
             inst_btn = pointer(
                 Gtk.Button(label="Install", sensitive=sensitive, css_classes=["primary"])
@@ -1141,7 +1143,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
             return
         if app.source == "soopr":
             self._run_soopr_install(app, update=update)
-        else:
+        elif app.source == "pacman":
             self.run_pacman_action("upgrade" if update else "install", [app.pkg_name])
 
     def trigger_remove(self, app: store.StoreApp):
@@ -1149,7 +1151,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
             return
         if app.source == "soopr":
             self._run_soopr_remove(app)
-        else:
+        elif app.source == "pacman":
             self.run_pacman_action("remove", [app.pkg_name])
 
     def _run_soopr_install(self, app: store.StoreApp, *, update: bool = False):
@@ -1206,7 +1208,7 @@ class SoopyWindow(Gtk.ApplicationWindow):
         target_desc = ", ".join(packages) if packages else "system packages"
         label_map = {"install": "Installing", "remove": "Removing", "upgrade": "Updating"}
         self.log_view.get_buffer().set_text("")
-        self._set_busy(True, f"{label_map.get(action, 'Managing')} {target_desc} via pkexec…")
+        self._set_busy(True, f"{label_map.get(action, 'Managing')} {target_desc}…")
         self.append_log(f"==> Requesting PolicyKit authorization: {' '.join(argv)}\n")
 
         def task():

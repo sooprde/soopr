@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Soopr Files
+GenericName=File Manager
+Comment=Adaptive frosted glass Wayland file manager for Soopr
+Exec=soopr-files %U
+Icon=folder
+Terminal=false
+StartupNotify=true
+MimeType=inode/directory;
+Categories=System;FileManager;
+Keywords=files;folders;directory;archive;zip;tar;explorer;soopr;
+StartupWMClass=soopr-files

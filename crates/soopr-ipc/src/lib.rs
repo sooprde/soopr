@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 pub use event::Event;
 pub use request::{
     Action, DpmsAction, IpcDirection, MAX_REQUEST_LINE_BYTES, NightLightAction, OsdKind, Request,
-    SnapTarget, WorkspaceMode,
+    SnapTarget, VolumeAction, WorkspaceMode,
 };
 pub use response::{
     LayerInfo, LayerInteractivityInfo, LayerLevelInfo, MinimizedWindow, NightLightStatus,
-    OutputInfo, PerformanceStatus, RectInfo, Reply, Response, WindowInfo, WindowModeInfo,
-    WorkspaceInfo, WorkspaceModeInfo, WorkspaceModes,
+    OutputInfo, PerformanceStatus, RectInfo, Reply, Response, SysmonSample, WindowInfo,
+    WindowModeInfo, WorkspaceInfo, WorkspaceModeInfo, WorkspaceModes,
 };
 
 /// Environment variable pointing to `sooprwm`'s active Unix domain control socket.
@@ -45,6 +45,9 @@ pub struct ThemeGpuUniforms {
     /// Same resolved bar colors as the Waybar template, including polarity overrides.
     #[serde(default)]
     pub bar_colors: Option<[[u8; 3]; 2]>,
+    /// Resolved CSS alpha, absent on older theme daemons.
+    #[serde(default)]
+    pub bar_alpha: Option<f64>,
     pub active_border_start_srgb: [f32; 4],
     pub active_border_end_srgb: [f32; 4],
     pub inactive_border_srgb: [f32; 4],
@@ -59,6 +62,7 @@ impl Default for ThemeGpuUniforms {
             theme_name: String::from("soopr-default-dark"),
             is_dark: true,
             bar_colors: None,
+            bar_alpha: None,
             active_border_start_srgb: [0.48, 0.64, 0.97, 1.0],
             active_border_end_srgb: [0.73, 0.60, 0.97, 1.0],
             inactive_border_srgb: [0.23, 0.25, 0.32, 1.0],
@@ -134,6 +138,8 @@ mod tests {
     #[test]
     fn all_requests_and_events_roundtrip_ndjson() -> Result<(), serde_json::Error> {
         let requests = [
+            Request::SysmonHistory,
+            Request::SysmonLatest,
             Request::Version,
             Request::Outputs,
             Request::Workspaces,

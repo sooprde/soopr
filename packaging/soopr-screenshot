@@ -2,14 +2,18 @@
 """One-shot Wayland screenshots in global logical coordinates."""
 import argparse
 from datetime import datetime
+import fcntl
 import json
 import math
 import os
 from pathlib import Path
 import re
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def query(*args):
@@ -101,14 +105,81 @@ def capture(options):
     return path
 
 
+class Cancelled(BaseException):
+    """Unwind subprocess.run so it kills and reaps slurp before releasing the lock."""
+
+
+def cancel(*_):
+    for sig in (signal.SIGTERM, signal.SIGUSR1):
+        signal.signal(sig, signal.SIG_IGN)
+    raise Cancelled()
+
+
+def toggle_off(lock, pidfile):
+    # The owner may still be publishing its PID. Never start another capture
+    # after observing contention, even if that owner exits during verification.
+    for _ in range(40):
+        if not lock.exists():
+            return
+        try:
+            pid = int(pidfile.read_text())
+            if pid <= 1 or pid == os.getpid():
+                return
+            fd = os.pidfd_open(pid)
+            try:
+                proc = Path("/proc") / str(pid)
+                argv = (proc / "cmdline").read_bytes().split(b"\0")
+                if (any(Path(os.fsdecode(arg)).name == "soopr-screenshot" for arg in argv[:3])
+                        and any(entry.samefile(lock) for entry in (proc / "fd").iterdir())):
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    poll = select.poll()
+                    poll.register(fd, select.POLLIN)
+                    poll.poll(800)
+                    return
+            finally:
+                os.close(fd)
+        except (OSError, ValueError, OverflowError):
+            pass
+        time.sleep(.005)
+
+
+def single_capture(mode):
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or Path.home() / ".cache/soopr")
+    runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = runtime / "soopr-screenshot.lock"
+    pidfile = lock.with_suffix(".pid")
+    with lock.open("a") as owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            toggle_off(lock, pidfile)
+            return
+        # A previous owner may have unlinked this inode between open and flock.
+        if not lock.exists() or not os.path.samestat(lock.stat(), os.fstat(owner.fileno())):
+            return
+        previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGTERM, signal.SIGUSR1)}
+        try:
+            pidfile.write_text(str(os.getpid()))
+            options = target(mode)
+            if options:
+                capture(options)
+        finally:
+            for sig in previous:
+                signal.signal(sig, signal.SIG_IGN)
+            pidfile.unlink(missing_ok=True)
+            lock.unlink(missing_ok=True)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("full", "region", "window"))
     args = parser.parse_args(argv)
     try:
-        options = target(args.mode)
-        if options:
-            capture(options)
+        single_capture(args.mode)
+    except Cancelled:
+        return 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"soopr-screenshot: {error}", file=sys.stderr)
         return 1

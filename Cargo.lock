@@ -2548,6 +2548,7 @@ dependencies = [
  "soopr-config",
  "soopr-core",
  "soopr-ipc",
+ "soopr-theme",
  "tracing",
  "tracing-subscriber",
  "tracy-client",

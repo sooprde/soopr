@@ -204,7 +204,9 @@ impl Default for WorkspaceConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WindowTier {
+    /// A workspace-local application, including ones that initially float.
     Workspace,
+    /// A dialog or shell surface. Standalone shell popups follow the output.
     Popup,
 }
 
@@ -434,6 +436,10 @@ impl Default for AnimationsConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfig {
+    pub shake_cursor: bool,
+    #[serde(deserialize_with = "deserialize_shake_size")]
+    pub shake_cursor_max_size: u32,
+    pub numlock_by_default: bool,
     pub kb_layout: String,
     pub kb_variant: String,
     pub kb_model: String,
@@ -441,14 +447,28 @@ pub struct InputConfig {
     pub repeat_delay_ms: i32,
     pub repeat_rate_hz: i32,
     pub follow_mouse: FollowMouseMode,
+    pub accel_speed: f64,
+    pub scroll_factor: f64,
+    pub natural_scroll: bool,
+    pub accel_speed_touchpad: f64,
+    pub scroll_factor_touchpad: f64,
+    /// Old configurations used the same acceleration profile for both devices.
+    pub accel_profile_touchpad: Option<String>,
     pub natural_scroll_touchpad: bool,
     pub tap_to_click: bool,
     pub accel_profile: String,
 }
 
+fn deserialize_shake_size<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(i64::deserialize(d)?.clamp(96, 320) as u32)
+}
+
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
+            shake_cursor: true,
+            shake_cursor_max_size: 300,
+            numlock_by_default: true,
             kb_layout: String::from("us"),
             kb_variant: String::new(),
             kb_model: String::new(),
@@ -456,6 +476,12 @@ impl Default for InputConfig {
             repeat_delay_ms: 220,
             repeat_rate_hz: 35,
             follow_mouse: FollowMouseMode::Hover,
+            accel_speed: 0.,
+            scroll_factor: 1.,
+            natural_scroll: false,
+            accel_speed_touchpad: 0.,
+            scroll_factor_touchpad: 1.,
+            accel_profile_touchpad: None,
             natural_scroll_touchpad: true,
             tap_to_click: true,
             accel_profile: String::from("adaptive"),
@@ -818,6 +844,7 @@ fn deserialize_rule_blur<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Blur
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowRuleConfigEntry {
+    pub decoration: Option<DecorationRule>,
     pub match_app_id: Option<String>,
     pub match_title: Option<String>,
     #[serde(default)]
@@ -849,9 +876,17 @@ pub enum WindowAnchor {
     TopCursor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecorationRule {
+    Ssd,
+    Csd,
+}
+
 /// Precompiled compositor-only fields, evaluated alongside the core placement rules.
 #[derive(Debug, Clone)]
 pub struct PlacementRule {
+    pub decoration: Option<DecorationRule>,
     app: Option<regex::Regex>,
     title: Option<regex::Regex>,
     pub tier: Option<WindowTier>,
@@ -871,6 +906,7 @@ impl PlacementRule {
                 .as_deref()
                 .map(regex::Regex::new)
                 .transpose()?,
+            decoration: rule.decoration,
             tier: rule.tier,
             anchor: rule.anchor,
         })
@@ -1166,7 +1202,32 @@ impl Default for SwapConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
+    pub bar_position: BarPosition,
     pub activate_linux_watermark: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DefaultApps {
+    pub file_manager: String,
+    pub file_picker: String,
+}
+
+impl Default for DefaultApps {
+    fn default() -> Self {
+        Self {
+            file_manager: "soopr-files".into(),
+            file_picker: "soopr-files".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarPosition {
+    #[default]
+    Top,
+    Left,
 }
 
 /// Root compositor configuration (`~/.config/soopr/soopr.toml`).
@@ -1179,6 +1240,7 @@ pub struct SooprConfig {
     #[serde(default)]
     pub performance: PerformanceConfig,
     pub appearance: AppearanceConfig,
+    pub default_apps: DefaultApps,
     #[serde(default)]
     pub floating: FloatingConfig,
     #[serde(default)]
@@ -1222,8 +1284,20 @@ fn default_keybinds() -> Vec<KeybindConfigEntry> {
     binds.push(KeybindConfigEntry {
         submap: Default::default(),
         mods: vec![String::from("SUPER")],
+        key: String::from("e"),
+        action: BindAction::Spawn(vec![String::from("soopr-files")]),
+    });
+    binds.push(KeybindConfigEntry {
+        submap: Default::default(),
+        mods: vec![String::from("SUPER")],
         key: String::from("v"),
         action: BindAction::Spawn(vec![String::from("soopr-clipboard")]),
+    });
+    binds.push(KeybindConfigEntry {
+        submap: Default::default(),
+        mods: vec!["SHIFT".into()],
+        key: "Print".into(),
+        action: BindAction::Spawn(vec!["soopr-record".into(), "toggle".into()]),
     });
     for (mods, key, mode) in [
         (vec![], "Print", "full"),
@@ -1248,6 +1322,7 @@ impl Default for SooprConfig {
             background_color: [0.09, 0.09, 0.12, 1.0],
             performance: PerformanceConfig::default(),
             appearance: AppearanceConfig::default(),
+            default_apps: DefaultApps::default(),
             floating: FloatingConfig::default(),
             night_light: NightLightConfig::default(),
             dock: DockConfig::default(),
@@ -1440,6 +1515,32 @@ impl SooprConfig {
         } else {
             self.decoration.dim_special = self.decoration.dim_special.clamp(0.0, 0.95);
         }
+        let input = &mut self.input;
+        for speed in [&mut input.accel_speed, &mut input.accel_speed_touchpad] {
+            *speed = if speed.is_finite() {
+                speed.clamp(-1., 1.)
+            } else {
+                0.
+            };
+        }
+        for factor in [&mut input.scroll_factor, &mut input.scroll_factor_touchpad] {
+            *factor = if factor.is_finite() {
+                factor.clamp(0.25, 3.)
+            } else {
+                1.
+            };
+        }
+        for profile in
+            std::iter::once(&mut input.accel_profile).chain(&mut input.accel_profile_touchpad)
+        {
+            *profile = if profile.trim().eq_ignore_ascii_case("flat") {
+                "flat"
+            } else {
+                "adaptive"
+            }
+            .into();
+        }
+        self.input.shake_cursor_max_size = self.input.shake_cursor_max_size.clamp(96, 320);
         self.input.repeat_delay_ms = self.input.repeat_delay_ms.clamp(50, 5_000);
         self.input.repeat_rate_hz = self.input.repeat_rate_hz.clamp(1, 200);
         for output in &mut self.output {
@@ -1531,11 +1632,37 @@ pub struct ValidatedConfig {
     pub source_files: Vec<PathBuf>,
 }
 
+// Older user configurations predate the bundled dialog rules. Compile the
+// missing defaults first, so explicit user overrides still win.
+fn dialog_rules() -> [WindowRuleConfigEntry; 3] {
+    let base = WindowRuleConfigEntry {
+        tier: Some(WindowTier::Popup),
+        float: Some(true),
+        center: Some(true),
+        blur: Some(BlurMode::Live),
+        rounding: Some(18.),
+        ..Default::default()
+    };
+    [
+        WindowRuleConfigEntry { match_app_id: Some(r"^(polkit-gnome-authentication-agent-1|lxpolkit|xfce-polkit|hyprpolkitagent|org\.kde\.polkit-kde-authentication-agent-1)$".into()), ..base.clone() },
+        WindowRuleConfigEntry {
+            match_app_id: Some("^soopr-files-picker$".into()),
+            tier: Some(WindowTier::Workspace),
+            decoration: Some(DecorationRule::Ssd),
+            size: Some([980., 640.]),
+            ..base.clone()
+        },
+        WindowRuleConfigEntry { match_title: Some("^Authenticate$".into()), ..base },
+    ]
+}
+
 impl Default for ValidatedConfig {
     fn default() -> Self {
         let mut cfg = SooprConfig::default();
         cfg.resolve_terminal_binds();
-        let rules = RuleEngine::default();
+        let defaults = dialog_rules();
+        let specs = defaults.each_ref().map(WindowRuleConfigEntry::to_core_spec);
+        let rules = RuleEngine::compile(&specs, &[]).unwrap_or_default();
         let keymap = CompiledKeymap::compile(
             &cfg.bind,
             &cfg.binde,
@@ -1548,7 +1675,10 @@ impl Default for ValidatedConfig {
         Self {
             config: Arc::new(cfg),
             rules,
-            placement_rules: Vec::new(),
+            placement_rules: defaults
+                .iter()
+                .filter_map(|r| PlacementRule::compile(r).ok())
+                .collect(),
             keymap,
             watched_dirs: Vec::new(),
             source_files: Vec::new(),
@@ -1729,9 +1859,13 @@ fn validate_soopr_config(
         }
     }
 
-    let win_specs: Vec<WindowRuleSpec> = cfg
-        .window_rule
+    let defaults = dialog_rules();
+    let windows = defaults
         .iter()
+        .filter(|rule| !cfg.window_rule.contains(rule))
+        .chain(&cfg.window_rule);
+    let win_specs: Vec<WindowRuleSpec> = windows
+        .clone()
         .map(WindowRuleConfigEntry::to_core_spec)
         .collect();
     let layer_specs: Vec<LayerRuleSpec> = cfg
@@ -1741,10 +1875,8 @@ fn validate_soopr_config(
         .collect();
 
     let rules = RuleEngine::compile(&win_specs, &layer_specs).map_err(ConfigError::InvalidRule)?;
-    let placement_rules = cfg
-        .window_rule
-        .iter()
-        .filter(|rule| rule.tier.is_some() || rule.anchor.is_some())
+    let placement_rules = windows
+        .filter(|rule| rule.tier.is_some() || rule.anchor.is_some() || rule.decoration.is_some())
         .map(PlacementRule::compile)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| ConfigError::TomlSchema {
@@ -1960,6 +2092,47 @@ mod sanitize_tests {
     };
 
     #[test]
+    fn authentication_agents_float_with_glass_even_on_existing_configs()
+    -> Result<(), super::ConfigError> {
+        for source in ["", include_str!("../../../defaults/soopr.toml")] {
+            let validated =
+                super::parse_and_validate_str(source, std::path::Path::new("soopr.toml"))?;
+            for (id, title) in [
+                ("polkit-gnome-authentication-agent-1", ""),
+                ("lxpolkit", ""),
+                ("xfce-polkit", ""),
+                ("hyprpolkitagent", ""),
+                ("org.kde.polkit-kde-authentication-agent-1", ""),
+                ("", "Authenticate"),
+            ] {
+                let placement = validated.rules.evaluate_static(id, title);
+                assert!(placement.center);
+                assert_eq!(
+                    placement.initial_mode,
+                    Some(soopr_core::rules::InitialRuleMode::Floating)
+                );
+                let glass = validated.rules.evaluate_dynamic(id, title);
+                assert_eq!(glass.blur, Some(super::BlurMode::Live));
+                assert_eq!(glass.rounding, Some(18.));
+                assert!(
+                    validated
+                        .placement_rules
+                        .iter()
+                        .any(|rule| rule.matches(id, title)
+                            && rule.tier == Some(super::WindowTier::Popup))
+                );
+            }
+            assert!(
+                !validated
+                    .rules
+                    .evaluate_static("editor", "Authenticate notes")
+                    .center
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn idle_presets_and_layer_rounding() -> Result<(), toml::de::Error> {
         assert_eq!(SooprConfig::default().idle.lock_timeout_secs, 300);
         for secs in [
@@ -2030,6 +2203,82 @@ mod sanitize_tests {
     }
 
     #[test]
+    fn pointer_defaults_and_limits() -> Result<(), super::ConfigError> {
+        let parse = |s| super::parse_and_validate_str(s, std::path::Path::new("soopr.toml"));
+        let cfg = parse("")?;
+        let input = &cfg.config.input;
+        assert_eq!((input.accel_speed, input.scroll_factor), (0., 1.));
+        assert_eq!(
+            (input.accel_speed_touchpad, input.scroll_factor_touchpad),
+            (0., 1.)
+        );
+        assert!(!input.natural_scroll && input.natural_scroll_touchpad && input.tap_to_click);
+        assert_eq!(input.accel_profile, "adaptive");
+        let cfg = parse(
+            "[input]
+accel_speed=3.5
+scroll_factor=-1.0
+accel_speed_touchpad=-4.0
+scroll_factor_touchpad=6.0
+accel_profile='invalid'
+accel_profile_touchpad='flat'",
+        )?;
+        let input = &cfg.config.input;
+        assert_eq!((input.accel_speed, input.scroll_factor), (1., 0.25));
+        assert_eq!(
+            (input.accel_speed_touchpad, input.scroll_factor_touchpad),
+            (-1., 3.)
+        );
+        assert_eq!(input.accel_profile, "adaptive");
+        assert_eq!(input.accel_profile_touchpad.as_deref(), Some("flat"));
+        let cfg = parse(
+            "[input]
+accel_speed=nan
+scroll_factor=inf",
+        )?;
+        assert_eq!(
+            (cfg.config.input.accel_speed, cfg.config.input.scroll_factor),
+            (0., 1.)
+        );
+        let picker = cfg.rules.evaluate_static("soopr-files-picker", "");
+        assert!(picker.center);
+        assert_eq!(
+            picker.initial_mode,
+            Some(soopr_core::rules::InitialRuleMode::Floating)
+        );
+        assert_eq!(
+            cfg.rules.evaluate_static("soopr-files", "").initial_mode,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn panel_position_and_shake_settings() -> Result<(), toml::de::Error> {
+        use super::BarPosition;
+        for source in ["", crate::bootstrap::DEFAULT_SOOPR_TOML] {
+            let cfg: SooprConfig = toml::from_str(source)?;
+            assert_eq!(cfg.appearance.bar_position, BarPosition::Top);
+            assert!(cfg.input.shake_cursor);
+            assert_eq!(cfg.input.shake_cursor_max_size, 300);
+        }
+        for (raw, size) in [(-1, 96), (240, 240), (999, 320)] {
+            let cfg: SooprConfig = toml::from_str(&format!(
+                r#"[appearance]
+bar_position = "left"
+[input]
+shake_cursor = false
+shake_cursor_max_size = {raw}"#
+            ))?;
+            assert_eq!(cfg.appearance.bar_position, BarPosition::Left);
+            assert!(!cfg.input.shake_cursor);
+            assert_eq!(cfg.input.shake_cursor_max_size, size);
+        }
+        assert!(toml::from_str::<SooprConfig>("[appearance]\nbar_position = 'right'").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn watermark_is_opt_in() -> Result<(), toml::de::Error> {
         for text in ["", "[appearance]", crate::bootstrap::DEFAULT_SOOPR_TOML] {
             assert!(
@@ -2040,6 +2289,23 @@ mod sanitize_tests {
         }
         let enabled: SooprConfig = toml::from_str("[appearance]\nactivate_linux_watermark = true")?;
         assert!(enabled.appearance.activate_linux_watermark);
+        Ok(())
+    }
+
+    #[test]
+    fn numlock_defaults_on_and_accepts_opt_out() -> Result<(), toml::de::Error> {
+        for text in ["", "[input]", "[input]\nnumlock_by_default = true"] {
+            assert!(
+                toml::from_str::<SooprConfig>(text)?
+                    .input
+                    .numlock_by_default
+            );
+        }
+        assert!(
+            !toml::from_str::<SooprConfig>("[input]\nnumlock_by_default = false")?
+                .input
+                .numlock_by_default
+        );
         Ok(())
     }
 

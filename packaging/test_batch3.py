@@ -56,13 +56,15 @@ class SwapTests(unittest.TestCase):
             mkdir.assert_not_called()
 
     def test_boot_profiles_are_exclusive(self):
-        ram = helper["artifacts"]("zram", 2048, 20)
-        disk = helper["artifacts"]("zswap", 4096, 30)
+        ram = helper["artifacts"]("zram", 2048)
+        disk = helper["artifacts"]("zswap", 4096)
         self.assertIsNone(ram[helper["DISK_UNIT"]])
         self.assertIn("zram-size = 2048", ram[helper["GENERATOR"]])
         self.assertIn("echo N", ram[helper["PARAMS"]])
         self.assertIn("zram-size = 0", disk[helper["GENERATOR"]])
-        self.assertIn("echo 30", disk[helper["PARAMS"]])
+        # Pool limits now belong to tmpfiles, never a competing boot service.
+        self.assertNotIn("max_pool_percent", disk[helper["PARAMS"]])
+        self.assertNotIn("/sh ", disk[helper["PARAMS"]])
         self.assertIn("echo Y", disk[helper["PARAMS"]])
         self.assertIn(swap.DISK, disk[helper["DISK_UNIT"]])
 
@@ -84,6 +86,7 @@ class SwapTests(unittest.TestCase):
             (root / "max_pool_percent").write_text("20")
             with patch.dict(helper["apply"].__globals__, FILE=root / "swapfile",
                             artifacts=lambda *_: {root / "test": None}, prepare=Mock()), \
+                    patch.object(swap, "STATE", root / "profile"), \
                     patch.object(swap, "ZSWAP", root), patch.object(Path, "is_file", return_value=True), \
                     patch.object(swap, "memory", side_effect=[SAFE, dict(SAFE, MemAvailable=1)]), \
                     patch.object(swap, "devices", return_value=[]), patch.object(subprocess, "run") as run:
@@ -266,7 +269,9 @@ class SettingsTests(unittest.TestCase):
             (root / "enabled").write_text("N")
             (root / "max_pool_percent").write_text("20")
             paths = {name: root / helper[name].name for name in
-                     ("FILE", "PARAMS", "ORDER", "DISK_UNIT", "GENERATOR")}
+                     ("FILE", "PARAMS", "ORDER", "DISK_UNIT", "GENERATOR", "SYSCTL", "TMPFILES")}
+            for key in ("swappiness", "page-cluster", "watermark_boost_factor"):
+                (root / key).write_text("0")
             active = []
             calls = []
 
@@ -280,6 +285,7 @@ class SettingsTests(unittest.TestCase):
 
             with patch.dict(helper["apply"].__globals__, **paths, run=run, guidance=lambda: "resume",
                             prepare=lambda file, _: file.write_bytes(b"mock")), \
+                    patch.object(swap, "VM", root), patch.object(swap, "STATE", root / "profile"), \
                     patch.object(swap, "ZSWAP", root), patch.object(Path, "is_file", return_value=True), \
                     patch.object(swap, "memory", return_value=SAFE), \
                     patch.object(swap, "devices", side_effect=lambda: active.copy()), \

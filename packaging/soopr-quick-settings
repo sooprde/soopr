@@ -4,18 +4,17 @@ import argparse
 import json
 import math
 import os
-import secrets
 import shutil
-import socket
-import string
 import subprocess
 import sys
 import threading
 
 import soopr_ui as ui
-from soopr_network import (empty_snapshot, parse_bt_devices, parse_bt_info,
+import soopr_sound as sound
+import soopr_equalizer as audio
+from soopr_network import (wifi_detail, empty_snapshot,
                            query_connectivity_snapshot, run_cmd, set_wifi_power)
-from soopr_wifi import WifiPanel, ellipsized
+from soopr_wifi import BluetoothPanel, HotspotPanel, WifiPanel, ellipsized
 from soopr_ui import Gdk, Gio, GLib, Gtk
 
 PROFILES = {"power_saver": "Power Saver", "balanced": "Balanced",
@@ -130,8 +129,8 @@ CSS = """
 .quick .segments button.selected {
     border-color: @accent_bg_color; background: alpha(@accent_bg_color, .25);
 }
-.quick switch:checked, .quick scale highlight { background: @accent_bg_color; }
-.quick switch slider, .quick scale slider { background: @window_fg_color; box-shadow: none; }
+.quick scale highlight { background: @accent_bg_color; }
+.quick scale slider { background: @window_fg_color; box-shadow: none; }
 .quick scale { padding: 6px 8px; }
 .quick scale trough { background: alpha(@window_fg_color, .18); min-height: 5px; }
 """
@@ -147,9 +146,27 @@ def ctl(*args):
         return {}
 
 
+def volume_text(raw):
+    fields = raw.split()
+    try:
+        pct = round(float(fields[1]) * 100)
+    except (IndexError, ValueError, OverflowError):
+        return "Unavailable"
+    return ("Muted · " if "[MUTED]" in fields else "") + f"{pct}%"
+
+
+def read_volume():
+    try:
+        result = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                                capture_output=True, text=True, check=True, timeout=2)
+        return volume_text(result.stdout)
+    except (OSError, subprocess.SubprocessError):
+        return "Unavailable"
+
+
 def parse_cli_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("battery", "connectivity", "nightlight"))
+    parser.add_argument("--mode", choices=("battery", "connectivity", "nightlight", "sound"))
     parser.add_argument("--expand", choices=PANES, type=str.lower)
     args = parser.parse_args(argv[1:])
     if args.expand and args.mode not in (None, "connectivity"):
@@ -227,6 +244,7 @@ class SplitTile:
         (self.box.add_css_class if expanded else self.box.remove_css_class)("expanded")
         self.chevron.set_child(ui.vector("ChevronUp" if expanded else "ChevronDown", 14))
         self.subtitle.set_text(subtitle)
+        self.subtitle.set_tooltip_text(subtitle)
         self.toggle.set_sensitive(available and not busy)
 
 
@@ -236,23 +254,23 @@ class QuickSettings(WifiPanel):
         self.alive = True
         self.pending = self.refresh = self.net_refresh = self.subscription = 0
         self.last_reading = None
+        self.volume_timer = self.volume_delay = 0
+        self.volume_busy = False
         self.mode = mode
         self.expanded_pane = initial_expand
         self.polling = False
         self.busy_tiles = set()
         self.wifi_networks = []
-        self.bt_devices = []
+        self.bluetooth = BluetoothPanel(self)
         self.password_ssid = None
-        self.show_hotspot_psk = False
-        self.generated_psk = "".join(
-            secrets.choice(string.ascii_letters + string.digits) for _ in range(12))
+        self.hotspot = HotspotPanel(self, self.hotspot_changed)
         self.conn_state = empty_snapshot()
         self.conn_state["loading"] = True
 
         window.set_resizable(False)
         window.add_css_class("quick")
         window.add_css_class("bar-popup")
-        ui.style(window, ui.BAR_CSS + CSS)
+        ui.style(window, ui.BAR_CSS + CSS + sound.CSS)
         self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, css_classes=["panel"])
         window.set_child(self.panel)
         if mode in (None, "battery"):
@@ -260,6 +278,8 @@ class QuickSettings(WifiPanel):
             self.performance(self.card(), ctl("perf", "status"))
         if mode in (None, "connectivity"):
             self.connectivity(self.card())
+        if mode in (None, "sound"):
+            self.sound_card(self.card())
         if mode in (None, "nightlight"):
             self.night_light(self.card(), ctl("night-light", "status"))
         self.error = Gtk.Label(visible=False, wrap=True, max_width_chars=44, css_classes=["muted"])
@@ -275,7 +295,7 @@ class QuickSettings(WifiPanel):
         keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", self.keypress)
         window.add_controller(keys)
-        ui.dismiss_on_focus_loss(window)
+        ui.dismiss_on_focus_loss(window, lambda: self.hotspot.busy)
 
     def run_async(self, work, done):
         def worker():
@@ -290,6 +310,9 @@ class QuickSettings(WifiPanel):
         threading.Thread(target=worker, daemon=True).start()
 
     def mapped(self, *_):
+        if self.mode in (None, "sound"):
+            self.poll_volume()
+            self.volume_timer = GLib.timeout_add_seconds(1, self.poll_volume)
         if self.mode in (None, "connectivity"):
             self.net_refresh = GLib.timeout_add_seconds(5, self.poll_connectivity)
             self.poll_connectivity()
@@ -307,6 +330,13 @@ class QuickSettings(WifiPanel):
 
     def closed(self, *_):
         self.alive = False
+        self.bluetooth.close()
+        if self.mode in (None, "sound"):
+            self.equalizer.close()
+            for source in (self.volume_timer, self.volume_delay):
+                if source:
+                    GLib.source_remove(source)
+            self.volume_timer = self.volume_delay = 0
         if self.subscription:
             self.bus.signal_unsubscribe(self.subscription)
             self.subscription = 0
@@ -332,7 +362,136 @@ class QuickSettings(WifiPanel):
 
     def resize(self):
         height = self.panel.measure(Gtk.Orientation.VERTICAL, WIDTH).natural
-        self.window.set_default_size(WIDTH, height)
+        ui.fit_bar_popup(self.window, WIDTH, height)
+
+    def sound_card(self, card):
+        card.add_css_class("sound-card")
+        top = Gtk.Box(spacing=6)
+        top.append(Gtk.Label(label="Sound", xalign=0, hexpand=True, css_classes=["heading"]))
+        self.eq_button = ui.button()
+        pill = Gtk.Box(spacing=6)
+        pill.append(ui.vector("Equalizer", 16))
+        self.eq_summary = Gtk.Label()
+        pill.append(self.eq_summary)
+        self.eq_button.set_child(pill)
+        self.eq_button.connect("clicked", self.toggle_drawer)
+        top.append(self.eq_button)
+        card.append(top)
+
+        row = Gtk.Box(spacing=6)
+        self.volume_label = Gtk.Label(label="—", hexpand=True, xalign=0,
+                                      css_classes=["volume-value"])
+        row.append(self.volume_label)
+        for action, title in (("mute", "Mute"), ("down", "−"), ("up", "+")):
+            button = ui.button(label=title)
+            if action != "mute":
+                button.add_css_class("volume-step")
+            button.update_property([Gtk.AccessibleProperty.LABEL], ["Volume " + action])
+            if action == "up":
+                button.set_tooltip_text("At 100%, tap five times to unlock boost")
+            button.connect("clicked", self.change_volume, action)
+            row.append(button)
+        card.append(row)
+        card.append(Gtk.Label(label="Output Device", css_classes=["value"], xalign=0))
+        self.outputs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        self.outputs.append(Gtk.Label(label="Checking outputs…", css_classes=["subtle"]))
+        self.devices = None
+        self.switching_output = False
+        card.append(self.outputs)
+        self.drawer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, visible=False)
+        self.equalizer = sound.Equalizer(self.set_error, summary=self.eq_summary.set_text)
+        self.drawer.append(self.equalizer)
+        full = ui.button(label="Full Equalizer…")
+        full.connect("clicked", self.full_equalizer)
+        self.drawer.append(full)
+        card.append(self.drawer)
+
+    def toggle_drawer(self, *_):
+        opened = not self.drawer.get_visible()
+        self.drawer.set_visible(opened)
+        (self.eq_button.add_css_class if opened else self.eq_button.remove_css_class)("selected")
+        self.eq_button.update_state([Gtk.AccessibleState.EXPANDED], [int(opened)])
+        self.resize()
+
+    def full_equalizer(self, button):
+        # Hand off only after the last preset or On/Off change is on disk.
+        button.set_sensitive(False)
+        self.equalizer.worker.submit(GLib.idle_add, self.open_settings, button)
+
+    def open_settings(self, button):
+        if not self.alive:
+            return
+        button.set_sensitive(True)
+        try:
+            subprocess.Popen(["soopr-settings", "--page", "sound"], start_new_session=True)
+        except OSError as exc:
+            self.set_error(str(exc))
+            return
+        self.window.close()
+
+    def show_outputs(self, devices):
+        if devices == self.devices:
+            return
+        self.devices = devices
+        while child := self.outputs.get_first_child():
+            self.outputs.remove(child)
+        if not devices:
+            self.outputs.append(Gtk.Label(label="No outputs available", css_classes=["subtle"]))
+        for name, label, active in devices:
+            button = ui.button(tooltip_text=label)
+            button.set_child(ellipsized(("✓   " if active else "     ") + label, [], 35))
+            if active:
+                button.add_css_class("selected")
+            button.update_state([Gtk.AccessibleState.SELECTED], [int(active)])
+            button.connect("clicked", self.select_output, name)
+            self.outputs.append(button)
+        self.resize()
+
+    def select_output(self, _, name):
+        def work():
+            try:
+                audio.select_output(name)
+                return "", audio.read_outputs()
+            except audio.AUDIO_ERRORS as error:
+                return str(error), audio.read_outputs()
+
+        def done(result):
+            self.switching_output = False
+            self.outputs.set_sensitive(True)
+            self.set_error(result[0])
+            self.show_outputs(result[1])
+
+        self.outputs.set_sensitive(False)
+        self.switching_output = True
+        self.run_async(work, done)
+
+    def poll_volume(self):
+        def show(result):
+            text, devices = result
+            if not self.switching_output:
+                self.show_outputs(devices)
+            self.volume_busy = False
+            if text != self.volume_label.get_text():
+                self.volume_label.set_text(text)
+                boosted = text.endswith("%") and int(text.split()[-1][:-1]) > 100
+                (self.volume_label.add_css_class if boosted else
+                 self.volume_label.remove_css_class)("boost")
+        if not self.volume_busy:
+            self.volume_busy = True
+            self.run_async(lambda: (read_volume(), audio.read_outputs()), show)
+        return GLib.SOURCE_CONTINUE
+
+    def change_volume(self, _, action):
+        def refresh():
+            self.volume_delay = 0
+            self.poll_volume()
+            return GLib.SOURCE_REMOVE
+        if not ctl("volume", action):
+            self.set_error("Could not change volume")
+            return
+        if self.volume_delay:
+            GLib.source_remove(self.volume_delay)
+        self.volume_delay = GLib.timeout_add(100, refresh)
 
     # ------------------------------------------------------------ Connectivity
     def connectivity(self, card):
@@ -364,7 +523,7 @@ class QuickSettings(WifiPanel):
         return query_connectivity_snapshot(inspect_hotspot=self.expanded_pane == "hotspot")
 
     def poll_connectivity(self, *_):
-        if not self.polling and not self.busy_tiles:
+        if not self.polling and not self.busy_tiles and not self.hotspot.busy:
             self.polling = True
             self.run_async(self.snapshot, self.apply_connectivity_snapshot)
         return GLib.SOURCE_CONTINUE
@@ -377,8 +536,10 @@ class QuickSettings(WifiPanel):
         pane = self.expanded_pane
         if pane == "wifi" and not self.password_ssid and any(
                 old.get(k) != snap.get(k) for k in ("wifi_backend", "wifi_enabled", "wifi_dev", "wifi_ssid", "wifi_hint")):
-            self.scan_wifi()
-        elif pane == "bluetooth" and snap["bt_powered"] and not old["bt_powered"]:
+            # Only the first snapshot for an explicitly opened list may scan.
+            self.scan_wifi(rescan=bool(old.get("loading")))
+        elif pane == "bluetooth" and snap["bt_powered"] and (
+                not old["bt_powered"] or old["bt_connected"] != snap["bt_connected"]):
             self.load_bluetooth_devices(scan=False)
         elif pane and (pane == "hotspot" or not self.subpanel_revealer.get_visible()
                        or (pane == "bluetooth" and not snap["bt_powered"])):
@@ -394,15 +555,15 @@ class QuickSettings(WifiPanel):
         nm = s["nm_available"]
         wifi = nm or s.get("wifi_backend") == "iwd"
         if not wifi:
-            wifi_sub, wifi_on = s["wifi_ssid"] or "Check service", s["wifi_enabled"]
+            wifi_sub, wifi_on = wifi_detail(s) or "Check service", s["wifi_enabled"]
         elif "wifi" in self.busy_tiles:
             wifi_sub, wifi_on = "Working…", s["wifi_enabled"]
         elif not s["wifi_enabled"]:
             wifi_sub, wifi_on = "Off", False
-        elif s["hotspot_active"]:
+        elif s["hotspot_active"] and not s.get("hotspot_concurrent"):
             wifi_sub, wifi_on = "Hotspot active", True
         else:
-            wifi_sub, wifi_on = s["wifi_ssid"] or "On", True
+            wifi_sub, wifi_on = wifi_detail(s) or "On", True
         self.tiles["wifi"].set_state(
             active=wifi_on, subtitle=wifi_sub, available=wifi,
             expanded=self.expanded_pane == "wifi", busy="wifi" in self.busy_tiles)
@@ -424,18 +585,11 @@ class QuickSettings(WifiPanel):
             active=bt_on, subtitle=bt_sub, available=bt,
             expanded=self.expanded_pane == "bluetooth", busy="bluetooth" in self.busy_tiles)
 
-        if s.get("hotspot_hint") and not s["hotspot_active"]:
-            hs_sub, hs_on = "Check adapter" if nm else "Needs NetworkManager", False
-        elif "hotspot" in self.busy_tiles:
-            hs_sub, hs_on = "Working…", s["hotspot_active"]
-        elif s["hotspot_active"]:
-            hs_sub, hs_on = s["hotspot_ssid"] or "Active", True
-        else:
-            hs_sub, hs_on = "Off", False
+        self.tiles["hotspot"].subtitle.set_max_width_chars(44)
         self.tiles["hotspot"].set_state(
-            active=hs_on, subtitle=hs_sub,
-            available=nm and (hs_on or not s.get("hotspot_hint")),
-            expanded=self.expanded_pane == "hotspot", busy="hotspot" in self.busy_tiles)
+            active=s["hotspot_active"], subtitle=self.hotspot.subtitle(),
+            available=s["hotspot_active"] or (nm and not s.get("hotspot_hint")),
+            expanded=self.expanded_pane == "hotspot", busy=self.hotspot.busy)
         self.resize()
 
     def set_error(self, message=""):
@@ -467,42 +621,15 @@ class QuickSettings(WifiPanel):
                 return rc, self.snapshot()
 
             self.run_async(bt_work, lambda res: self.finish_tile_action("bluetooth", res[0], res[1]))
-        elif key == "hotspot" and s["nm_available"]:
-            self.toggle_hotspot()
+        elif key == "hotspot" and (s["nm_available"] or s["hotspot_active"]):
+            self.hotspot.toggle()
 
-    def toggle_hotspot(self):
-        if "hotspot" in self.busy_tiles or not self.conn_state["nm_available"]:
-            return
-        s = self.conn_state
-        stopping = s["hotspot_active"]
-        if not stopping and s.get("hotspot_hint"):
-            return
-        active_conn = s["hotspot_conn"]
-        psk = s["hotspot_psk"] or self.generated_psk
-        host = (socket.gethostname() or "arch").split(".")[0][:16]
-        ssid = s["hotspot_ssid"] or f"soopr-{host}"
-        self.busy_tiles.add("hotspot")
-        self.sync_tiles()
-
-        def hs_work():
-            if stopping and active_conn:
-                rc = run_cmd(["nmcli", "connection", "down", "id", active_conn], timeout=8)
-            else:
-                # A direct tile click may not have loaded the saved AP profiles yet.
-                profiles = s["ap_profiles"]
-                if not profiles:
-                    current = empty_snapshot()
-                    query_nm(current, run_cmd, inspect_hotspot=True)
-                    profiles = current["ap_profiles"]
-                run_cmd(["nmcli", "radio", "wifi", "on"], timeout=3)
-                if profiles:
-                    rc = run_cmd(["nmcli", "connection", "up", "id", next(iter(profiles))], timeout=12)
-                else:
-                    rc = run_cmd(["nmcli", "device", "wifi", "hotspot",
-                                  "ssid", ssid, "password", psk], timeout=15)
-            return rc, self.snapshot()
-
-        self.run_async(hs_work, lambda res: self.finish_tile_action("hotspot", res[0], res[1]))
+    def hotspot_changed(self, snap):
+        if self.hotspot.error:
+            self.expanded_pane = "hotspot"
+        self.apply_connectivity_snapshot(snap)
+        if not self.hotspot.busy:
+            self.window.present()
 
     def finish_tile_action(self, key, cmd_result, snap):
         self.busy_tiles.discard(key)
@@ -558,160 +685,17 @@ class QuickSettings(WifiPanel):
 
     # ------------------------------------------------------------ Bluetooth panel
     def build_bt_subpanel(self, status_note=""):
-        hdr = Gtk.Box(spacing=8)
-        hdr.append(Gtk.Label(label="Bluetooth Devices", xalign=0, hexpand=True,
-                             css_classes=["value"]))
-        if status_note:
-            hdr.append(Gtk.Label(label=status_note, css_classes=["subtle"]))
-        scan_btn = ui.button(label="Scan", css_classes=["action-btn"])
-        scan_btn.set_sensitive(self.conn_state["bt_available"] and self.conn_state["bt_powered"])
-        scan_btn.connect("clicked", lambda *_: self.load_bluetooth_devices(scan=True))
-        hdr.append(scan_btn)
-        self.subpanel_box.append(hdr)
-
-        if not self.conn_state["bt_available"]:
-            self.subpanel_box.append(Gtk.Label(label="No Bluetooth adapter detected.",
-                                               xalign=0, css_classes=["muted"]))
-            return
-        if not self.conn_state["bt_powered"]:
-            self.subpanel_box.append(Gtk.Label(label="Turn on Bluetooth to connect or pair devices.",
-                                               xalign=0, css_classes=["muted"]))
-            return
-
-        scroll = Gtk.ScrolledWindow(
-            hscrollbar_policy=Gtk.PolicyType.NEVER,
-            propagate_natural_height=True,
-            max_content_height=170,
-        )
-        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        if not self.bt_devices and not status_note:
-            rows.append(Gtk.Label(label="No paired devices. Tap Scan to discover nearby devices.",
-                                  xalign=0, wrap=True, css_classes=["muted"]))
-        for dev in self.bt_devices:
-            btn = ui.button(hexpand=True,
-                            css_classes=["net-row", *(["connected"] if dev["connected"] else [])])
-            line = Gtk.Box(spacing=8)
-            line.append(ellipsized(dev["name"], ["value"], 24))
-            badge = "Connected" if dev["connected"] else ("Paired" if dev["paired"] else "Pair")
-            line.append(Gtk.Label(label=badge, css_classes=["badge"]))
-            btn.set_child(line)
-            btn.connect("clicked", self.on_bt_device_clicked, dev)
-            rows.append(btn)
-        scroll.set_child(rows)
-        self.subpanel_box.append(scroll)
+        self.bluetooth.render()
+        self.subpanel_box.append(self.bluetooth.box)
 
     def load_bluetooth_devices(self, *, scan=False):
-        if not self.conn_state["bt_available"]:
-            return
-        self.rebuild_subpanel("Scanning…" if scan else "Loading…")
-
-        def work():
-            if scan:
-                run_cmd(["bluetoothctl", "--timeout", "6", "scan", "on"], timeout=8)
-            cp, p_out, _ = run_cmd(["bluetoothctl", "devices", "Paired"], timeout=3)
-            if cp != 0 or "Invalid" in p_out:
-                _, p_out, _ = run_cmd(["bluetoothctl", "paired-devices"], timeout=3)
-            paired_list = parse_bt_devices(p_out)
-            paired_macs = {m for m, _ in paired_list}
-            _, all_out, _ = run_cmd(["bluetoothctl", "devices"], timeout=3)
-            merged = list(paired_list)
-            for mac, name in parse_bt_devices(all_out):
-                if mac not in paired_macs:
-                    merged.append((mac, name))
-            items = []
-            for mac, name in merged[:16]:
-                ci, info_out, _ = run_cmd(["bluetoothctl", "info", mac], timeout=2)
-                meta = parse_bt_info(info_out) if ci == 0 else {
-                    "connected": False, "paired": mac in paired_macs, "name": name}
-                items.append({
-                    "mac": mac,
-                    "name": meta["name"] or name,
-                    "connected": meta["connected"],
-                    "paired": meta["paired"] or (mac in paired_macs),
-                })
-            items.sort(key=lambda d: (not d["connected"], not d["paired"], d["name"].casefold()))
-            return items, self.snapshot()
-
-        def done(res):
-            self.bt_devices, self.conn_state = res
-            self.sync_tiles()
-            if self.expanded_pane == "bluetooth":
-                self.rebuild_subpanel()
-
-        self.run_async(work, done)
-
-    def on_bt_device_clicked(self, _, dev):
-        mac = dev["mac"]
-        self.rebuild_subpanel(f"{'Disconnecting' if dev['connected'] else 'Connecting'} {dev['name']}…")
-
-        def work():
-            if dev["connected"]:
-                rc = run_cmd(["bluetoothctl", "disconnect", mac], timeout=8)
-            elif dev["paired"]:
-                rc = run_cmd(["bluetoothctl", "connect", mac], timeout=12)
-            else:
-                run_cmd(["bluetoothctl", "--timeout", "10", "pair", mac], timeout=12)
-                run_cmd(["bluetoothctl", "trust", mac], timeout=4)
-                rc = run_cmd(["bluetoothctl", "connect", mac], timeout=12)
-            return rc, self.snapshot()
-
-        def done(res):
-            self.finish_tile_action("bluetooth", res[0], res[1])
-            if self.expanded_pane == "bluetooth":
-                self.load_bluetooth_devices(scan=False)
-
-        self.run_async(work, done)
+        self.rebuild_subpanel()
+        self.bluetooth.refresh(scan=scan)
 
     # ------------------------------------------------------------ Hotspot panel
     def build_hotspot_subpanel(self, status_note=""):
-        s = self.conn_state
-        hdr = Gtk.Box(spacing=8)
-        hdr.append(Gtk.Label(label="Personal Hotspot", xalign=0, hexpand=True,
-                             css_classes=["value"]))
-        if status_note:
-            hdr.append(Gtk.Label(label=status_note, css_classes=["subtle"]))
-        action = ui.button(label="Stop" if s["hotspot_active"] else "Start",
-                           css_classes=["action-btn", "primary"])
-        action.set_sensitive(s["nm_available"] and "hotspot" not in self.busy_tiles
-                             and (s["hotspot_active"] or not s.get("hotspot_hint")))
-        action.connect("clicked", lambda *_: self.toggle_hotspot())
-        hdr.append(action)
-        self.subpanel_box.append(hdr)
-
-        if s.get("hotspot_hint") and not s["hotspot_active"]:
-            self.subpanel_box.append(Gtk.Label(label=s["hotspot_hint"], wrap=True,
-                                               max_width_chars=40, xalign=0, css_classes=["muted"]))
-            return
-
-        host = (socket.gethostname() or "arch").split(".")[0][:16]
-        ssid = s["hotspot_ssid"] or f"soopr-{host}"
-        psk = s["hotspot_psk"] or self.generated_psk
-        status_text = (f"Active · SSID: {ssid}"
-                       if s["hotspot_active"]
-                       else f"Inactive · SSID: {ssid} (pauses client Wi-Fi while active)")
-        self.subpanel_box.append(ellipsized(status_text, ["subtle"], 46))
-
-        if (s["hotspot_active"] or s["ap_profiles"]) and not s["hotspot_psk"]:
-            self.subpanel_box.append(Gtk.Label(label="Unlock the saved hotspot key in NetworkManager.",
-                                               wrap=True, xalign=0, css_classes=["muted"]))
-            return
-        pw_row = Gtk.Box(spacing=6)
-        shown = psk if self.show_hotspot_psk else "•" * max(8, len(psk))
-        pw_row.append(ellipsized(f"Key: {shown}", ["mono"], 26))
-        reveal_btn = ui.button(label="Hide" if self.show_hotspot_psk else "Show",
-                               css_classes=["action-btn"])
-        reveal_btn.connect("clicked", lambda *_: (
-            setattr(self, "show_hotspot_psk", not self.show_hotspot_psk),
-            self.rebuild_subpanel()))
-        copy_btn = ui.button(label="Copy", css_classes=["action-btn"])
-        copy_btn.connect("clicked", lambda *_: self.copy_text(psk))
-        pw_row.append(reveal_btn)
-        pw_row.append(copy_btn)
-        self.subpanel_box.append(pw_row)
-
-    def copy_text(self, text):
-        if text:
-            self.window.get_clipboard().set(text)
+        self.hotspot.render()
+        self.subpanel_box.append(self.hotspot.box)
 
     # ------------------------------------------------------------ Battery / Perf / Night Light
     def update_battery(self, *_):
@@ -833,4 +817,4 @@ if __name__ == "__main__":
     args = parse_cli_args(sys.argv)
     sys.exit(ui.run("soopr-quick-settings",
                     lambda w: QuickSettings(w, mode=args.mode, initial_expand=args.expand),
-                    fullscreen=False, instance=args.mode))
+                    fullscreen=False, instance=args.mode, panel=True))

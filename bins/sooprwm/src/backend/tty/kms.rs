@@ -1459,7 +1459,10 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
         sync_compositor_vrr(compositor, connector_handle, &out_name, desired_vrr)
     });
 
-    let frame_flags = frame_flags_for_scene(scene_state, disable_scanout);
+    let frame_flags = frame_flags_for_scene(
+        scene_state,
+        disable_scanout || core.shake.needs_redraw(core.clock.now()),
+    );
 
     if let Some(rt) = core.outputs.get_mut(output_id)
         && std::mem::take(&mut rt.blur_state.full_damage_pending)

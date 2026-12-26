@@ -148,6 +148,7 @@ class Clock(Gtk.ApplicationWindow):
             dots.append(dot)
         body.append(dots)
         self.show_page("calendar")
+        ui.fit_bar_popup(self, 356, 396)
 
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self.key_pressed)
@@ -404,7 +405,6 @@ def activate(app):
     if window:
         window.close()
     else:
-        launch("swaync-client", "-cp", "-sw")
         Clock(app).present()
 
 
@@ -413,7 +413,8 @@ def main():
     # GApplication needs a dotted bus name. The Wayland surface has its own app_id.
     app = Gtk.Application(application_id="org.soopr.Clock")
     app.connect("activate", activate)
-    return app.run(sys.argv)
+    import soopr_panel
+    return soopr_panel.run(app, APP_ID, sys.argv)
 
 
 if __name__ == "__main__":

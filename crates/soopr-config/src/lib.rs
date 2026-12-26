@@ -19,7 +19,7 @@ pub use keybind::{
     KeybindParseError, ModifiersMask, MouseBindConfigEntry, MouseButtonTrigger,
 };
 pub use schema::{
-    AnimationsConfig, AutostartConfig, BarPolarityPolicy, BlurConfig, ConfigError,
+    AnimationsConfig, AutostartConfig, BarPolarityPolicy, BarPosition, BlurConfig, ConfigError,
     DecorationConfig, DwindleConfig, FollowMouseMode, GeneralConfig, InputConfig,
     LayerRuleConfigEntry, MAX_INCLUDE_DEPTH, MAX_MATCH_SUBJECT_BYTES, MAX_MATCH_TITLE_BYTES,
     MAX_OUTPUT_SCALE, MAX_WINDOW_RULES, OutputConfigEntry, OutputModeSelector, OutputTransformSpec,
@@ -210,7 +210,8 @@ action = "resize_window"
             assert_eq!(validated.config.decoration.blur.passes, 8);
             // Merged outputs from `local-monitors.toml` + `soopr.toml`.
             assert_eq!(validated.config.output.len(), 2);
-            assert_eq!(validated.rules.window_rule_count(), 2);
+            assert_eq!(validated.config.window_rule.len(), 2);
+            assert_eq!(validated.rules.window_rule_count(), 5); // Authentication and file picker fallbacks.
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -472,9 +473,8 @@ passes = -10
                     && b.mods == [String::from("SUPER")]
                     && b.action
                         == super::BindAction::Spawn(vec![
-                            String::from("swaync-client"),
-                            String::from("-t"),
-                            String::from("-sw"),
+                            String::from("soopr-panel"),
+                            String::from("swaync"),
                         ])
             }));
             for ns in [
@@ -523,7 +523,7 @@ passes = -10
         let first = bootstrap_user_config_dir(&tmp, BootstrapOptions::default());
         assert!(first.is_ok(), "first bootstrap failed: {first:?}");
         if let Ok(rep) = first {
-            assert_eq!(rep.created_files.len(), 13);
+            assert_eq!(rep.created_files.len(), 15);
             assert!(rep.skipped_existing.is_empty());
         }
 
@@ -533,10 +533,9 @@ passes = -10
             Some(Vec::new())
         );
         let portal = tmp.join("xdg-desktop-portal/soopr-portals.conf");
-        assert!(
-            fs::read_to_string(&portal)
-                .is_ok_and(|text| text.contains("org.freedesktop.impl.portal.Settings=gtk"))
-        );
+        assert!(fs::read_to_string(&portal).is_ok_and(|text| {
+            text.contains("default=gtk\norg.freedesktop.impl.portal.FileChooser=soopr")
+        }));
         assert!(fs::write(&portal, "[preferred]\ndefault=custom\n").is_ok());
         let waybar_css = tmp.join("waybar").join("style.css");
         assert!(soopr_toml.is_file());
@@ -545,6 +544,8 @@ passes = -10
         assert!(tmp.join("swaync").join("style.css").is_file());
         assert!(tmp.join("gtk-3.0").join("gtk.css").is_file());
         assert!(tmp.join("gtk-4.0").join("gtk.css").is_file());
+        assert!(tmp.join("fastfetch/config.jsonc").is_file());
+        assert!(tmp.join("fish/conf.d/soopr.fish").is_file());
         assert!(!tmp.join("mako").join("config").exists());
         assert!(tmp.join("soopr").join("themes").is_dir());
         assert!(tmp.join("soopr").join("templates").is_dir());
@@ -561,7 +562,7 @@ passes = -10
         assert!(second.is_ok());
         if let Ok(rep2) = second {
             assert!(rep2.created_files.is_empty());
-            assert_eq!(rep2.skipped_existing.len(), 13);
+            assert_eq!(rep2.skipped_existing.len(), 15);
         }
         assert_eq!(
             fs::read_to_string(&waybar_css).ok().as_deref(),

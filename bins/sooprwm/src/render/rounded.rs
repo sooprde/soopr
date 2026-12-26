@@ -367,6 +367,7 @@ pub fn compute_clipped_surface_uniforms(
     buffer_transform: Transform,
     corner_radius_logical: f64,
     output_scale: f64,
+    attachment: Option<([f32; 4], bool)>,
 ) -> Vec<Uniform<'static>> {
     let sx = anim_scale.0.max(0.05);
     let sy = anim_scale.1.max(0.05);
@@ -409,7 +410,10 @@ pub fn compute_clipped_surface_uniforms(
     let geo_h = (geo_size_logical.1 * sy).max(1.0) as f32;
     let scaled_r = (corner_radius_logical * sx.min(sy)).max(0.0) as f32;
 
+    let (bar_tint, rail) = attachment.unwrap_or_default();
     vec![
+        Uniform::new("u_bar_tint", bar_tint),
+        Uniform::new("u_left_rail", if rail { 1_f32 } else { 0_f32 }),
         Uniform::new("u_geo_size", (geo_w, geo_h)),
         Uniform::new("u_tex_to_geo", (tex_to_geo_x, tex_to_geo_y)),
         Uniform::new("u_geo_offset", (geo_off_x, geo_off_y)),
