@@ -230,6 +230,8 @@ pub enum Request {
     Minimized,
     ActiveWindow,
     Layers,
+    Shortcuts,
+    WallpaperAccent(Option<[u8; 3]>),
     Dispatch(Action),
     ReloadConfig,
     /// Mutate a single dotted key in `soopr.toml` via `toml_edit` (format-preserving).

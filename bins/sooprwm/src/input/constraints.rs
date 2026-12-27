@@ -39,7 +39,8 @@ use crate::{render::window_geometry_offset, state::State};
 /// active pointer lock/confinement and keyboard-shortcuts inhibitor on the focused client.
 #[must_use]
 pub fn is_input_grab_escape_hatch(mods: &ModifiersState, sym: Keysym) -> bool {
-    mods.logo && mods.shift && !mods.ctrl && !mods.alt && sym == Keysym::Escape
+    super::modifiers_to_mask(*mods) == soopr_config::keybind::GRAB_ESCAPE_MODS
+        && sym == Keysym::Escape
 }
 
 /// Resolves a motion that is blocked/clamped by a pointer constraint.

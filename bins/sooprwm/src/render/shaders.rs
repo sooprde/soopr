@@ -26,7 +26,9 @@ pub const CLIPPED_SURFACE_FRAG: &str = r#"#version 100
 
 precision highp float;
 
-#if defined(EXTERNAL)
+#if defined(SOLID)
+uniform vec4 u_solid;
+#elif defined(EXTERNAL)
 uniform samplerExternalOES tex;
 #else
 uniform sampler2D tex;
@@ -39,11 +41,12 @@ varying vec2 v_coords;
 uniform float tint;
 #endif
 
-// Additional uniforms (logical pixels + output scale)
+// Shared with Smithay's vertex shader. Positions are physical pixels.
+uniform mat3 tex_matrix;
 uniform vec2 u_geo_size;
-uniform vec2 u_tex_to_geo;
 uniform vec2 u_geo_offset;
 uniform float u_corner_radius;
+uniform float u_border_alpha;
 uniform vec4 u_bar_tint;
 uniform float u_left_rail;
 uniform float u_scale;
@@ -54,12 +57,21 @@ float rounded_box_sdf(vec2 p, vec2 half_size, float r) {
 }
 
 void main() {
+#if defined(SOLID)
+    vec4 color = u_solid;
+#else
     vec4 color = texture2D(tex, v_coords);
+#endif
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0);
 #endif
 
-    vec2 local_pos = v_coords * u_tex_to_geo - u_geo_offset;
+    // Smithay maps destination pixels to UV with orthogonal scaled axes.
+    // Undo that exact map, including viewport crop, rotation and EGL Y-flip.
+    vec2 uv = v_coords - tex_matrix[2].xy;
+    vec2 x = tex_matrix[0].xy;
+    vec2 y = tex_matrix[1].xy;
+    vec2 local_pos = vec2(dot(uv, x), dot(uv, y)) / vec2(dot(x, x), dot(y, y)) - u_geo_offset;
     vec2 half_size = u_geo_size * 0.5;
     float r = min(u_corner_radius, min(half_size.x, half_size.y));
 
@@ -68,8 +80,13 @@ void main() {
         r = 0.0;
     }
     float dist = rounded_box_sdf(local_pos - half_size, half_size, r);
-    float half_px = 0.5 / max(u_scale, 0.5);
-    float clip_mask = smoothstep(-half_px, half_px, -dist);
+    float clip_mask = smoothstep(-0.5, 0.5, -dist);
+
+    // The ring is blended over the client. Without compensation the
+    // inner arc's partial coverage is multiplied twice (a dark hairline).
+    if (u_border_alpha > 0.0 && clip_mask > 0.0 && clip_mask < 1.0) {
+        clip_mask /= mix(1.0, clip_mask, u_border_alpha);
+    }
 
     // Normalize only flat glass, preserving text, widgets, transparent
     // margins and outer corner coverage. GTK can partially cover the last
@@ -82,11 +99,11 @@ void main() {
         float depth = rail ? local_pos.x : local_pos.y;
         float extent = rail ? u_geo_size.x : u_geo_size.y;
         float lateral = rail ? edge.y : edge.x;
-        bool square = depth >= 0.0 && depth < extent - 20.0;
+        bool square = depth >= 0.0 && depth < extent - 20.0 * u_scale;
         if (square) {
             clip_mask = step(0.0, lateral);
         }
-        bool side = square && min(lateral, depth) * u_scale < 1.0;
+        bool side = square && min(lateral, depth) < 1.0;
         float coverage = color.a / u_bar_tint.a;
         vec3 delta = abs(color.rgb - u_bar_tint.rgb * coverage);
         if ((abs(color.a - u_bar_tint.a) < 1.5 / 255.0 || (side && coverage < 1.0))
@@ -118,6 +135,7 @@ uniform float tint;
 uniform vec4 u_box_logical;
 uniform float u_border_width;
 uniform float u_outer_radius;
+uniform vec4 u_fill;
 uniform float u_scale;
 uniform vec2 u_grad_dir;
 uniform vec4 u_oklab_start;
@@ -149,7 +167,7 @@ vec3 oklab_to_srgb_nonlinear(vec3 lab) {
 }
 
 void main() {
-    vec2 pos = v_coords * size;
+    vec2 pos = v_coords * floor(size * u_scale + 0.5) / u_scale;
     vec2 half_outer = u_box_logical.zw * 0.5;
     vec2 center = (pos - u_box_logical.xy) - half_outer;
     float half_px = 0.5 / max(u_scale, 0.5);
@@ -169,7 +187,7 @@ void main() {
 
     float ring_alpha = mask_outer * (1.0 - mask_inner);
     if (ring_alpha <= 0.0) {
-        gl_FragColor = vec4(0.0);
+        gl_FragColor = u_fill;
         return;
     }
 
@@ -180,7 +198,7 @@ void main() {
     vec3 unpremul_lab = pm_lab.xyz / max(pm_lab.w, 1e-4);
     vec3 srgb = oklab_to_srgb_nonlinear(unpremul_lab);
 
-    vec4 color = vec4(srgb * a_out, a_out);
+    vec4 color = vec4(srgb * a_out, a_out) + u_fill * mask_inner;
 #if defined(DEBUG_FLAGS)
     if (tint == 1.0) {
         color = vec4(0.2, 0.0, 0.2, 0.2) + color * 0.8;
@@ -222,7 +240,7 @@ float erf_approx(float x) {
 }
 
 void main() {
-    vec2 pos = v_coords * size;
+    vec2 pos = v_coords * floor(size * u_scale + 0.5) / u_scale;
 
     // Fast cutout inside opaque/clipped interior window + border footprint.
     vec2 win_half = u_win_box_logical.zw * 0.5;
@@ -833,6 +851,7 @@ impl KawaseRawPrograms {
 #[derive(Debug, Clone)]
 pub struct CompiledShaders {
     pub clipped_surface: GlesTexProgram,
+    pub clipped_solid: GlesPixelProgram,
     pub border: GlesPixelProgram,
     pub shadow: GlesPixelProgram,
     #[expect(
@@ -850,17 +869,22 @@ pub struct CompiledShaders {
 
 impl CompiledShaders {
     pub fn compile(renderer: &mut GlesRenderer) -> Result<Self, GlesError> {
-        let clipped_surface = renderer.compile_custom_texture_shader(
-            CLIPPED_SURFACE_FRAG,
-            &[
-                UniformName::new("u_geo_size", UniformType::_2f),
-                UniformName::new("u_bar_tint", UniformType::_4f),
-                UniformName::new("u_left_rail", UniformType::_1f),
-                UniformName::new("u_tex_to_geo", UniformType::_2f),
-                UniformName::new("u_geo_offset", UniformType::_2f),
-                UniformName::new("u_corner_radius", UniformType::_1f),
-                UniformName::new("u_scale", UniformType::_1f),
-            ],
+        let mut clip_uniforms = vec![
+            UniformName::new("u_geo_size", UniformType::_2f),
+            UniformName::new("u_bar_tint", UniformType::_4f),
+            UniformName::new("u_left_rail", UniformType::_1f),
+            UniformName::new("u_geo_offset", UniformType::_2f),
+            UniformName::new("u_corner_radius", UniformType::_1f),
+            UniformName::new("u_border_alpha", UniformType::_1f),
+            UniformName::new("u_scale", UniformType::_1f),
+        ];
+        let clipped_surface =
+            renderer.compile_custom_texture_shader(CLIPPED_SURFACE_FRAG, &clip_uniforms)?;
+        // wp_single_pixel_buffer uses draw_solid and bypasses texture overrides.
+        clip_uniforms.push(UniformName::new("u_solid", UniformType::_4f));
+        let clipped_solid = renderer.compile_custom_pixel_shader(
+            CLIPPED_SURFACE_FRAG.replacen("#version 100", "#define SOLID", 1),
+            &clip_uniforms,
         )?;
 
         let border = renderer.compile_custom_pixel_shader(
@@ -869,6 +893,7 @@ impl CompiledShaders {
                 UniformName::new("u_box_logical", UniformType::_4f),
                 UniformName::new("u_border_width", UniformType::_1f),
                 UniformName::new("u_outer_radius", UniformType::_1f),
+                UniformName::new("u_fill", UniformType::_4f),
                 UniformName::new("u_scale", UniformType::_1f),
                 UniformName::new("u_grad_dir", UniformType::_2f),
                 UniformName::new("u_oklab_start", UniformType::_4f),
@@ -911,6 +936,7 @@ impl CompiledShaders {
 
         Ok(Self {
             clipped_surface,
+            clipped_solid,
             border,
             shadow,
             blur_down,

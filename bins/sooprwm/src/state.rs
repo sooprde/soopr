@@ -1271,6 +1271,7 @@ pub struct CoreState {
     pub active_submap: String,
     pub config_watcher: Option<ConfigWatcher>,
     pub active_theme: ThemeGpuUniforms,
+    pub wallpaper_accent: Option<[u8; 3]>,
     pub theme_anim: ThemeColorAnim,
     pub shaders: ShaderRegistry,
 
@@ -1412,6 +1413,7 @@ impl State {
                 active_submap: String::from("default"),
                 config_watcher: None,
                 active_theme: initial_theme,
+                wallpaper_accent: None,
                 theme_anim: ThemeColorAnim::settled(initial_palette),
                 shaders: ShaderRegistry::default(),
                 windows: SlotMap::with_key(),

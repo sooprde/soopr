@@ -248,7 +248,7 @@ pub fn default_template_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Returns `true` when `path` is a regular file with a supported wallpaper image extension (`png`, `jpg`, `jpeg`, `webp`).
+/// Discovery filter only. Content validation is required before applying a candidate.
 #[must_use]
 pub fn is_supported_wallpaper_file(path: &Path) -> bool {
     path.is_file()
@@ -258,7 +258,20 @@ pub fn is_supported_wallpaper_file(path: &Path) -> bool {
             .is_some_and(|ext| {
                 matches!(
                     ext.to_ascii_lowercase().as_str(),
-                    "png" | "jpg" | "jpeg" | "webp"
+                    "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "webp"
+                        | "gif"
+                        | "apng"
+                        | "bmp"
+                        | "avif"
+                        | "tif"
+                        | "tiff"
+                        | "mp4"
+                        | "webm"
+                        | "mkv"
+                        | "mov"
                 )
             })
 }

@@ -1777,6 +1777,182 @@ mod tests {
     }
 
     #[test]
+    fn clipped_tiles_match_one_frame_for_cropped_and_rotated_buffers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::render::{CompiledShaders, SurfaceClip};
+        use smithay::{
+            backend::{
+                allocator::Fourcc,
+                renderer::{
+                    Bind, Color32F, ExportMem, Frame, ImportMem, Offscreen, Renderer,
+                    gles::{GlesTexture, Uniform},
+                },
+            },
+            utils::Transform,
+        };
+        let mut renderer = test_renderer()?;
+        let programs = CompiledShaders::compile(&mut renderer)?;
+        let size = (100, 80).into();
+        let bounds = Rectangle::from_size(size);
+        let clip = SurfaceClip::new(bounds, 22., 1.25);
+        let header = Rectangle::new((0, 0).into(), (100, 35).into());
+        let left = Rectangle::new((0, 35).into(), (39, 45).into());
+        let right = Rectangle::new((39, 35).into(), (61, 45).into());
+        let mut target: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (100, 80).into())?;
+        let mut fb = renderer.bind(&mut target)?;
+        // Non-square viewport inside a larger buffer, plus an EGL Y flip.
+        let source =
+            renderer.import_memory(&[255; 31 * 17 * 4], Fourcc::Abgr8888, (31, 17).into(), true)?;
+        let src = Rectangle::new((1.25, 2.5).into(), (24.5, 12.25).into());
+        for transform in [
+            Transform::Normal,
+            Transform::_90,
+            Transform::_180,
+            Transform::_270,
+            Transform::Flipped,
+            Transform::Flipped90,
+            Transform::Flipped180,
+            Transform::Flipped270,
+        ] {
+            let mut frame = renderer.render(&mut fb, size, Transform::Normal)?;
+            frame.clear(Color32F::TRANSPARENT, &[bounds])?;
+            for dst in [header, left] {
+                frame.render_texture_from_to(
+                    &source,
+                    src,
+                    dst,
+                    &[Rectangle::from_size(dst.size)],
+                    &[],
+                    transform,
+                    1.,
+                    Some(&programs.clipped_surface),
+                    &clip.uniforms(dst),
+                )?;
+            }
+            let mut uniforms = clip.uniforms(right);
+            uniforms.push(Uniform::new("u_solid", [1_f32; 4]));
+            let pixel_size = (61, 45).into();
+            frame.render_pixel_shader_to(
+                &programs.clipped_solid,
+                Rectangle::from_size((61., 45.).into()),
+                right,
+                pixel_size,
+                None,
+                1.,
+                &uniforms,
+            )?;
+            frame.finish()?.wait()?;
+            let read = renderer.copy_framebuffer(
+                &fb,
+                Rectangle::from_size((100, 80).into()),
+                Fourcc::Abgr8888,
+            )?;
+            let pixels = renderer.map_texture(&read)?;
+            assert_eq!(pixels.len(), 100 * 80 * 4);
+            // Every pixel, including both sides of each internal seam, must
+            // match the coverage of a single antialiased rounded rectangle.
+            for (i, &[_, _, _, a]) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let x = ((i % 100) as f64 + 0.5 - 50.).abs();
+                let y = ((i / 100) as f64 + 0.5 - 40.).abs();
+                let d = (x - 28.).max(0.).hypot((y - 18.).max(0.)) - 22.;
+                let t = (0.5 - d).clamp(0., 1.);
+                let expected = (255. * t * t * (3. - 2. * t)).round() as u8;
+                assert!(
+                    a.abs_diff(expected) <= 1,
+                    "{transform:?} pixel {i}: {a} vs {expected}"
+                );
+            }
+        }
+        renderer.with_context(|gl| programs.kawase_raw.destroy(gl))?;
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_border_and_client_leave_no_translucent_inner_arc()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::render::{BorderParams, CompiledShaders, LogicalRect, frame_geometry};
+        use smithay::{
+            backend::{
+                allocator::Fourcc,
+                renderer::{
+                    Bind, Color32F, ExportMem, Frame, Offscreen, Renderer,
+                    gles::{GlesTexture, Uniform},
+                },
+            },
+            utils::Transform,
+        };
+        let mut renderer = test_renderer()?;
+        let programs = CompiledShaders::compile(&mut renderer)?;
+        let size = (120, 96).into();
+        let mut target: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (120, 96).into())?;
+        let mut fb = renderer.bind(&mut target)?;
+        let scale = 1.2;
+        let geometry = frame_geometry(
+            LogicalRect::new(10., 10., 80., 60.),
+            0,
+            (0, 0).into(),
+            (80., 60.),
+            scale.into(),
+        );
+        let border = 3. / scale;
+        let mut corners = geometry.corners(20., border, scale);
+        let params = BorderParams::compute(
+            corners.outer,
+            border,
+            corners.outer_radius,
+            45.,
+            [1.; 4],
+            [1.; 4],
+            1.,
+            scale,
+        );
+        corners.clip.border_alpha = 1.;
+        let mut frame = renderer.render(&mut fb, size, Transform::Normal)?;
+        frame.clear(Color32F::TRANSPARENT, &[Rectangle::from_size(size)])?;
+        let mut uniforms = corners.clip.uniforms(geometry.bounds);
+        uniforms.push(Uniform::new("u_solid", [1_f32; 4]));
+        frame.render_pixel_shader_to(
+            &programs.clipped_solid,
+            Rectangle::from_size((96., 72.).into()),
+            geometry.bounds,
+            (96, 72).into(),
+            None,
+            1.,
+            &uniforms,
+        )?;
+        let area = params.area;
+        let src = area.size.to_buffer(1, Transform::Normal);
+        frame.render_pixel_shader_to(
+            &programs.border,
+            Rectangle::from_size(src.to_f64()),
+            area.to_physical_precise_round(scale),
+            src,
+            None,
+            1.,
+            &params.to_uniforms(),
+        )?;
+        frame.finish()?.wait()?;
+        let read = renderer.copy_framebuffer(
+            &fb,
+            Rectangle::from_size((120, 96).into()),
+            Fourcc::Abgr8888,
+        )?;
+        let pixels = renderer.map_texture(&read)?;
+        for (i, &[_, _, _, alpha]) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let x = ((i % 120) as f64 + 0.5 - 60.).abs();
+            let y = ((i / 120) as f64 + 0.5 - 48.).abs();
+            let distance = (x - 27.).max(0.).hypot((y - 15.).max(0.)) - 24.;
+            if distance <= -0.5 {
+                assert_eq!(alpha, 255, "gap at {i}");
+            } else if distance >= 0.5 {
+                assert_eq!(alpha, 0, "leak at {i}");
+            }
+        }
+        renderer.with_context(|gl| programs.kawase_raw.destroy(gl))?;
+        Ok(())
+    }
+
+    #[test]
     fn gtk3_shadow_stops_at_the_seam_and_header_damage_tracks_the_client()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::render::{HeaderBuffer, HeaderStyle, LogicalRect, frame_geometry, native};
@@ -1797,7 +1973,7 @@ mod tests {
         let mut renderer = test_renderer()?;
         let scale = 1.25;
         let rect = LogicalRect::new(32., 40., 300., 160.);
-        let frame = frame_geometry(rect, 28, (26, 23).into(), (0.8, 0.8), scale.into());
+        let frame = frame_geometry(rect, 28, (26, 23).into(), (375., 165.), scale.into());
         assert_eq!(frame.surface, (14, 62).into());
         assert_eq!(
             frame.header,
@@ -1846,7 +2022,7 @@ mod tests {
             }
             let element = header
                 .buffer
-                .header(&mut renderer, frame.header, 1., commit)?;
+                .header(&mut renderer, frame.header, 1., commit, None)?;
             let age = if step == 2 { 2 } else { 1 };
             let result = tracker.render_output(&mut renderer, &mut fb, age, &[element], [0.; 4])?;
             result.sync.wait()?;

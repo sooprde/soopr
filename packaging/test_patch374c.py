@@ -24,6 +24,18 @@ class Patch374C(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_default_recorder_dependency(self):
+        installer = HERE.parent / "install.sh"
+        for flags in ([], ["--profile", "recommended"], ["--skip-deps"]):
+            with self.subTest(flags=flags):
+                plan = subprocess.check_output(
+                    [installer, "--non-interactive", "--dry-run", *flags], text=True)
+                installs = [line for line in plan.splitlines() if "pacman -S " in line]
+                packages = [arg for line in installs for arg in line.split()]
+                self.assertEqual(packages.count("wf-recorder"), int("--skip-deps" not in flags))
+                if "wf-recorder" in packages:
+                    self.assertRegex(plan, r"pacman -S --needed --noconfirm .*\bgreetd\b.*\bwf-recorder\b")
+
     def test_directory_cli_and_app_id(self):
         code = """
 import runpy, sys

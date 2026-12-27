@@ -657,6 +657,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
         )
 
         self.picker = picker
+        self.checking_wallpaper = False
         self.picked = None
         self.paths = []
         self.multiple = multiple and picker in ("file", "folder")
@@ -1955,7 +1956,9 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             self.show_toast(f"Cannot read folder: {err}", error=True)
             return
 
-        if self.picker in ("image", "folder"):
+        if self.picker == "wallpaper":
+            entries = [e for e in entries if e.is_dir or e.path.suffix.lower() in ui.WALLPAPER_MEDIA]
+        elif self.picker in ("image", "folder"):
             entries = [e for e in entries if e.is_dir or (
                 self.picker == "image" and e.path.suffix.lower() in core.THUMBNAIL_EXTENSIONS)]
         elif self.picker in ("file", "save"):
@@ -2017,6 +2020,9 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             elif self.in_trash:
                 self.empty_title_lbl.set_text("Trash is empty")
                 self.empty_sub_lbl.set_text("Deleted items moved to Trash will appear here.")
+            elif self.picker == "wallpaper":
+                self.empty_title_lbl.set_text("No wallpapers here")
+                self.empty_sub_lbl.set_text("Choose a folder with images or videos.")
             elif self.picker == "image":
                 self.empty_title_lbl.set_text("No images here")
                 self.empty_sub_lbl.set_text("Choose another folder or press Ctrl+H to show hidden images.")
@@ -2284,6 +2290,8 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
         path = next(iter(self.selected_paths), self.current_dir)
         if self.picker == "folder":
             return path if path.is_dir() else None
+        if self.picker == "wallpaper" and path.suffix.lower() not in ui.WALLPAPER_MEDIA:
+            return None
         if self.picker == "image" and path.suffix.lower() not in core.THUMBNAIL_EXTENSIONS:
             return None
         return path if path.is_file() else None
@@ -2312,6 +2320,22 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             self.picked = paths[0]
             self.close()
 
+        if self.picker == "wallpaper":
+            if self.checking_wallpaper:
+                return
+            self.checking_wallpaper = True
+            self.select_btn.set_sensitive(False)
+
+            def checked(error=None):
+                self.checking_wallpaper = False
+                self._update_statusbar()
+                if error:
+                    self.show_toast(error, error=True)
+                elif paths == [p.absolute() for p in self.picker_paths()]:
+                    confirm()
+
+            self.submit_io(lambda: ui.wallpaper_preview(paths[0]), lambda _: checked(), on_error=checked)
+            return
         if self.picker != "save" or not os.path.lexists(paths[0]):
             confirm()
             return
@@ -2333,7 +2357,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
     def _update_statusbar(self):
         if self.picker:
             paths = self.picker_paths()
-            self.select_btn.set_sensitive(bool(paths))
+            self.select_btn.set_sensitive(bool(paths) and not self.checking_wallpaper)
             self.selection_label.set_text(f"{len(paths)} selected" if len(paths) > 1
                                           else str(paths[0]) if paths else self.picker_title)
             return
@@ -3199,6 +3223,7 @@ def parse_args(argv=None):
     parser.add_argument("--title")
     parser.add_argument("--start-dir", "--current-folder", dest="start_dir")
     parser.add_argument("--current-name", default="")
+    parser.add_argument("--wallpaper", action="store_true", help="Limit --pick-image to wallpaper media")
     parser.add_argument("--filters-json", type=json.loads)
     parser.add_argument("--current-filter-json", type=json.loads)
     parser.add_argument("--choices-json", type=json.loads, default=[])
@@ -3211,6 +3236,8 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     legacy = args.picker in ("folder", "image") and not args.directory and not args.multiple
+    if args.wallpaper and args.picker == "image":
+        args.picker = "wallpaper"
     if args.picker == "directory" or args.directory:
         args.picker = "folder"
     GLib.set_prgname(PICKER_ID if args.picker else APP_ID)

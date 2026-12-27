@@ -301,6 +301,31 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_speed_is_independent_of_motion() -> Result<(), ConfigError> {
+        let key = "theme.wallpaper_speed";
+        let path = Path::new("soopr.toml");
+        let legacy = "[animations]\nduration_scale = 4.0\nenabled = false\n";
+        assert_eq!(
+            parse_and_validate_str(legacy, path)?
+                .config
+                .theme
+                .wallpaper_speed,
+            1.
+        );
+        for speed in [0.1, 0.25, 0.5, 1., 1.5, 2., 4., 8.] {
+            let updated = set_dotted_key_preserving_format(legacy, key, &format!("{speed:?}"))?;
+            let cfg = parse_and_validate_str(&updated, path)?.config;
+            assert_eq!(cfg.theme.wallpaper_speed, speed);
+            assert_eq!(cfg.animations.duration_scale, 4.);
+            assert!(!cfg.animations.enabled);
+        }
+        for bad in ["0", "-1.0", "1.25", "8.01", "nan", "inf", "'2'"] {
+            assert!(set_dotted_key_preserving_format(legacy, key, bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn motion_scale_validates_before_edit() -> Result<(), ConfigError> {
         let path = Path::new("soopr.toml");
         let mut config = String::from("[animations]\nenabled = false\n");

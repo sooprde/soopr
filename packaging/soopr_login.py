@@ -80,7 +80,8 @@ def wallpaper(config, locked=False):
     candidates = []
     if locked:
         try:
-            candidates.append(json.loads(ui.THEME.with_name("state.json").read_text()).get("wallpaper"))
+            state = json.loads(ui.THEME.with_name("state.json").read_text())
+            candidates.append(state.get("poster") or state.get("wallpaper"))
         except (OSError, ValueError, AttributeError):
             pass
     candidates += [config.get("wallpaper"), root / "share/soopr/wallpapers/abstract_blured.jpg",

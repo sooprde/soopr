@@ -244,6 +244,26 @@ pub fn push_theme_to_compositor(
     uniforms: &ThemeGpuUniforms,
     explicit_socket: Option<&Path>,
 ) -> Result<(), ThemeError> {
+    push_request(
+        Request::ApplyTheme(uniforms.clone()),
+        explicit_socket,
+        Duration::from_millis(750),
+    )
+}
+
+pub fn push_wallpaper_accent(accent: Option<[u8; 3]>) -> Result<(), ThemeError> {
+    push_request(
+        Request::WallpaperAccent(accent),
+        None,
+        Duration::from_millis(25),
+    )
+}
+
+fn push_request(
+    req: Request,
+    explicit_socket: Option<&Path>,
+    timeout: Duration,
+) -> Result<(), ThemeError> {
     let socket_path = resolve_compositor_socket(explicit_socket).ok_or_else(|| {
         ThemeError::Ipc(String::from(
             "SOOPR_SOCKET not set and no active sooprwm socket found in XDG_RUNTIME_DIR",
@@ -256,10 +276,9 @@ pub fn push_theme_to_compositor(
             socket_path.display()
         ))
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 
-    let req = Request::ApplyTheme(uniforms.clone());
     let wire = encode_ndjson_line(&req)
         .map_err(|e| ThemeError::Ipc(format!("NDJSON serialize error: {e}")))?;
     stream
@@ -287,7 +306,7 @@ pub fn push_theme_to_compositor(
     match reply {
         Ok(Response::Handled) | Ok(_) => Ok(()),
         Err(msg) => Err(ThemeError::Ipc(format!(
-            "sooprwm rejected ApplyTheme: {msg}"
+            "sooprwm rejected theme request: {msg}"
         ))),
     }
 }

@@ -145,7 +145,7 @@ impl MouseButtonTrigger {
 }
 
 /// Execution flags distinguishing `bind`, `binde`, `bindl`, and `bindr` (`02_WM_SPEC.md` §3.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub struct BindFlags {
     /// Repeats while held according to seat repeat rate (`binde`).
     pub repeat: bool,
@@ -377,7 +377,106 @@ pub struct KeyLookupQuery<'a> {
     pub session_locked: bool,
 }
 
+pub const GRAB_ESCAPE_MODS: ModifiersMask = ModifiersMask {
+    logo: true,
+    shift: true,
+    ctrl: false,
+    alt: false,
+};
+pub const VT_MODS: ModifiersMask = ModifiersMask {
+    logo: false,
+    shift: false,
+    ctrl: true,
+    alt: true,
+};
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ShortcutAction<'a> {
+    Configured(&'a BindAction),
+    Internal { internal: &'static str },
+}
+
+#[derive(Serialize)]
+pub struct Shortcut<'a> {
+    submap: &'a str,
+    chord: String,
+    flags: BindFlags,
+    action: ShortcutAction<'a>,
+}
+
 impl CompiledKeymap {
+    /// Include synthesized submap exits and preserve first-match precedence.
+    pub fn shortcuts(&self) -> Vec<Shortcut<'_>> {
+        fn chord(mods: ModifiersMask, key: String) -> String {
+            let mut parts = Vec::new();
+            for (set, name) in [
+                (mods.logo, "Super"),
+                (mods.ctrl, "Ctrl"),
+                (mods.alt, "Alt"),
+                (mods.shift, "Shift"),
+            ] {
+                if set {
+                    parts.push(name);
+                }
+            }
+            parts.push(&key);
+            parts.join("+")
+        }
+        let keys = self.keybinds.iter().map(|b| {
+            let key = match b.trigger {
+                KeyTrigger::RawKeycode(code) => format!("code:{code}"),
+                KeyTrigger::Keysym(raw) => {
+                    let name = xkbcommon::xkb::keysym_get_name(Keysym::new(raw));
+                    if name.len() == 1 {
+                        name.to_uppercase()
+                    } else {
+                        name
+                    }
+                }
+            };
+            Shortcut {
+                submap: &b.submap,
+                chord: chord(b.mods, key),
+                flags: b.flags,
+                action: ShortcutAction::Configured(&b.action),
+            }
+        });
+        keys.chain(self.mousebinds.iter().map(|b| {
+            let button = match b.button {
+                MouseButtonTrigger::Left => "Left drag".into(),
+                MouseButtonTrigger::Right => "Right drag".into(),
+                MouseButtonTrigger::Middle => "Middle drag".into(),
+                MouseButtonTrigger::Code(code) => format!("Mouse {code}"),
+            };
+            Shortcut {
+                submap: &b.submap,
+                chord: chord(b.mods, button),
+                flags: BindFlags::default(),
+                action: ShortcutAction::Configured(&b.action),
+            }
+        }))
+        .chain(
+            [
+                (GRAB_ESCAPE_MODS, "Escape", "Release input grabs"),
+                (VT_MODS, "F1–F12", "Switch virtual terminal"),
+                (
+                    ModifiersMask::default(),
+                    "Escape",
+                    "Dismiss menu or preview",
+                ),
+            ]
+            .into_iter()
+            .map(|(mods, key, internal)| Shortcut {
+                submap: "default",
+                chord: chord(mods, key.to_owned()),
+                flags: BindFlags::default(),
+                action: ShortcutAction::Internal { internal },
+            }),
+        )
+        .collect()
+    }
+
     pub fn compile(
         binds: &[KeybindConfigEntry],
         binde: &[KeybindConfigEntry],
@@ -844,4 +943,50 @@ pub fn default_mouse_binds() -> Vec<MouseBindConfigEntry> {
             submap: default_submap_name(),
         },
     ]
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn exposes_active_mapping_flags_and_implicit_escape() -> Result<(), crate::ConfigError> {
+        let validated = crate::parse_and_validate_str(
+            r#"
+[theme]
+wallpaper_colors = "live"
+[[bindr]]
+mods=["win","control"]
+key="code:28"
+action={spawn=["soopr-record","toggle"]}
+submap="media"
+"#,
+            std::path::Path::new("soopr.toml"),
+        )?;
+        assert_eq!(
+            validated.config.theme.wallpaper_colors,
+            crate::WallpaperColors::Live
+        );
+        let items = validated.keymap.shortcuts();
+        assert!(
+            items.iter().any(|s| s.submap == "media"
+                && s.chord == "Super+Ctrl+code:28"
+                && s.flags.on_release)
+        );
+        assert!(
+            items
+                .iter()
+                .any(|s| s.submap == "media" && s.chord == "Escape")
+        );
+        let shipped = crate::parse_and_validate_str(
+            crate::DEFAULT_SOOPR_TOML,
+            std::path::Path::new("soopr.toml"),
+        )?;
+        assert_eq!(
+            shipped.config.theme.wallpaper_colors,
+            crate::WallpaperColors::Static
+        );
+        assert!(shipped.keymap.shortcuts().iter().any(|s|s.chord=="Shift+Print" && matches!(s.action,ShortcutAction::Configured(BindAction::Spawn(argv)) if argv==&["soopr-record","toggle"])));
+        Ok(())
+    }
 }

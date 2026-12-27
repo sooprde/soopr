@@ -178,6 +178,43 @@ def direct_scroll(scroller):
     return scroller
 
 
+WALLPAPER_SPEEDS = (0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0)
+
+
+class WallpaperSpeed(Gtk.Box):
+    """Reflect the engine's decoded media type, including single-frame GIFs."""
+    def __init__(self, state, change, title):
+        super().__init__(spacing=10, valign=Gtk.Align.CENTER)
+        self.state = state
+        self.append(Gtk.Label(label=title, xalign=0, hexpand=True))
+        self.selector = Gtk.DropDown(model=Gtk.StringList.new([f"{s}×" for s in WALLPAPER_SPEEDS]))
+        self.selector.set_cursor_from_name("pointer")
+        self.append(self.selector)
+        reset = Gtk.Button(label="Reset", tooltip_text="Reset playback speed to 1.0×")
+        reset.set_cursor_from_name("pointer")
+        reset.connect("clicked", lambda _: self.selector.set_selected(WALLPAPER_SPEEDS.index(1.0)))
+        self.append(reset)
+
+        def selected(widget, _):
+            index = widget.get_selected()
+            if index < len(WALLPAPER_SPEEDS):
+                change(WALLPAPER_SPEEDS[index])
+
+        self.handler = self.selector.connect("notify::selected", selected)
+        self.refresh()
+
+    def refresh(self, *_):
+        try:
+            state = json.loads(self.state.read_text())
+        except (OSError, ValueError):
+            state = {}
+        self.set_visible(isinstance(state, dict) and state.get("moving") is True)
+        if self.get_visible():
+            speed = state.get("wallpaper_speed", 1.0)
+            with self.selector.handler_block(self.handler):
+                self.selector.set_selected(WALLPAPER_SPEEDS.index(speed if speed in WALLPAPER_SPEEDS else 1.0))
+
+
 MOTION_SCALES = (0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0)
 
 
@@ -644,7 +681,27 @@ def center_steppers(spin):
             child.set_vexpand(False)
 
 
-def pick_path(parent, mode, title, done, config=None, start=None, *, content=None):
+WALLPAPER_VIDEO = {".mp4", ".webm", ".mkv", ".mov"}
+WALLPAPER_MEDIA = WALLPAPER_VIDEO | {
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".avif", ".tif", ".tiff", ".gif", ".apng",
+}
+
+
+def wallpaper_preview(path):
+    # Called only on an IO worker. The engine uses the same decoder on apply.
+    if path.suffix.lower() not in WALLPAPER_MEDIA or not path.is_file():
+        raise ValueError("Choose a supported local image or video.")
+    try:
+        result = subprocess.run(["sooprtheme", "thumbnail", "--", str(path)],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    except subprocess.TimeoutExpired as err:
+        raise ValueError("Wallpaper decoding timed out.") from err
+    if result.returncode or not result.stdout.startswith(b"\x89PNG"):
+        raise ValueError("Cannot decode this wallpaper. Check the format and video codec.")
+    return result.stdout
+
+
+def pick_path(parent, mode, title, done, config=None, start=None, *, content=None, wallpaper=False):
     """Deliver (local path, error) once, including (None, None) on dismissal."""
     try:
         prefs = tomllib.loads(config.read_text()).get("default_apps", {}) if config else {}
@@ -655,9 +712,14 @@ def pick_path(parent, mode, title, done, config=None, start=None, *, content=Non
         if start:
             dialog.set_initial_folder(Gio.File.new_for_path(str(start)))
         if mode == "image":
-            images = Gtk.FileFilter(name="Images")
-            for suffix in ("png", "jpg", "jpeg", "svg", "webp", "ico"):
+            images = Gtk.FileFilter(name="Wallpaper images and videos" if wallpaper else "Images")
+            suffixes = (sorted(s.lstrip(".") for s in WALLPAPER_MEDIA) if wallpaper
+                        else ("png", "jpg", "jpeg", "svg", "webp", "ico"))
+            for suffix in suffixes:
                 images.add_suffix(suffix)
+            filters = Gio.ListStore.new(Gtk.FileFilter)
+            filters.append(images)
+            dialog.set_filters(filters)
             dialog.set_default_filter(images)
 
         def selected(chooser, result):
@@ -677,6 +739,8 @@ def pick_path(parent, mode, title, done, config=None, start=None, *, content=Non
         return
 
     argv = ["soopr-files", "--pick-" + mode, "--title", title]
+    if wallpaper:
+        argv.append("--wallpaper")
     if start:
         argv.extend(["--start-dir", str(start)])
     try:

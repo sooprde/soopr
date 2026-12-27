@@ -197,6 +197,13 @@ enum Commands {
 
     /// List mapped `wlr-layer-shell-v1` surfaces across outputs.
     Layers,
+    /// Inspect compiled shortcuts, including implicit submap exits.
+    Shortcuts {
+        #[arg(long, conflicts_with = "configured")]
+        defaults: bool,
+        #[arg(long)]
+        configured: bool,
+    },
 
     /// Dispatch a compositor action (e.g., `focus left`, `workspace 3`, `toggle-special scratch`).
     Dispatch {
@@ -847,6 +854,7 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
             Response::Windows(items) => serde_json::to_string(items),
             Response::Minimized(items) => serde_json::to_string(items),
             Response::ActiveWindow(item) => serde_json::to_string(item),
+            Response::Shortcuts(items) => serde_json::to_string(items),
             Response::Layers(items) => serde_json::to_string(items),
         }
         .map_err(|err| format!("failed to serialize JSON output: {err}"))?;
@@ -1020,6 +1028,7 @@ fn print_response(resp: &Response, as_json: bool) -> Result<(), String> {
             ),
             None => writeln!(out, "none"),
         },
+        Response::Shortcuts(items) => writeln!(out, "{items:#}"),
         Response::Layers(layers) => {
             for l in layers {
                 writeln!(
@@ -1396,6 +1405,22 @@ fn run(cli: Cli) -> Result<(), String> {
         );
     }
 
+    if let Commands::Shortcuts {
+        defaults,
+        configured,
+    } = &cli.command
+        && (*defaults || *configured)
+    {
+        let path = soopr_config::default_config_path();
+        let config = if *defaults {
+            soopr_config::parse_and_validate_str(soopr_config::DEFAULT_SOOPR_TOML, &path)
+        } else {
+            soopr_config::load_and_validate_config(&path)
+        }
+        .map_err(|e| e.to_string())?;
+        let items = serde_json::to_value(config.keymap.shortcuts()).map_err(|e| e.to_string())?;
+        return print_response(&Response::Shortcuts(items), cli.json);
+    }
     let stream = connect_ipc(cli.socket)?;
 
     if matches!(cli.command, Commands::Events) {
@@ -1455,6 +1480,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Clients => Request::Windows,
         Commands::Minimized => Request::Minimized,
         Commands::Activewindow => Request::ActiveWindow,
+        Commands::Shortcuts { .. } => Request::Shortcuts,
         Commands::Layers => Request::Layers,
         Commands::Dispatch { action, args } => {
             Request::Dispatch(parse_dispatch_action(&action, &args)?)

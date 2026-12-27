@@ -504,6 +504,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             active_submap: String::from("default"),
             config_watcher,
             active_theme: initial_theme,
+            wallpaper_accent: None,
             theme_anim: ThemeColorAnim::settled(initial_palette),
             shaders: ShaderRegistry::default(),
             windows: SlotMap::with_key(),

@@ -5,10 +5,9 @@ use smithay::{
         element::{
             Element, Id, Kind, RenderElement, UnderlyingStorage,
             surface::{WaylandSurfaceRenderElement, WaylandSurfaceTexture},
-            texture::TextureRenderElement,
             utils::RescaleRenderElement,
         },
-        gles::{GlesTexProgram, GlesTexture, Uniform},
+        gles::{GlesPixelProgram, GlesTexProgram, GlesTexture, Uniform},
         utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
     utils::{
@@ -16,22 +15,22 @@ use smithay::{
         user_data::UserDataMap,
     },
 };
-use soopr_core::geometry::LogicalRect;
 
-use crate::render::shaders::GlesRenderBackend;
+use crate::render::shaders::{CompiledShaders, GlesRenderBackend};
 
 /// Lightweight `Arc`-backed texture snapshot captured from a mapped window's main surface so
 /// `window_close` animations run at full 60–240 FPS with zero offscreen FBO allocations.
 #[derive(Debug, Clone)]
 pub struct CachedSurfaceSnapshot {
     pub texture: GlesTexture,
-    pub buffer_scale: i32,
     pub buffer_transform: Transform,
-    pub src_logical: Rectangle<f64, Logical>,
+    pub src: Rectangle<f64, BufferCoord>,
     pub dst_logical: Size<i32, Logical>,
     pub geo_size_logical: (f64, f64),
     pub win_geo_offset: Point<i32, Logical>,
+    pub frame_size: (f64, f64),
     pub corner_radius_logical: f64,
+    pub border_width: f64,
 }
 
 /// Inner element variants supported by [`ClippedSurfaceElement`].
@@ -39,11 +38,8 @@ pub struct CachedSurfaceSnapshot {
 pub enum ClippedInner<R: Renderer> {
     Surface(WaylandSurfaceRenderElement<R>),
     RescaledSurface(RescaleRenderElement<WaylandSurfaceRenderElement<R>>),
-    #[expect(
-        dead_code,
-        reason = "Variant retained for rounded texture clipping on cached textures"
-    )]
-    Texture(TextureRenderElement<R::TextureId>),
+    /// The same scale used for surface-tree offsets, including animated resizing.
+    Window(WaylandSurfaceRenderElement<R>, Scale<f64>),
 }
 
 impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
@@ -51,7 +47,7 @@ impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
         match self {
             Self::Surface(el) => el.id(),
             Self::RescaledSurface(el) => el.id(),
-            Self::Texture(el) => el.id(),
+            Self::Window(el, _) => el.id(),
         }
     }
 
@@ -59,7 +55,7 @@ impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
         match self {
             Self::Surface(el) => el.current_commit(),
             Self::RescaledSurface(el) => el.current_commit(),
-            Self::Texture(el) => el.current_commit(),
+            Self::Window(el, _) => el.current_commit(),
         }
     }
 
@@ -67,7 +63,7 @@ impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
         match self {
             Self::Surface(el) => el.geometry(scale),
             Self::RescaledSurface(el) => el.geometry(scale),
-            Self::Texture(el) => el.geometry(scale),
+            Self::Window(el, tree) => el.geometry(*tree),
         }
     }
 
@@ -75,7 +71,7 @@ impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
         match self {
             Self::Surface(el) => el.transform(),
             Self::RescaledSurface(el) => el.transform(),
-            Self::Texture(el) => el.transform(),
+            Self::Window(el, _) => el.transform(),
         }
     }
 
@@ -83,7 +79,7 @@ impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
         match self {
             Self::Surface(el) => el.src(),
             Self::RescaledSurface(el) => el.src(),
-            Self::Texture(el) => el.src(),
+            Self::Window(el, _) => el.src(),
         }
     }
 
@@ -95,7 +91,7 @@ impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
         match self {
             Self::Surface(el) => el.damage_since(scale, commit),
             Self::RescaledSurface(el) => el.damage_since(scale, commit),
-            Self::Texture(el) => el.damage_since(scale, commit),
+            Self::Window(el, tree) => el.damage_since(*tree, commit),
         }
     }
 
@@ -103,7 +99,7 @@ impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
         match self {
             Self::Surface(el) => el.opaque_regions(scale),
             Self::RescaledSurface(el) => el.opaque_regions(scale),
-            Self::Texture(el) => el.opaque_regions(scale),
+            Self::Window(el, tree) => el.opaque_regions(*tree),
         }
     }
 
@@ -111,7 +107,7 @@ impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
         match self {
             Self::Surface(el) => el.alpha(),
             Self::RescaledSurface(el) => el.alpha(),
-            Self::Texture(el) => el.alpha(),
+            Self::Window(el, _) => el.alpha(),
         }
     }
 
@@ -119,7 +115,7 @@ impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
         match self {
             Self::Surface(el) => el.kind(),
             Self::RescaledSurface(el) => el.kind(),
-            Self::Texture(el) => el.kind(),
+            Self::Window(el, _) => el.kind(),
         }
     }
 
@@ -127,7 +123,7 @@ impl<R: Renderer + ImportAll> Element for ClippedInner<R> {
         match self {
             Self::Surface(el) => el.location(scale),
             Self::RescaledSurface(el) => el.location(scale),
-            Self::Texture(el) => el.location(scale),
+            Self::Window(el, tree) => el.location(*tree),
         }
     }
 }
@@ -149,9 +145,7 @@ where
         match self {
             Self::Surface(el) => el.draw(frame, src, dst, damage, opaque_regions, cache),
             Self::RescaledSurface(el) => el.draw(frame, src, dst, damage, opaque_regions, cache),
-            Self::Texture(el) => {
-                RenderElement::<R>::draw(el, frame, src, dst, damage, opaque_regions, cache)
-            }
+            Self::Window(el, _) => el.draw(frame, src, dst, damage, opaque_regions, cache),
         }
     }
 
@@ -159,37 +153,88 @@ where
         match self {
             Self::Surface(el) => el.underlying_storage(renderer),
             Self::RescaledSurface(el) => el.underlying_storage(renderer),
-            Self::Texture(el) => el.underlying_storage(renderer),
+            Self::Window(el, _) => el.underlying_storage(renderer),
         }
     }
 }
 
-/// Single-pass rounded-corner + CSD-margin-clipping surface render element (`02_WM_SPEC.md` §2.3A).
+/// A single rounded rectangle in output-local physical pixels. Its origin
+/// stays fixed when a subsurface or the SSD content crop changes the draw dst.
+#[derive(Debug, Clone, Copy)]
+pub struct SurfaceClip {
+    pub bounds: Rectangle<i32, Physical>,
+    pub radius: f32,
+    pub border_alpha: f32,
+    pub scale: f64,
+    pub attachment: Option<([f32; 4], bool)>,
+}
+
+impl SurfaceClip {
+    pub fn new(bounds: Rectangle<i32, Physical>, radius: f32, scale: f64) -> Self {
+        Self {
+            bounds,
+            radius,
+            border_alpha: 0.,
+            scale,
+            attachment: None,
+        }
+    }
+
+    /// Rectangular cropping already handles straight edges. Only fragments
+    /// intersecting one of the frame's corner squares need the SDF.
+    pub fn touches_corner(self, visible: Rectangle<i32, Physical>) -> bool {
+        let r = self.radius.ceil() as i32;
+        let p = visible.loc - self.bounds.loc;
+        r > 0
+            && (p.x < r || p.x + visible.size.w > self.bounds.size.w - r)
+            && (p.y < r || p.y + visible.size.h > self.bounds.size.h - r)
+    }
+
+    pub fn uniforms(self, dst: Rectangle<i32, Physical>) -> Vec<Uniform<'static>> {
+        let offset = self.bounds.loc - dst.loc;
+        let size = self.bounds.size;
+        let (tint, rail) = self.attachment.unwrap_or_default();
+        vec![
+            Uniform::new("u_bar_tint", tint),
+            Uniform::new("u_left_rail", if rail { 1_f32 } else { 0_f32 }),
+            Uniform::new("u_geo_size", (size.w as f32, size.h as f32)),
+            Uniform::new("u_geo_offset", (offset.x as f32, offset.y as f32)),
+            Uniform::new("u_corner_radius", self.radius),
+            Uniform::new("u_border_alpha", self.border_alpha),
+            Uniform::new("u_scale", self.scale as f32),
+        ]
+    }
+}
+
+#[derive(Debug)]
+enum ClipProgram {
+    Texture(GlesTexProgram),
+    Solid(GlesPixelProgram, [f32; 4]),
+}
+
 #[derive(Debug)]
 pub struct ClippedSurfaceElement<R: Renderer> {
     inner: ClippedInner<R>,
-    program: GlesTexProgram,
-    uniforms: Vec<Uniform<'static>>,
-    corner_radius_logical: f64,
-    /// Clipped window-geometry box in `inner.geometry(scale)`-local logical coordinates.
-    clip_local_logical: LogicalRect,
+    program: ClipProgram,
+    clip: SurfaceClip,
 }
 
 impl<R: Renderer + ImportAll> ClippedSurfaceElement<R> {
-    #[must_use]
-    pub fn new(
-        inner: ClippedInner<R>,
-        program: GlesTexProgram,
-        uniforms: Vec<Uniform<'static>>,
-        corner_radius_logical: f64,
-        clip_local_logical: LogicalRect,
-    ) -> Self {
+    pub fn new(inner: ClippedInner<R>, shaders: &CompiledShaders, clip: SurfaceClip) -> Self {
+        let texture = match &inner {
+            ClippedInner::Surface(el) | ClippedInner::Window(el, _) => Some(el.texture()),
+            ClippedInner::RescaledSurface(_) => None,
+        };
+        let program = match texture {
+            Some(WaylandSurfaceTexture::SolidColor(color)) => {
+                ClipProgram::Solid(shaders.clipped_solid.clone(), color.components())
+            }
+            _ => ClipProgram::Texture(shaders.clipped_surface.clone()),
+        };
         Self {
             inner,
             program,
-            uniforms,
-            corner_radius_logical: corner_radius_logical.max(0.0),
-            clip_local_logical,
+            clip,
         }
     }
 }
@@ -232,19 +277,9 @@ impl<R: Renderer + ImportAll> Element for ClippedSurfaceElement<R> {
             return OpaqueRegions::default();
         }
 
-        let clip_phys = Rectangle::<f64, Logical>::new(
-            (self.clip_local_logical.x, self.clip_local_logical.y).into(),
-            (
-                self.clip_local_logical.width.max(0.0),
-                self.clip_local_logical.height.max(0.0),
-            )
-                .into(),
-        )
-        .to_physical_precise_round::<_, i32>(scale);
-
-        let r_phys = (self.corner_radius_logical * scale.x.max(scale.y))
-            .ceil()
-            .max(0.0) as i32;
+        let mut clip_phys = self.clip.bounds;
+        clip_phys.loc -= self.inner.geometry(scale).loc;
+        let r_phys = self.clip.radius.ceil() as i32;
 
         if r_phys == 0 {
             let clipped: SmallVec<[Rectangle<i32, Physical>; 8]> = inner_opaque
@@ -326,10 +361,28 @@ where
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
-        R::with_gles_frame(frame, |gf| {
-            gf.override_default_tex_program(self.program.clone(), self.uniforms.clone());
-            Ok(())
-        })?;
+        let mut uniforms = self.clip.uniforms(dst);
+        match &self.program {
+            ClipProgram::Solid(program, color) => {
+                uniforms.push(Uniform::new("u_solid", *color));
+                let size = dst.size.to_logical(1).to_buffer(1, Transform::Normal);
+                return R::with_gles_frame_damage(frame, dst, damage, |gf| {
+                    gf.render_pixel_shader_to(
+                        program,
+                        Rectangle::from_size(size.to_f64()),
+                        dst,
+                        size,
+                        Some(damage),
+                        self.alpha(),
+                        &uniforms,
+                    )
+                });
+            }
+            ClipProgram::Texture(program) => R::with_gles_frame(frame, |gf| {
+                gf.override_default_tex_program(program.clone(), uniforms);
+                Ok(())
+            })?,
+        }
 
         let draw_res = self
             .inner
@@ -349,79 +402,6 @@ where
     }
 }
 
-/// Computes `clipped_surface.frag` uniforms mapping buffer UV `v_coords` into `window_geometry`
-/// coordinates in logical pixels (`02_WM_SPEC.md` §2.3A).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Explicit geometric parameters for surface-to-window_geometry mapping"
-)]
-#[must_use]
-pub fn compute_clipped_surface_uniforms(
-    geo_size_logical: (f64, f64),
-    buffer_logical_size: (f64, f64),
-    view_src: Rectangle<f64, Logical>,
-    view_dst: (f64, f64),
-    win_geo_offset: (f64, f64),
-    subsurface_offset: (f64, f64),
-    anim_scale: (f64, f64),
-    buffer_transform: Transform,
-    corner_radius_logical: f64,
-    output_scale: f64,
-    attachment: Option<([f32; 4], bool)>,
-) -> Vec<Uniform<'static>> {
-    let sx = anim_scale.0.max(0.05);
-    let sy = anim_scale.1.max(0.05);
-
-    let src_w = view_src.size.w.max(1e-3);
-    let src_h = view_src.size.h.max(1e-3);
-    let vp_scale_x = (view_dst.0.max(1.0) / src_w) * sx;
-    let vp_scale_y = (view_dst.1.max(1.0) / src_h) * sy;
-
-    let mut tex_to_geo_x = (buffer_logical_size.0.max(1.0) * vp_scale_x) as f32;
-    let mut tex_to_geo_y = (buffer_logical_size.1.max(1.0) * vp_scale_y) as f32;
-
-    let mut geo_off_x = ((view_src.loc.x * (view_dst.0 / src_w) + win_geo_offset.0
-        - subsurface_offset.0)
-        * sx) as f32;
-    let mut geo_off_y = ((view_src.loc.y * (view_dst.1 / src_h) + win_geo_offset.1
-        - subsurface_offset.1)
-        * sy) as f32;
-
-    // Handle flipped transforms cleanly so offscreen/flipped textures clip right-side up.
-    match buffer_transform {
-        Transform::Flipped => {
-            geo_off_x -= tex_to_geo_x;
-            tex_to_geo_x = -tex_to_geo_x;
-        }
-        Transform::Flipped180 => {
-            geo_off_y -= tex_to_geo_y;
-            tex_to_geo_y = -tex_to_geo_y;
-        }
-        Transform::_180 => {
-            geo_off_x -= tex_to_geo_x;
-            geo_off_y -= tex_to_geo_y;
-            tex_to_geo_x = -tex_to_geo_x;
-            tex_to_geo_y = -tex_to_geo_y;
-        }
-        _ => {}
-    }
-
-    let geo_w = (geo_size_logical.0 * sx).max(1.0) as f32;
-    let geo_h = (geo_size_logical.1 * sy).max(1.0) as f32;
-    let scaled_r = (corner_radius_logical * sx.min(sy)).max(0.0) as f32;
-
-    let (bar_tint, rail) = attachment.unwrap_or_default();
-    vec![
-        Uniform::new("u_bar_tint", bar_tint),
-        Uniform::new("u_left_rail", if rail { 1_f32 } else { 0_f32 }),
-        Uniform::new("u_geo_size", (geo_w, geo_h)),
-        Uniform::new("u_tex_to_geo", (tex_to_geo_x, tex_to_geo_y)),
-        Uniform::new("u_geo_offset", (geo_off_x, geo_off_y)),
-        Uniform::new("u_corner_radius", scaled_r),
-        Uniform::new("u_scale", output_scale.max(0.5) as f32),
-    ]
-}
-
 /// Extracts a lightweight `CachedSurfaceSnapshot` from a mapped `WaylandSurfaceRenderElement`.
 #[must_use]
 pub fn capture_surface_snapshot<R: GlesRenderBackend>(
@@ -429,7 +409,9 @@ pub fn capture_surface_snapshot<R: GlesRenderBackend>(
     elem: &WaylandSurfaceRenderElement<R>,
     geo_size_logical: (f64, f64),
     win_geo_offset: Point<i32, Logical>,
+    frame_size: (f64, f64),
     corner_radius_logical: f64,
+    border_width: f64,
 ) -> Option<CachedSurfaceSnapshot> {
     let WaylandSurfaceTexture::Texture(tex_id) = elem.texture() else {
         return None;
@@ -440,23 +422,20 @@ pub fn capture_surface_snapshot<R: GlesRenderBackend>(
     if tex_dims.w <= 0 || tex_dims.h <= 0 {
         return None;
     }
-    let scale = if view.dst.w > 0 && view.dst.h > 0 {
-        1
-    } else {
+    if view.dst.w <= 0 || view.dst.h <= 0 {
         return None;
-    };
-    let buf_logical = elem.buffer_size();
-    let b_scale = (tex_dims.w / buf_logical.w.max(1)).max(scale);
+    }
 
     Some(CachedSurfaceSnapshot {
         texture: gles_tex,
-        buffer_scale: b_scale,
         buffer_transform: elem.transform(),
-        src_logical: view.src,
+        src: elem.src(),
         dst_logical: view.dst,
         geo_size_logical: (geo_size_logical.0.max(1.0), geo_size_logical.1.max(1.0)),
         win_geo_offset,
+        frame_size,
         corner_radius_logical,
+        border_width,
     })
 }
 
@@ -475,7 +454,7 @@ pub struct ClosingSnapshotElement {
     pub phys_geometry: Rectangle<i32, Physical>,
     pub alpha: f32,
     pub program: GlesTexProgram,
-    pub uniforms: Vec<Uniform<'static>>,
+    pub clip: SurfaceClip,
 }
 
 impl Element for ClosingSnapshotElement {
@@ -488,16 +467,7 @@ impl Element for ClosingSnapshotElement {
     }
 
     fn src(&self) -> Rectangle<f64, BufferCoord> {
-        let tex_logical = self
-            .snapshot
-            .texture
-            .size()
-            .to_logical(self.snapshot.buffer_scale, self.snapshot.buffer_transform);
-        self.snapshot.src_logical.to_buffer(
-            f64::from(self.snapshot.buffer_scale),
-            self.snapshot.buffer_transform,
-            &tex_logical.to_f64(),
-        )
+        self.snapshot.src
     }
 
     fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
@@ -544,7 +514,7 @@ where
                 self.snapshot.buffer_transform,
                 self.alpha,
                 Some(&self.program),
-                &self.uniforms,
+                &self.clip.uniforms(dst),
             )
         })
     }

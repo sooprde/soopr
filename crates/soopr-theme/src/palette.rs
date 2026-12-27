@@ -539,7 +539,11 @@ fn wallpaper_thumbnail(path: &Path) -> Option<RgbImage> {
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().ok()?;
+    sample_thumbnail(&reader.decode().ok()?)
+}
+
+/// Sample the original buffer without allocating another full-sized image.
+pub fn sample_thumbnail(image: &image::DynamicImage) -> Option<RgbImage> {
     let (w, h) = image.dimensions();
     if w == 0 || h == 0 {
         return None;
@@ -585,7 +589,17 @@ impl SemanticPalette {
         let sample = wallpaper.and_then(wallpaper_thumbnail);
         let source = wallpaper.filter(|_| sample.is_some());
         let thumb = sample.unwrap_or_else(|| RgbImage::from_pixel(1, 1, Rgb([42, 42, 42])));
-        let n = (thumb.width() * thumb.height()) as f32;
+        let mut pal = Self::adaptive_sample(&thumb, mode);
+        if let Some(path) = source {
+            pal.wallpapers.push(path.to_string_lossy().into_owned());
+        }
+        pal
+    }
+
+    /// Use the same hue bins and contrast gates for sampled presentation frames.
+    #[must_use]
+    pub fn adaptive_sample(thumb: &RgbImage, mode: PolarityPolicy) -> Self {
+        let n = (thumb.width() * thumb.height()).max(1) as f32;
         let mut mean = 0.;
         let (mut red, mut green, mut blue) = (0., 0., 0.);
         // Group nearby hues around 15-degree centers, including both sides of red.
@@ -657,9 +671,6 @@ impl SemanticPalette {
             mean,
             Some(hue),
         );
-        if let Some(path) = source {
-            pal.wallpapers.push(path.to_string_lossy().into_owned());
-        }
         let c = &mut pal.colors;
         // Preserve hue and saturation while increasing contrast in either polarity.
         let ink = if dark {
@@ -693,7 +704,7 @@ impl SemanticPalette {
         pal.glass.cc_bg = c.bg_mantle;
         pal.glass.bar_bg = c.bg_crust;
         pal.set_surface_style("glass", None);
-        let top = crate::sample_top_strip_luminance(&thumb);
+        let top = crate::sample_top_strip_luminance(thumb);
         pal.set_bar_polarity(BarPolarity::Theme, Some(top));
         pal
     }

@@ -10,17 +10,19 @@ description = "Out-of-process perceptual theming daemon for the soopr desktop ec
 workspace = true
 
 [dependencies]
+blake3.workspace = true
 clap.workspace = true
+image = { workspace = true, features = ["gif", "bmp", "tiff"] }
 libc.workspace = true
 notify-debouncer-full.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smithay-client-toolkit = { version = "0.21", default-features = false }
 soopr-config.workspace = true
 soopr-ipc.workspace = true
 soopr-theme.workspace = true
 tracing = { workspace = true, features = ["max_level_trace", "release_max_level_debug"] }
 tracing-subscriber.workspace = true
-
-[dev-dependencies]
-image.workspace = true
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }

@@ -82,6 +82,7 @@ pub struct BorderParams {
     pub box_logical: [f32; 4],
     pub border_width: f32,
     pub outer_radius: f32,
+    pub fill: [f32; 4],
     pub scale: f32,
     pub grad_dir: [f32; 2],
     pub oklab_start: [f32; 4],
@@ -106,22 +107,22 @@ impl BorderParams {
         output_scale: f64,
     ) -> Self {
         let bw = border_width_logical.max(0.0);
-        let min_x = window_rect_local.x - bw - 1.0;
-        let min_y = window_rect_local.y - bw - 1.0;
-        let max_x = window_rect_local.x + window_rect_local.width + bw + 1.0;
-        let max_y = window_rect_local.y + window_rect_local.height + bw + 1.0;
-        let area = align_logical_area_4px(min_x, min_y, max_x, max_y);
-
-        let box_x = (window_rect_local.x - bw - f64::from(area.loc.x)) as f32;
-        let box_y = (window_rect_local.y - bw - f64::from(area.loc.y)) as f32;
-        let box_w = (window_rect_local.width + 2.0 * bw).max(1.0) as f32;
-        let box_h = (window_rect_local.height + 2.0 * bw).max(1.0) as f32;
-
-        let outer_radius = if corner_radius_logical > 0.0 {
-            (corner_radius_logical + bw) as f32
-        } else {
-            0.0
-        };
+        let area = align_logical_area_4px(
+            window_rect_local.x - 1.,
+            window_rect_local.y - 1.,
+            window_rect_local.x + window_rect_local.width + 1.,
+            window_rect_local.y + window_rect_local.height + 1.,
+        );
+        let origin = area
+            .loc
+            .to_physical_precise_round::<_, i32>(output_scale)
+            .to_f64()
+            .to_logical(output_scale);
+        let box_x = (window_rect_local.x - origin.x) as f32;
+        let box_y = (window_rect_local.y - origin.y) as f32;
+        let box_w = window_rect_local.width.max(1.) as f32;
+        let box_h = window_rect_local.height.max(1.) as f32;
+        let outer_radius = corner_radius_logical.max(0.) as f32;
         let angle_rad = if angle_deg.is_finite() {
             angle_deg.to_radians()
         } else {
@@ -133,6 +134,7 @@ impl BorderParams {
             box_logical: [box_x, box_y, box_w, box_h],
             border_width: bw as f32,
             outer_radius,
+            fill: [0.; 4],
             scale: output_scale.max(0.5) as f32,
             grad_dir: [angle_rad.cos() as f32, angle_rad.sin() as f32],
             oklab_start: srgb_to_premultiplied_oklab(start_srgb),
@@ -147,6 +149,7 @@ impl BorderParams {
             Uniform::new("u_box_logical", self.box_logical),
             Uniform::new("u_border_width", self.border_width),
             Uniform::new("u_outer_radius", self.outer_radius),
+            Uniform::new("u_fill", self.fill),
             Uniform::new("u_scale", self.scale),
             Uniform::new("u_grad_dir", self.grad_dir),
             Uniform::new("u_oklab_start", self.oklab_start),

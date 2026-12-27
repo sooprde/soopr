@@ -89,8 +89,8 @@ use crate::{
         },
         border::{BorderElement, BorderParams},
         rounded::{
-            ClippedInner, ClippedSurfaceElement, ClosingSnapshotElement, capture_surface_snapshot,
-            compute_clipped_surface_uniforms,
+            ClippedInner, ClippedSurfaceElement, ClosingSnapshotElement, SurfaceClip,
+            capture_surface_snapshot,
         },
         shaders::{CompiledShaders, GlesRenderBackend},
         shadow::{ShadowElement, ShadowParams},
@@ -110,7 +110,6 @@ smithay::backend::renderer::element::render_elements! {
     Framed = CropRenderElement<ClippedSurfaceElement<R>>,
     Cropped = CropRenderElement<ClippedInner<R>>,
     Header = native::HeaderElement<R>,
-    Closing = ClosingSnapshotElement,
     CroppedClosing = CropRenderElement<ClosingSnapshotElement>,
     Border = BorderElement,
     Shadow = ShadowElement,
@@ -132,7 +131,6 @@ impl<R: Renderer> std::fmt::Debug for SooprRenderElement<R> {
             Self::Cropped(el) => f.debug_tuple("Cropped").field(el).finish(),
             Self::Header(el) => f.debug_tuple("Header").field(el).finish(),
             Self::CroppedClosing(el) => f.debug_tuple("CroppedClosing").field(el).finish(),
-            Self::Closing(el) => f.debug_tuple("Closing").field(el).finish(),
             Self::Border(el) => f.debug_tuple("Border").field(el).finish(),
             Self::Shadow(el) => f.debug_tuple("Shadow").field(el).finish(),
             Self::XrayBlur(el) => f.debug_tuple("XrayBlur").field(el).finish(),
@@ -685,47 +683,57 @@ impl PreviewVisual {
     ) {
         rect.x -= ctx.output_loc.x;
         rect.y -= ctx.output_loc.y;
-        let origin =
-            Point::<f64, Logical>::from((rect.x, rect.y)).to_physical_precise_round(ctx.scale);
-        let size = Size::<f64, Logical>::from((rect.width, rect.height));
-        let radius = ctx.default_corner_radius;
+        let frame = frame_geometry(
+            rect,
+            0,
+            Point::default(),
+            (rect.width, rect.height),
+            ctx.scale,
+        );
+        let border = (2. * ctx.frac_scale).round() / ctx.frac_scale;
+        let corners = frame.corners(ctx.default_corner_radius, border, ctx.frac_scale);
         let accent = ctx.sampled_theme.active_border_start;
         if let Some(sh) = &ctx.shaders {
-            let params = BorderParams::compute(
-                rect,
-                2.,
-                radius,
+            let mut params = BorderParams::compute(
+                corners.outer,
+                border,
+                corners.outer_radius,
                 ctx.border_angle_deg,
                 accent,
                 ctx.sampled_theme.active_border_end,
                 0.85,
                 ctx.frac_scale,
             );
+            let [r, g, b, _] = accent;
+            params.fill = [r * 0.16, g * 0.16, b * 0.16, 0.16];
             sink.push(SooprRenderElement::from(self.outline.build_element(
                 &ctx.ctx_id,
                 &sh.border,
                 params,
             )));
+        } else {
+            let [r, g, b, _] = accent;
+            self.tint.update(
+                (rect.width.round() as i32, rect.height.round() as i32),
+                [r * 0.16, g * 0.16, b * 0.16, 0.16],
+            );
+            sink.push(SooprRenderElement::from(
+                SolidColorRenderElement::from_buffer(
+                    &self.tint,
+                    frame.bounds.loc,
+                    ctx.scale,
+                    1.,
+                    Kind::Unspecified,
+                ),
+            ));
         }
-        let [r, g, b, _] = accent;
-        self.tint
-            .update(size.to_i32_round(), [r * 0.16, g * 0.16, b * 0.16, 0.16]);
-        sink.push(SooprRenderElement::from(
-            SolidColorRenderElement::from_buffer(
-                &self.tint,
-                origin,
-                ctx.scale,
-                1.,
-                Kind::Unspecified,
-            ),
-        ));
         // Reuse the cached wallpaper, even when the drag itself damages every frame.
         if ctx.blur_cfg.enabled {
             push_full_box_blur(
                 BlurMode::Xray,
                 &mut self.blur,
-                Rectangle::new(origin, size.to_physical_precise_round(ctx.scale)),
-                (radius * ctx.frac_scale) as f32,
+                frame.bounds,
+                corners.clip.radius,
                 0.42,
                 None,
                 ctx,
@@ -768,6 +776,7 @@ struct SceneRenderCtx {
     xray_commit: CommitCounter,
     sampled_theme: ThemeAnimPalette,
     theme_anim_running: bool,
+    dynamic_accent: bool,
     shaders: Option<CompiledShaders>,
     pyramid: Option<Arc<PyramidGpuHandles>>,
 }
@@ -843,7 +852,13 @@ where
     let now = core.clock.animation_now();
     ClosingAnimation::prune(&mut core.closing_windows, now);
     let mut any_anim_active = !core.theme_anim.is_complete_at(now);
-    let sampled_theme = core.theme_anim.tick(now);
+    let mut sampled_theme = core.theme_anim.tick(now);
+    // A sampled accent changes only compositor-owned highlights. It never
+    // starts an animation clock or invalidates blur / toolkit themes.
+    if let Some([r, g, b]) = core.wallpaper_accent {
+        sampled_theme.active_border_start = [r, g, b, 255].map(|v| f32::from(v) / 255.);
+        sampled_theme.active_border_end = sampled_theme.active_border_start;
+    }
     let theme_anim_running = any_anim_active;
 
     let shaders = core
@@ -1237,6 +1252,7 @@ where
         xray_commit,
         sampled_theme,
         theme_anim_running,
+        dynamic_accent: core.wallpaper_accent.is_some(),
         shaders,
         pyramid,
     };
@@ -1865,8 +1881,16 @@ where
     scanout_state
 }
 
-// The clip shader works in surface space. Border and blur share the
-// scaled outline, with only the latter taking physical pixels.
+// The destination frame owns the radius. A different committed client size
+// changes only the texture fit, even if the client declined a configure.
+fn frame_scale(rect: LogicalRect, target: (f64, f64), header: i32) -> (f64, f64) {
+    let h = f64::from(header);
+    (
+        (rect.width / target.0.max(1.)).clamp(0.05, 4.),
+        ((rect.height - h).max(1.) / (target.1 - h).max(1.)).clamp(0.05, 4.),
+    )
+}
+
 fn window_radii(
     rounding: Option<f64>,
     default: f64,
@@ -1895,16 +1919,47 @@ fn glass_bounds(
 /// Split the frame once in physical pixels. GTK shadow offsets are in
 /// surface coordinates and must scale with the client, never with the SSD.
 struct FrameGeometry {
+    bounds: Rectangle<i32, Physical>,
+    tree_scale: Scale<f64>,
     header: Rectangle<i32, Physical>,
     content: Rectangle<i32, Physical>,
     surface: Point<i32, Physical>,
+}
+
+/// Layout allocates the header and client inside the border. The configured
+/// radius belongs to the outside of that ring. Derive the inset once, after
+/// snapping, so an oversize radius or a thick border cannot reverse the arc.
+struct WindowCorners {
+    clip: SurfaceClip,
+    outer: LogicalRect,
+    outer_radius: f64,
+}
+
+impl FrameGeometry {
+    fn corners(&self, radius: f64, border: f64, scale: f64) -> WindowCorners {
+        let b = (border * scale).round().max(0.);
+        let rect = self.bounds.to_f64();
+        let outer = LogicalRect::new(
+            (rect.loc.x - b) / scale,
+            (rect.loc.y - b) / scale,
+            (rect.size.w + 2. * b) / scale,
+            (rect.size.h + 2. * b) / scale,
+        );
+        let outer_radius = radius.max(0.).min(outer.width.min(outer.height) * 0.5);
+        let inner = (outer_radius * scale - b).max(0.) as f32;
+        WindowCorners {
+            clip: SurfaceClip::new(self.bounds, inner, scale),
+            outer,
+            outer_radius,
+        }
+    }
 }
 
 fn frame_geometry(
     rect: LogicalRect,
     height: i32,
     offset: Point<i32, Logical>,
-    resize: (f64, f64),
+    committed: (f64, f64),
     scale: Scale<f64>,
 ) -> FrameGeometry {
     let frame = glass_bounds(rect, 0., scale).0;
@@ -1916,15 +1971,18 @@ fn frame_geometry(
         (frame.loc.x, frame.loc.y + h).into(),
         (frame.size.w, frame.size.h - h).into(),
     );
-    let margin = offset
-        .to_f64()
-        .upscale(resize)
-        .to_physical_precise_round::<_, i32>(scale);
+    let tree_scale = Scale::from((
+        f64::from(content.size.w.max(1)) / committed.0.max(1.),
+        f64::from(content.size.h.max(1)) / committed.1.max(1.),
+    ));
+    let margin = offset.to_physical_precise_round::<_, i32>(tree_scale);
     let surface = Point::from((
         content.loc.x.saturating_sub(margin.x),
         content.loc.y.saturating_sub(margin.y),
     ));
     FrameGeometry {
+        bounds: frame,
+        tree_scale,
         header,
         content,
         surface,
@@ -2185,7 +2243,9 @@ where
             root,
             (target.width, target.height),
             geo.loc,
+            (target.width, target.height),
             radius,
+            0.,
         )
         .map(|snapshot| (rect, opacity, ctx.ctx_id.clone(), snapshot))
     } else {
@@ -2197,38 +2257,22 @@ where
             && (attached || radius > 0.)
             && let Some(sh) = &ctx.shaders
         {
-            let view = el.view();
-            let buf = el.buffer_size();
-            let uniforms = compute_clipped_surface_uniforms(
-                (target.width, target.height),
-                (f64::from(buf.w), f64::from(buf.h)),
-                view.src,
-                (f64::from(view.dst.w), f64::from(view.dst.h)),
-                (f64::from(geo.loc.x), f64::from(geo.loc.y)),
-                (0., 0.),
-                scale,
-                el.transform(),
-                radius,
-                ctx.frac_scale,
-                attached.then(|| ctx.bar_attachment()),
-            );
             let inner = if active {
                 ClippedInner::RescaledSurface(RescaleRenderElement::from_element(el, pos, scale))
             } else {
                 ClippedInner::Surface(el)
             };
-            let clipped = ClippedSurfaceElement::new(
-                inner,
-                sh.clipped_surface.clone(),
-                uniforms,
-                radius * scale.0.min(scale.1),
-                LogicalRect::new(
-                    f64::from(geo.loc.x) * scale.0,
-                    f64::from(geo.loc.y) * scale.1,
-                    rect.width,
-                    rect.height,
+            let mut clip = SurfaceClip::new(
+                visible,
+                blur::layer_radius_phys(
+                    radius * scale.0.min(scale.1),
+                    ctx.frac_scale,
+                    visible.size,
                 ),
+                ctx.frac_scale,
             );
+            clip.attachment = attached.then(|| ctx.bar_attachment());
+            let clipped = ClippedSurfaceElement::new(inner, sh, clip);
             if !attached {
                 out.push(SooprRenderElement::from(clipped));
             } else if let Some(crop) = CropRenderElement::from_element(clipped, ctx.scale, visible)
@@ -2268,7 +2312,7 @@ where
             style.blur,
             &mut visual.effects.blur_ids,
             visible,
-            blur::layer_radius_phys(radius * scale.0.min(scale.1), ctx.frac_scale, bounds.size),
+            blur::layer_radius_phys(radius * scale.0.min(scale.1), ctx.frac_scale, visible.size),
             alpha,
             mask,
             ctx,
@@ -2462,42 +2506,18 @@ fn push_layer_list_elements<R>(
             f64::from(eff_size.h),
         );
 
-        let needs_clip = !is_background_layer && corner_radius > 0.0;
+        let (layer_phys_bounds, corner_radius_phys) =
+            glass_bounds(eff_rect_local, corner_radius, ctx.scale);
+        let clip = SurfaceClip::new(layer_phys_bounds, corner_radius_phys, ctx.frac_scale);
         for el in elems {
-            if needs_clip && let Some(ref sh) = ctx.shaders {
-                let el_geo = el.geometry(ctx.scale);
-                let delta = el_geo.loc - layer_phys;
-                let sub_off = (
-                    f64::from(delta.x) / ctx.frac_scale,
-                    f64::from(delta.y) / ctx.frac_scale,
-                );
-                let view = el.view();
-                let buf_log = el.buffer_size();
-                let uniforms = compute_clipped_surface_uniforms(
-                    (f64::from(eff_size.w), f64::from(eff_size.h)),
-                    (f64::from(buf_log.w), f64::from(buf_log.h)),
-                    view.src,
-                    (f64::from(view.dst.w), f64::from(view.dst.h)),
-                    (f64::from(layer_geo.loc.x), f64::from(layer_geo.loc.y)),
-                    sub_off,
-                    (1.0, 1.0),
-                    el.transform(),
-                    corner_radius,
-                    ctx.frac_scale,
-                    None,
-                );
-                let clip_local = LogicalRect::new(
-                    f64::from(layer_geo.loc.x) - sub_off.0,
-                    f64::from(layer_geo.loc.y) - sub_off.1,
-                    f64::from(eff_size.w),
-                    f64::from(eff_size.h),
-                );
+            if !is_background_layer
+                && corner_radius > 0.
+                && let Some(sh) = &ctx.shaders
+            {
                 out.push(SooprRenderElement::from(ClippedSurfaceElement::new(
                     ClippedInner::Surface(el),
-                    sh.clipped_surface.clone(),
-                    uniforms,
-                    corner_radius,
-                    clip_local,
+                    sh,
+                    clip,
                 )));
             } else {
                 out.push(SooprRenderElement::from(el));
@@ -2511,19 +2531,7 @@ fn push_layer_list_elements<R>(
         let Some(tracked) = tracked_layers.get_mut(&layer.wl_surface().id()) else {
             continue;
         };
-        let layer_phys_bounds = Rectangle::<f64, Logical>::new(
-            (eff_rect_local.x, eff_rect_local.y).into(),
-            (
-                eff_rect_local.width.max(1.0),
-                eff_rect_local.height.max(1.0),
-            )
-                .into(),
-        )
-        .to_physical_precise_round::<_, i32>(ctx.scale);
-
         let bg_bounds = Rectangle::new((0, 0).into(), eff_size);
-        let corner_radius_phys =
-            blur::layer_radius_phys(corner_radius, ctx.frac_scale, layer_phys_bounds.size);
         if panel_namespace(layer.namespace()) == "waybar" {
             push_full_box_blur(
                 ctx.bar_mode,
@@ -2783,7 +2791,10 @@ where
         *any_anim_active = true;
     }
     let mut sampled = track.tick(ctx.now);
-    if ctx.theme_anim_running && !win.is_urgent && dyn_rule.border_color.is_none() {
+    if (ctx.theme_anim_running || ctx.dynamic_accent)
+        && !win.is_urgent
+        && dyn_rule.border_color.is_none()
+    {
         if item.is_focused {
             sampled.border_start = ctx.sampled_theme.active_border_start;
             sampled.border_end = ctx.sampled_theme.active_border_end;
@@ -2791,8 +2802,10 @@ where
             sampled.border_start = ctx.sampled_theme.inactive_border;
             sampled.border_end = ctx.sampled_theme.inactive_border;
         }
-        track.border_start.snap_to(sampled.border_start);
-        track.border_end.snap_to(sampled.border_end);
+        if !ctx.dynamic_accent {
+            track.border_start.snap_to(sampled.border_start);
+            track.border_end.snap_to(sampled.border_end);
+        }
     }
 
     let final_alpha = (sampled.opacity * ws_alpha * ctx.desktop_alpha).clamp(0.0, 1.0);
@@ -2859,6 +2872,8 @@ where
                 root_el,
                 (item.render_rect.width, item.render_rect.height),
                 win_geo_loc,
+                (item.render_rect.width, item.render_rect.height),
+                0.0,
                 0.0,
             )
             .map(|s| (ctx.ctx_id.clone(), s));
@@ -2878,7 +2893,6 @@ where
         return None;
     }
 
-    let content_h = (local_rect.height - f64::from(header)).max(1.);
     let comm_w = win_geo_rect
         .map(|g| f64::from(g.size.w))
         .or_else(|| win.last_acked_size.map(|s| f64::from(s.w)))
@@ -2890,17 +2904,7 @@ where
         .unwrap_or(item.render_rect.height - f64::from(header))
         .max(1.0);
 
-    let needs_rescale = local_rect.width != comm_w || content_h != comm_h;
-    let eff_sx = if needs_rescale {
-        (local_rect.width / comm_w).clamp(0.05, 4.0)
-    } else {
-        1.0
-    };
-    let eff_sy = if needs_rescale {
-        (content_h / comm_h).clamp(0.05, 4.0)
-    } else {
-        1.0
-    };
+    let target = (item.render_rect.width, item.render_rect.height);
 
     let attached = !is_fullscreen
         && win.top_anchor.is_some()
@@ -2924,38 +2928,41 @@ where
             dyn_rule.rounding
         },
         ctx.default_corner_radius,
-        (eff_sx, eff_sy),
+        frame_scale(local_rect, target, header),
         ctx.frac_scale,
     );
-    let frame = frame_geometry(local_rect, header, win_geo_loc, (eff_sx, eff_sy), ctx.scale);
+    let frame = frame_geometry(local_rect, header, win_geo_loc, (comm_w, comm_h), ctx.scale);
+    let border = if item.placement != WindowPlacement::Tiled
+        && !is_fullscreen
+        && !win.is_overlay()
+        && !attached
+        && ctx.shaders.is_some()
+    {
+        ctx.snapped_border
+    } else {
+        0.
+    };
+    let mut corners = frame.corners(scaled_radius, border, ctx.frac_scale);
+    // Scale offsets, buffer endpoints, opacity and damage together. Rescaling
+    // already rounded element rectangles can leave a one-pixel gap at the SSD.
+    let tree_scale = frame.tree_scale;
     let surf_phys = frame.surface;
     let surf_logical = surf_phys.to_f64().to_logical(ctx.scale);
-
     let raw_elems: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
         renderer,
         wl_surface,
         surf_phys,
-        ctx.scale,
+        tree_scale,
         final_alpha,
         Kind::Unspecified,
     );
     let root_el_opt = raw_elems.iter().find(|e| e.id() == &root_id);
     let root_is_opaque =
-        root_el_opt.is_some_and(|el| surface_element_is_fully_opaque(el, ctx.scale, final_alpha));
-    let has_csd_crop = root_el_opt.is_some_and(|root_el| {
-        win_geo_rect.is_some_and(|g| g.loc != (0, 0).into() || g.size != root_el.view().dst)
-    });
+        root_el_opt.is_some_and(|el| surface_element_is_fully_opaque(el, tree_scale, final_alpha));
     if attached {
-        let bounds = root_el_opt.filter(|_| !has_csd_crop).map_or_else(
-            || glass_bounds(local_rect, 0., ctx.scale).0,
-            |el| {
-                RescaleRenderElement::from_element(el, surf_phys, (eff_sx, eff_sy))
-                    .geometry(ctx.scale)
-            },
-        );
         vis.fillets.get_or_insert_with(Default::default).draw(
             renderer,
-            bounds,
+            frame.bounds,
             final_alpha,
             ctx,
             out,
@@ -2966,8 +2973,7 @@ where
         win.is_overlay() || (win.tier == soopr_config::schema::WindowTier::Popup && header == 0);
     let mask = if popup && ctx.blur_cfg.enabled {
         root_el_opt.and_then(|root| {
-            let dst = RescaleRenderElement::from_element(root, surf_phys, (eff_sx, eff_sy))
-                .geometry(ctx.scale);
+            let dst = root.geometry(tree_scale);
             Some((
                 surface_mask(renderer, root, dst, if attached { 0.02 } else { 0.12 })?,
                 root.current_commit(),
@@ -3009,29 +3015,31 @@ where
             root_el,
             (comm_w, comm_h),
             win_geo_loc,
+            target,
             corner_radius,
+            border,
         )
         .map(|s| (ctx.ctx_id.clone(), s));
     }
 
     // 1. Hollow Oklab gradient border ring (`border.frag`).
-    if item.placement != WindowPlacement::Tiled
-        && !is_fullscreen
-        && !win.is_overlay()
-        && !attached
-        && ctx.snapped_border > 0.0
+    if border > 0.
         && let Some(ref sh) = ctx.shaders
     {
         let b_params = BorderParams::compute(
-            local_rect,
-            ctx.snapped_border,
-            scaled_radius,
+            corners.outer,
+            border,
+            corners.outer_radius,
             ctx.border_angle_deg,
             sampled.border_start,
             sampled.border_end,
             final_alpha,
             ctx.frac_scale,
         );
+        // Only compensate coverage shared by both ends of a translucent gradient.
+        let [_, _, _, start] = b_params.oklab_start;
+        let [_, _, _, end] = b_params.oklab_end;
+        corners.clip.border_alpha = start.min(end) * final_alpha;
         out.push(SooprRenderElement::from(vis.border.build_element(
             &ctx.ctx_id,
             &sh.border,
@@ -3055,7 +3063,11 @@ where
             width: item.configure_size.0.max(1),
             controls_width: crate::state::visible_header(item.render_rect, output_right).width,
             scale: ctx.frac_scale,
-            radius: corner_radius,
+            radius: if ctx.shaders.is_some() {
+                0.
+            } else {
+                corner_radius
+            },
             hover,
             maximized: win.is_maximized,
             surface: ctx.surface,
@@ -3073,6 +3085,7 @@ where
                 frame.header,
                 final_alpha,
                 root_mask_commit.unwrap_or_default(),
+                ctx.shaders.as_ref().map(|sh| (sh, corners.clip)),
             ) {
                 Ok(element) => out.push(SooprRenderElement::from(element)),
                 Err(err) => tracing::warn!(?err, "Failed to import window header"),
@@ -3080,96 +3093,42 @@ where
         }
     }
 
-    // The SDF rounds the outer frame, keeping the seam square. Crop the
-    // actual surface tree (including damage and opacity) below that seam.
-    let inset = f64::from(header) / eff_sy;
-    let clip_y = f64::from(win_geo_loc.y) - inset;
-    // 2. Surface tree (single-pass SDF rounded-corner & CSD-crop via `clipped_surface.frag`).
-    let need_clip_shader = corner_radius > 0.0 || has_csd_crop;
+    // 2. Crop margins and the SSD seam first, then apply only the arcs that
+    // overlap this element. Popups have their own independent render path.
     for el in raw_elems {
-        let attached_root = attached && el.id() == &root_id;
-        if (need_clip_shader || attached_root)
-            && let Some(ref sh) = ctx.shaders
+        let mut clip = corners.clip;
+        if attached && el.id() == &root_id {
+            clip.attachment = Some(ctx.bar_attachment());
+        }
+        let inner = ClippedInner::Window(el, tree_scale);
+        let Some(visible) = inner.geometry(ctx.scale).intersection(frame.content) else {
+            continue;
+        };
+        if (clip.attachment.is_some() || clip.touches_corner(visible))
+            && let Some(sh) = &ctx.shaders
         {
-            let el_geo = el.geometry(ctx.scale);
-            let delta = el_geo.loc - surf_phys;
-            let sub_off = (
-                f64::from(delta.x) / ctx.frac_scale,
-                f64::from(delta.y) / ctx.frac_scale,
-            );
-            let view = el.view();
-            let buf_log = el.buffer_size();
-            let uniforms = compute_clipped_surface_uniforms(
-                (comm_w, comm_h + inset),
-                (f64::from(buf_log.w), f64::from(buf_log.h)),
-                view.src,
-                (f64::from(view.dst.w), f64::from(view.dst.h)),
-                (f64::from(win_geo_loc.x), clip_y),
-                sub_off,
-                (eff_sx, eff_sy),
-                el.transform(),
-                corner_radius,
-                ctx.frac_scale,
-                attached_root.then(|| ctx.bar_attachment()),
-            );
-            let clip_local = LogicalRect::new(
-                (f64::from(win_geo_loc.x) - sub_off.0) * eff_sx,
-                (clip_y - sub_off.1) * eff_sy,
-                comm_w * eff_sx,
-                (comm_h + inset) * eff_sy,
-            );
-            let inner = if needs_rescale {
-                ClippedInner::RescaledSurface(RescaleRenderElement::from_element(
-                    el,
-                    surf_phys,
-                    (eff_sx, eff_sy),
-                ))
-            } else {
-                ClippedInner::Surface(el)
-            };
-            let clipped = ClippedSurfaceElement::new(
-                inner,
-                sh.clipped_surface.clone(),
-                uniforms,
-                scaled_radius,
-                clip_local,
-            );
-            if header == 0 && !attached {
-                out.push(SooprRenderElement::from(clipped));
-            } else if let Some(cropped) =
+            let clipped = ClippedSurfaceElement::new(inner, sh, clip);
+            if let Some(cropped) =
                 CropRenderElement::from_element(clipped, ctx.scale, frame.content)
             {
                 out.push(SooprRenderElement::from(cropped));
             }
-        } else if header > 0 || attached {
-            let inner = ClippedInner::RescaledSurface(RescaleRenderElement::from_element(
-                el,
-                surf_phys,
-                (eff_sx, eff_sy),
-            ));
-            if let Some(cropped) = CropRenderElement::from_element(inner, ctx.scale, frame.content)
-            {
-                out.push(SooprRenderElement::from(cropped));
-            }
-        } else if needs_rescale {
-            out.push(SooprRenderElement::from(
-                RescaleRenderElement::from_element(el, surf_phys, (eff_sx, eff_sy)),
-            ));
-        } else {
-            out.push(SooprRenderElement::from(el));
+        } else if let Some(cropped) =
+            CropRenderElement::from_element(inner, ctx.scale, frame.content)
+        {
+            out.push(SooprRenderElement::from(cropped));
         }
     }
 
     // 3. Dual-tier blur (`ext-background-effect-v1` regions OR Cached Xray / Live Dual Kawase).
     if !is_fullscreen && ctx.blur_cfg.enabled && can_blur {
-        let (win_phys_rect, corner_radius_phys) =
-            glass_bounds(local_rect, scaled_radius, ctx.scale);
+        let (win_phys_rect, corner_radius_phys) = (frame.bounds, corners.clip.radius);
         if let Some(req_rects) = regions {
             push_blur_regions_for_rects(
                 req_rects,
                 &mut vis.blur_ids,
                 surf_logical,
-                (eff_sx, eff_sy),
+                (tree_scale.x / ctx.scale.x, tree_scale.y / ctx.scale.y),
                 win_phys_rect,
                 (header > 0).then_some(&frame),
                 corner_radius_phys,
@@ -3199,8 +3158,8 @@ where
         && let Some(ref sh) = ctx.shaders
     {
         let s_params = ShadowParams::compute(
-            local_rect,
-            scaled_radius,
+            corners.outer,
+            corners.outer_radius,
             &ctx.shadow_cfg,
             ctx.sampled_theme.shadow_color,
             item.is_focused,
@@ -3594,72 +3553,44 @@ fn push_closing_windows<R>(
         let rail = attached && ctx.bar_rect.height > ctx.bar_rect.width;
         let local_x = snapped.x - ctx.output_loc.x + if rail { 0. } else { ws_offset.0 };
         let local_y = snapped.y - ctx.output_loc.y + ws_offset.1;
-        let sx = (rect.width / closing.snapshot.geo_size_logical.0.max(1.0)).clamp(0.05, 4.0);
         let local = LogicalRect::new(local_x, local_y, rect.width, rect.height);
         let header = closing
             .effects
             .as_ref()
             .and_then(|effects| effects.header.as_ref());
         let height = if header.is_some() { HEADER_HEIGHT } else { 0 };
-        let sy = ((rect.height - f64::from(height)) / closing.snapshot.geo_size_logical.1.max(1.0))
-            .clamp(0.05, 4.0);
+        let (sx, sy) = frame_scale(rect, closing.snapshot.frame_size, height);
         let frame = frame_geometry(
             local,
             height,
             closing.snapshot.win_geo_offset,
-            (sx, sy),
+            closing.snapshot.geo_size_logical,
             ctx.scale,
         );
+        let radius = closing.snapshot.corner_radius_logical * sx.min(sy);
+        let corners = frame.corners(radius, closing.snapshot.border_width, ctx.frac_scale);
+        let mut clip = corners.clip;
+        clip.attachment = attached.then(|| ctx.bar_attachment());
         if let Some(cache) = header
-            && let Ok(element) =
-                cache
-                    .buffer
-                    .header(renderer, frame.header, eff_alpha, closing.commit)
+            && let Ok(element) = cache.buffer.header(
+                renderer,
+                frame.header,
+                eff_alpha,
+                closing.commit,
+                Some((sh, clip)),
+            )
         {
             out.push(SooprRenderElement::from(element));
         }
-        let inset = f64::from(height) / sy;
-        let surf_x = local_x - f64::from(closing.snapshot.win_geo_offset.x) * sx;
-        let surf_y =
-            local_y + f64::from(height) - f64::from(closing.snapshot.win_geo_offset.y) * sy;
-        let phys_geometry = Rectangle::<f64, Logical>::new(
-            (surf_x, surf_y).into(),
-            (
-                (f64::from(closing.snapshot.dst_logical.w) * sx).max(1.0),
-                (f64::from(closing.snapshot.dst_logical.h) * sy).max(1.0),
-            )
-                .into(),
-        )
-        .to_physical_precise_round::<_, i32>(ctx.scale);
-
-        let buf_log = closing.snapshot.texture.size().to_logical(
-            closing.snapshot.buffer_scale,
-            closing.snapshot.buffer_transform,
+        let tree_scale = frame.tree_scale;
+        let phys_geometry = Rectangle::new(
+            frame.surface,
+            closing
+                .snapshot
+                .dst_logical
+                .to_f64()
+                .to_physical_precise_round(tree_scale),
         );
-
-        let uniforms = compute_clipped_surface_uniforms(
-            (
-                closing.snapshot.geo_size_logical.0,
-                closing.snapshot.geo_size_logical.1 + inset,
-            ),
-            (f64::from(buf_log.w), f64::from(buf_log.h)),
-            closing.snapshot.src_logical,
-            (
-                f64::from(closing.snapshot.dst_logical.w),
-                f64::from(closing.snapshot.dst_logical.h),
-            ),
-            (
-                f64::from(closing.snapshot.win_geo_offset.x),
-                f64::from(closing.snapshot.win_geo_offset.y) - inset,
-            ),
-            (0.0, 0.0),
-            (sx, sy),
-            closing.snapshot.buffer_transform,
-            closing.snapshot.corner_radius_logical,
-            ctx.frac_scale,
-            attached.then(|| ctx.bar_attachment()),
-        );
-
         let snapshot = ClosingSnapshotElement {
             id: closing.id.clone(),
             commit: closing.commit,
@@ -3667,26 +3598,15 @@ fn push_closing_windows<R>(
             phys_geometry,
             alpha: eff_alpha,
             program: sh.clipped_surface.clone(),
-            uniforms,
+            clip,
         };
-        if !attached && height == 0 {
-            out.push(SooprRenderElement::from(snapshot));
-        } else if let Some(crop) =
-            CropRenderElement::from_element(snapshot, ctx.scale, frame.content)
-        {
+        if let Some(crop) = CropRenderElement::from_element(snapshot, ctx.scale, frame.content) {
             out.push(SooprRenderElement::from(crop));
         }
         if let Some(effects) = closing.effects.as_mut() {
             if let Some(fillets) = effects.fillets.as_mut() {
-                fillets.draw(
-                    renderer,
-                    glass_bounds(local, 0., ctx.scale).0,
-                    eff_alpha,
-                    ctx,
-                    out,
-                );
+                fillets.draw(renderer, frame.bounds, eff_alpha, ctx, out);
             }
-            let radius = closing.snapshot.corner_radius_logical * sx.min(sy);
             if ctx.blur_cfg.enabled && matches!(layer, ClosingLayer::Launcher(_)) {
                 push_full_box_blur(
                     effects.blur,
@@ -3699,7 +3619,7 @@ fn push_closing_windows<R>(
                     out,
                 );
             } else if ctx.blur_cfg.enabled && effects.blur != BlurMode::None {
-                let (bounds, radius_phys) = glass_bounds(local, radius, ctx.scale);
+                let (bounds, radius_phys) = (frame.bounds, clip.radius);
                 let mask = effects.mask.clone().map(|mut info| {
                     info.dst = phys_geometry;
                     (info, closing.commit)
@@ -3710,8 +3630,8 @@ fn push_closing_windows<R>(
                     push_blur_regions_for_rects(
                         regions,
                         &mut effects.blur_ids,
-                        (surf_x, surf_y).into(),
-                        (sx, sy),
+                        frame.surface.to_f64().to_logical(ctx.scale),
+                        (tree_scale.x / ctx.scale.x, tree_scale.y / ctx.scale.y),
                         bounds,
                         (height > 0).then_some(&frame),
                         radius_phys,
@@ -3738,8 +3658,8 @@ fn push_closing_windows<R>(
                 && let Some((shadow, focused)) = &mut effects.shadow
             {
                 let params = ShadowParams::compute(
-                    local,
-                    radius,
+                    corners.outer,
+                    corners.outer_radius,
                     &ctx.shadow_cfg,
                     ctx.sampled_theme.shadow_color,
                     *focused,
@@ -4537,6 +4457,99 @@ pub type OutputRenderRef<'a> = &'a OutputRuntime;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn concentric_frame_survives_fractional_resize_and_thick_borders() {
+        use super::{LogicalRect, frame_geometry};
+        for scale in [1., 1.2, 1.25, 1.5, 1.75, 2.] {
+            for factor in [0.16, 0.85, 1., 1.012] {
+                let rect = LogicalRect::new(-7.42, 14.37, 357. * factor, 28. + 151. * factor);
+                let frame = frame_geometry(rect, 28, (17, 23).into(), (357., 151.), scale.into());
+                assert_eq!(
+                    frame.header.loc.y + frame.header.size.h,
+                    frame.content.loc.y
+                );
+                assert_eq!(
+                    frame.surface
+                        + smithay::utils::Point::<i32, smithay::utils::Logical>::from((17, 23))
+                            .to_physical_precise_round(frame.tree_scale),
+                    frame.content.loc
+                );
+                for radius in [0., 1., 10., 24., 500.] {
+                    for border in [0., 2., 5.] {
+                        let corners = frame.corners(radius * factor, border, scale);
+                        let b = (border * scale).round();
+                        let r = f64::from(corners.clip.radius);
+                        assert_eq!(corners.clip.bounds, frame.bounds);
+                        assert!(r <= f64::from(frame.bounds.size.h.min(frame.bounds.size.w)) / 2.);
+                        assert!(
+                            (r - (radius * factor * scale - b)
+                                .clamp(0., f64::from(frame.bounds.size.h) / 2.))
+                            .abs()
+                                < 0.0001
+                        );
+                        if r > 0. {
+                            assert!(
+                                ((corners.outer.x + corners.outer_radius) * scale
+                                    - (f64::from(frame.bounds.loc.x) + r))
+                                    .abs()
+                                    < 0.0001
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radius_sweep_ignores_csd_insets_and_unacknowledged_client_sizes() {
+        let rect = super::LogicalRect::new(7.2, 4.8, 520., 360.);
+        for header in [0, 28] {
+            let scale = super::frame_scale(rect, (520., 360.), header);
+            for committed in [(729., 780.), (520., 360.), (410., 240.)] {
+                let frame =
+                    super::frame_geometry(rect, header, (26, 23).into(), committed, 1.25.into());
+                for r in 0..=24 {
+                    let radius = f64::from(r);
+                    let (_, logical, _) = super::window_radii(None, radius, scale, 1.25);
+                    let corners = frame.corners(logical, 2.4, 1.25);
+                    assert_eq!(corners.outer_radius, radius);
+                    assert_eq!(corners.clip.radius, (radius * 1.25 - 3.).max(0.) as f32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_subsurfaces_overlapping_a_frame_corner_need_rounding() {
+        use super::{LogicalRect, Rectangle, frame_geometry};
+        let rect = LogicalRect::new(14., 22., 400., 320.);
+        for header in [0, 28] {
+            let frame = frame_geometry(rect, header, (0, 0).into(), (400., 320.), 1.25.into());
+            let clip = frame.corners(24., 2.4, 1.25).clip;
+            let child = |x, y| {
+                Rectangle::new(
+                    frame.content.loc + super::Point::from((x, y)),
+                    (10, 10).into(),
+                )
+            };
+            let bottom = frame.content.size.h - 10;
+            assert_eq!(clip.touches_corner(child(0, 0)), header == 0);
+            assert_eq!(clip.touches_corner(child(490, 0)), header == 0);
+            assert!(!clip.touches_corner(child(100, 0)));
+            assert!(!clip.touches_corner(child(0, 60)));
+            assert!(!clip.touches_corner(child(90, 70)));
+            assert!(clip.touches_corner(child(490, bottom)));
+            assert!(clip.touches_corner(child(0, bottom)));
+            assert!(
+                !frame
+                    .corners(0., 2., 1.25)
+                    .clip
+                    .touches_corner(frame.content)
+            );
+        }
+    }
+
+    #[test]
     fn launcher_blur_is_edge_to_edge_at_fractional_scale() {
         use super::{LogicalRect, Scale, glass_bounds};
         let rect = LogicalRect::new(0., 0., 1280., 800.);
@@ -4575,7 +4588,13 @@ mod tests {
                 x: edge + 1000.,
                 ..target
             };
-            let frame = frame_geometry(local, 0, (16, 24).into(), (1., 1.), Scale::from(scale));
+            let frame = frame_geometry(
+                local,
+                0,
+                (16, 24).into(),
+                (local.width, local.height),
+                Scale::from(scale),
+            );
             let blur = glass_bounds(local, 0., Scale::from(scale)).0;
             let padded = Rectangle::new(frame.surface, (900, 1050).into());
             assert!(padded.loc.x < seam);

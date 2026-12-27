@@ -58,8 +58,13 @@ impl ShadowParams {
         let max_y = (sy + sh + pad).max(window_rect_local.y + window_rect_local.height + 2.0);
 
         let area = align_logical_area_4px(min_x, min_y, max_x, max_y);
-        let area_x = f64::from(area.loc.x);
-        let area_y = f64::from(area.loc.y);
+        let origin = area
+            .loc
+            .to_physical_precise_round::<_, i32>(output_scale)
+            .to_f64()
+            .to_logical(output_scale);
+        let area_x = origin.x;
+        let area_y = origin.y;
 
         let [sr, sg, sb, sa] = shadow_color_srgb;
         let base_op = if is_focused {

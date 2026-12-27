@@ -325,6 +325,8 @@ fn merge_preserved_user_sections(default_bytes: Vec<u8>, existing_path: &Path) -
         ("theme", "surface_style"),
         ("theme", "surface_opacity"),
         ("theme", "glass_opacity"),
+        ("theme", "wallpaper_colors"),
+        ("theme", "wallpaper_speed"),
         ("appearance", "bar_position"),
         ("animations", "duration_scale"),
         ("animations", "enabled"),

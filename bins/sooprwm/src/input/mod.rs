@@ -579,7 +579,9 @@ pub fn extract_vt_switch_target(
     if (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym_raw) {
         return i32::try_from(sym_raw - xkb::KEY_XF86Switch_VT_1 + 1).ok();
     }
-    if mods.ctrl && mods.alt && !mods.logo {
+    let mut mask = modifiers_to_mask(*mods);
+    mask.shift = false;
+    if mask == soopr_config::keybind::VT_MODS {
         if (xkb::KEY_F1..=xkb::KEY_F12).contains(&sym_raw) {
             return i32::try_from(sym_raw - xkb::KEY_F1 + 1).ok();
         }

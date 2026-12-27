@@ -154,6 +154,8 @@ accel_profile = "adaptive"
 # Native Perceptual Theming (`sooprtheme`)
 # ------------------------------------------------------------------------------
 [theme]
+wallpaper_speed = 1.0 # 0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 4.0 or 8.0
+wallpaper_colors = "static" # static, adaptive, live (experimental)
 preset = "dark" # Initial selection before the first saved theme
 presets = ["dark", "light", "catppuccin-mocha", "catppuccin-latte"]
 bar_polarity = "theme"

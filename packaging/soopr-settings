@@ -25,6 +25,7 @@ import soopr_network as network
 from soopr_wifi import BluetoothPanel, HotspotPanel, WifiPanel, ellipsized
 import soopr_swap as swap
 import soopr_ui as ui
+import soopr_shortcuts as shortcuts
 import soopr_sound as sound
 
 import cairo
@@ -105,6 +106,7 @@ CATEGORIES = (
     ("System & Updates", "updates"),
     ("Swap / Memory", "swap"),
     ("Sound", "sound"),
+    ("Keyboard Shortcuts", "keyboard"),
 )
 
 
@@ -205,7 +207,17 @@ def sound_icon(cr):
         cr.arc(x, y, 1.8, 0, 2 * pi)
 
 
-ICON_PATHS = {"sound": sound_icon, "swap": memory_icon, "appearance": appearance, "display": display, "workspaces": workspaces,
+def keyboard_icon(cr):
+    rounded_rect(cr, 1, 4, 16, 10, 2)
+    for y in (7, 9):
+        for x in (4, 7, 10, 13):
+            cr.move_to(x, y)
+            cr.line_to(x + .5, y)
+    cr.move_to(6, 11.5)
+    cr.line_to(12, 11.5)
+
+
+ICON_PATHS = {"keyboard": keyboard_icon, "sound": sound_icon, "swap": memory_icon, "appearance": appearance, "display": display, "workspaces": workspaces,
               "clock": clock, "connectivity": connectivity, "security": security,
               "updates": updates}
 
@@ -246,6 +258,7 @@ window.settings.maximized .panel, window.settings.fullscreen .panel { border-rad
 .settings .sidebar { background: @soopr_card_bg; border-right: 1px solid @soopr_panel_border;
     padding: 16px 10px; }
 .settings .page { padding: 18px 22px 24px; }
+.settings .keys { background: @soopr_card_bg; border-radius: 7px; padding: 5px 9px; font-weight: 600; }
 .settings .section { font-size: 13px; font-weight: 700; margin: 0 0 2px 4px; }
 .settings .card { border-radius: 14px; border: 1px solid @soopr_panel_border;
     background: @soopr_card_bg; padding: 2px 14px; }
@@ -1008,7 +1021,10 @@ class Settings(Gtk.ApplicationWindow):
         self.theme_jobs = 0
         self.clock_timer = None
         self.tick_clock = None
+        self.shortcut_watch = None
+        self.shortcut_refresh = None
         self.connect("notify::is-active", self.update_clock_timer)
+        self.connect("notify::is-active", lambda *_: self.is_active() and self.schedule_shortcuts())
         # Drain short IPC edits on close, without waiting for slow probes or theme sync.
         self.edits = Queue()
         self.actions = Queue()
@@ -1076,7 +1092,7 @@ class Settings(Gtk.ApplicationWindow):
         self.read_config()
         self.load_style()
         self.show_page({"workspaces": 2, "date-time": 3, "connectivity": 4, "security": 5, "swap": 7,
-                        "sound": 8, "equalizer": 8}.get(tab, 0))
+                        "sound": 8, "equalizer": 8, "shortcuts": 9}.get(tab, 0))
         for queue in (self.edits, self.actions, self.reads, self.updates):
             Thread(target=worker, args=(queue,), daemon=queue is not self.edits).start()
 
@@ -1116,6 +1132,7 @@ class Settings(Gtk.ApplicationWindow):
             return True
         self.update_panel.busy()
         self.closed = True
+        self.stop_shortcuts()
         if self.wireless:
             self.wireless.close()
         self.tick_clock = None
@@ -1156,6 +1173,8 @@ class Settings(Gtk.ApplicationWindow):
         changed = {f.get_basename() for f in (file, other) if f}
         if "gtk4.css" in changed:
             self.load_style()
+        if "state.json" in changed and self.index == 0 and hasattr(self, "wallpaper_speed"):
+            self.wallpaper_speed.refresh()
         if "state.json" in changed and not self.theme_jobs:
             self.read_config()
             self.sync_surface()
@@ -1296,7 +1315,91 @@ class Settings(Gtk.ApplicationWindow):
                 self.page_scroll(scale)
         self.page.append(self.equalizer)
 
+    def stop_shortcuts(self):
+        if self.shortcut_watch:
+            self.shortcut_watch.cancel()
+            self.shortcut_watch = None
+        if self.shortcut_refresh:
+            GLib.source_remove(self.shortcut_refresh)
+            self.shortcut_refresh = None
+
+    def schedule_shortcuts(self, *_):
+        if self.shortcut_watch and not self.closed:
+            if self.shortcut_refresh:
+                GLib.source_remove(self.shortcut_refresh)
+            self.shortcut_refresh = GLib.timeout_add(500, self.load_shortcuts)
+
+    def load_shortcuts(self):
+        self.shortcut_refresh = None
+        page = self.page
+
+        def read():
+            defaults = json.loads(run("sooprctl", "--json", "shortcuts", "--defaults"))
+            try:
+                active = json.loads(run("sooprctl", "--json", "shortcuts", timeout=2))
+                status = "Active compositor bindings"
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                active = json.loads(run("sooprctl", "--json", "shortcuts", "--configured"))
+                status = "Compositor unavailable · showing saved configuration"
+            return status, sorted(shortcuts.rows(active, defaults))
+
+        def loaded(result):
+            if self.page is page and self.shortcut_data != result:
+                self.shortcut_data = result
+                self.filter_shortcuts()
+
+        self.submit(read, loaded, queue=self.reads)
+        return False
+
+    def filter_shortcuts(self, *_):
+        if self.shortcut_data is None:
+            return
+        status, items = self.shortcut_data
+        self.shortcut_status.set_text(status)
+        while child := self.shortcut_list.get_first_child():
+            self.shortcut_list.remove(child)
+        query = self.shortcut_search.get_text()
+        previous = None
+        for row in items:
+            if not shortcuts.matches(query, row):
+                continue
+            group, title, chord, detail = row
+            if previous != group:
+                self.shortcut_list.append(label(group, "section", wrap=True))
+                self.card = column(css_classes=["card"])
+                self.shortcut_list.append(self.card)
+                previous = group
+            keys = label(chord, "keys", wrap=True, max_width_chars=26,
+                         valign=Gtk.Align.CENTER, selectable=True)
+            self.row(title, keys, detail)
+            desc = self.card.get_last_child().get_first_child()
+            for text in (desc.get_first_child(), desc.get_last_child()):
+                text.set_wrap(True)
+                text.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                text.set_max_width_chars(42)
+        if previous is None:
+            self.shortcut_list.append(label("No matching shortcuts", "detail"))
+
+    def keyboard_shortcuts(self):
+        self.shortcut_data = None
+        self.shortcut_search = Gtk.SearchEntry(placeholder_text="Search actions or keys, e.g. Shift+Print",
+                                               hexpand=True)
+        self.shortcut_search.connect("search-changed", self.filter_shortcuts)
+        line = Gtk.Box(spacing=8)
+        line.append(self.shortcut_search)
+        line.append(button("Refresh", self.load_shortcuts))
+        self.page.append(line)
+        self.shortcut_status = label("Reading shortcuts…", "detail", wrap=True)
+        self.page.append(self.shortcut_status)
+        self.shortcut_list = column(10)
+        self.page.append(self.shortcut_list)
+        self.shortcut_watch = Gio.File.new_for_path(str(CONFIG.parent)).monitor_directory(
+            Gio.FileMonitorFlags.NONE, None)
+        self.shortcut_watch.connect("changed", self.schedule_shortcuts)
+        self.load_shortcuts()
+
     def show_page(self, index):
+        self.stop_shortcuts()
         if self.wireless:
             self.wireless.close()
             self.wireless = None
@@ -1316,7 +1419,7 @@ class Settings(Gtk.ApplicationWindow):
         self.scroll.get_vadjustment().set_value(0)
         self.tick_clock = None
         (self.appearance, self.display, self.workspaces, self.date_time, self.connectivity,
-         self.security, self.system, self.swap_page, self.sound_page)[index]()
+         self.security, self.system, self.swap_page, self.sound_page, self.keyboard_shortcuts)[index]()
         self.update_clock_timer()
 
     def group(self, title):
@@ -1354,7 +1457,7 @@ class Settings(Gtk.ApplicationWindow):
         # Keep a pending edit visible across page changes. Only its latest
         # generation may publish a result or roll back a control.
         coalesce = (key.startswith(("input.accel_speed", "input.scroll_factor"))
-                    or key == "animations.duration_scale")
+                    or key in ("animations.duration_scale", "theme.wallpaper_speed"))
         token = object()
         if coalesce:
             self.latest_edits[key] = (token, value)
@@ -1362,7 +1465,7 @@ class Settings(Gtk.ApplicationWindow):
         def stale():
             return coalesce and self.latest_edits.get(key, (None,))[0] is not token
 
-        theme_edit = key.startswith("theme.")
+        theme_edit = key.startswith("theme.") and key != "theme.wallpaper_speed"
         if theme_edit:
             self.theme_jobs += 1
         if key == "theme.glass_opacity":
@@ -1554,6 +1657,15 @@ class Settings(Gtk.ApplicationWindow):
 
         opacity_box.prepend(button("Auto", reset_opacity))
         self.row("Wallpaper", button("Choose Wallpaper...", self.choose_wallpaper))
+        self.wallpaper_speed = ui.WallpaperSpeed(THEME / "state.json",
+            lambda speed: self.change("theme.wallpaper_speed", speed), "Wallpaper Playback Speed")
+        self.wallpaper_speed.add_css_class("row")
+        self.card.append(self.wallpaper_speed)
+        self.row("Wallpaper colors", self.choices(
+            {"static": "Static", "adaptive": "Adaptive", "live": "Live"},
+            self.value("theme.wallpaper_colors", "static"),
+            lambda value: self.change("theme.wallpaper_colors", value)),
+            "Adaptive samples every two seconds. Live is experimental. Both update compositor accents only.")
         self.group("Panel")
         self.row("Panel Position", self.choices(
             {"top": "Top", "left": "Left"}, self.value("appearance.bar_position", "top"),
@@ -2398,7 +2510,7 @@ def test_workspace_page():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tab", "--page", choices=["date-time", "workspaces", "connectivity",
-                                                    "security", "swap", "sound", "equalizer"])
+                                                    "security", "swap", "sound", "equalizer", "shortcuts"])
     args = parser.parse_args()
     GLib.set_prgname(APP_ID)
     try:

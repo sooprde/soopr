@@ -21,7 +21,6 @@ pub fn rule_mode(rules: &[PlacementRule], app_id: &str, title: &str) -> Option<M
             // Also cover user configs created before the decoration field existed.
             "soopr-files" | "org.soopr.files" => Some(Mode::ServerSide),
             "soopr-settings" | "soopy" | "soopr-monitor" | "soopr-sysmon" => Some(Mode::ClientSide),
-            _ if firefox(app_id) => Some(Mode::ClientSide),
             _ => None,
         })
 }
@@ -195,6 +194,18 @@ mod tests {
         assert_eq!(Decoration::Absent.preference(rule), None);
         assert_eq!(Decoration::Absent.frame_mode("soopr-files", rule), C);
         Ok(())
+    }
+
+    #[test]
+    fn firefox_fallback_does_not_override_negotiated_ssd() {
+        let app = "org.mozilla.firefox";
+        let rule = rule_mode(&[], app, "");
+        assert_eq!(rule, None);
+        assert_eq!(Decoration::Absent.frame_mode(app, rule), Mode::ClientSide);
+        for mode in [Mode::ClientSide, Mode::ServerSide] {
+            assert_eq!(Decoration::Requested(mode).preference(rule), Some(mode));
+            assert_eq!(Decoration::Legacy(mode).frame_mode(app, rule), mode);
+        }
     }
 
     #[test]

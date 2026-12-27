@@ -215,4 +215,5 @@ pub enum Response {
     Minimized(Vec<MinimizedWindow>),
     ActiveWindow(Option<WindowInfo>),
     Layers(Vec<LayerInfo>),
+    Shortcuts(serde_json::Value),
 }

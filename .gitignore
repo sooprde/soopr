@@ -1,0 +1,27 @@
+# Build artifacts
+/target/
+
+# Backup & editor temporary files
+**/*.rs.bk
+*.swp
+*.swo
+*.swn
+*~
+.#*
+\#*#
+*.tmp
+*.bak
+*.orig
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Profiling & coverage artifacts
+*.profraw
+*.profdata
+perf.data*
+flamegraph.svg
+tracy.capture

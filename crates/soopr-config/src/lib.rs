@@ -23,9 +23,9 @@ pub use schema::{
     DecorationConfig, DwindleConfig, FollowMouseMode, GeneralConfig, InputConfig,
     LayerRuleConfigEntry, MAX_INCLUDE_DEPTH, MAX_MATCH_SUBJECT_BYTES, MAX_MATCH_TITLE_BYTES,
     MAX_OUTPUT_SCALE, MAX_WINDOW_RULES, OutputConfigEntry, OutputModeSelector, OutputTransformSpec,
-    ShadowConfig, SooprConfig, ThemeConfig, ValidatedConfig, VrrPolicy, WindowRuleConfigEntry,
-    default_config_path, load_and_validate_config, parse_and_validate_str, truncate_match_subject,
-    truncate_match_title, truncate_subject_to,
+    ShadowConfig, SooprConfig, ThemeConfig, ValidatedConfig, VrrPolicy, WallpaperColors,
+    WindowRuleConfigEntry, default_config_path, load_and_validate_config, parse_and_validate_str,
+    truncate_match_subject, truncate_match_title, truncate_subject_to,
 };
 pub use watcher::{ConfigWatchEvent, ConfigWatcher, WATCHER_DEBOUNCE_DURATION};
 

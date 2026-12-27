@@ -529,10 +529,22 @@ pub struct ClockConfig {
     pub show_seconds: bool,
 }
 
+/// Sampling policy for moving wallpapers. Static media never needs a frame loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperColors {
+    #[default]
+    Static,
+    Adaptive,
+    Live,
+}
+
 /// Curated theme cycle list & adaptive top-bar polarity configuration (`[theme]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
+    pub wallpaper_colors: WallpaperColors,
+    pub wallpaper_speed: f64,
     /// Initial selection when the theme engine has no saved state.
     #[serde(deserialize_with = "deserialize_preset")]
     pub preset: String,
@@ -610,6 +622,8 @@ impl Default for ThemeConfig {
             bar_polarity: BarPolarityPolicy::Theme,
             surface_style: String::from("glass"),
             glass_opacity: None,
+            wallpaper_colors: WallpaperColors::Static,
+            wallpaper_speed: 1.,
             cursor_size: Some(DEFAULT_CURSOR_SIZE),
         }
     }
@@ -1839,6 +1853,12 @@ fn validate_soopr_config(
         .first()
         .cloned()
         .unwrap_or_else(|| PathBuf::from("soopr.toml"));
+    if ![0.1, 0.25, 0.5, 1., 1.5, 2., 4., 8.].contains(&cfg.theme.wallpaper_speed) {
+        return Err(ConfigError::TomlSchema {
+            path: diag_path,
+            message: "theme.wallpaper_speed must be 0.1, 0.25, 0.5, 1, 1.5, 2, 4 or 8".into(),
+        });
+    }
     if ![0.25, 0.5, 1., 1.5, 2., 4., 8.].contains(&cfg.animations.duration_scale) {
         return Err(ConfigError::TomlSchema {
             path: diag_path,

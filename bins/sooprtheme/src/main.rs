@@ -1,6 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+mod media;
+mod playback;
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
@@ -33,10 +35,9 @@ use soopr_theme::{
     ThemeDaemonRequest, ThemeError, apca_contrast_lc, atomic_write_file,
     default_daemon_socket_path, default_palette_cache_dir, default_preset_search_dirs,
     default_template_search_dirs, default_theme_output_dir, default_user_config_root,
-    default_wallpaper_search_dirs, discover_bundled_wallpapers, extract_palette_cached,
-    extract_palette_uncached, orchestrate_live_sync, resolve_default_bundled_wallpaper,
-    resolve_wallpaper_reference, sample_wallpaper_bar_alpha_for, template::render_panel_templates,
-    wcag_contrast_ratio,
+    default_wallpaper_search_dirs, discover_bundled_wallpapers, orchestrate_live_sync,
+    resolve_default_bundled_wallpaper, resolve_wallpaper_reference, sample_wallpaper_bar_alpha_for,
+    template::render_panel_templates, wcag_contrast_ratio,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -72,7 +73,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the low-RAM single-threaded `sooprtheme` control & hot-reload daemon.
+    /// Run the session theme daemon and manage active wallpaper playback.
     Daemon(DaemonArgs),
     /// Apply a curated preset or extract a dynamic perceptual theme from a wallpaper.
     #[command(visible_alias = "apply")]
@@ -91,6 +92,8 @@ enum Commands {
     Presets,
     /// List discovered bundled and user wallpapers (`assets/wallpaper/`, `/usr/local/share/soopr/wallpapers/`, `~/.config/soopr/wallpapers/`).
     Wallpapers,
+    /// Validate media and emit a single PNG preview on stdout.
+    Thumbnail { path: PathBuf },
     /// Change the wallpaper and refresh the active theme, or restore both at login.
     Wallpaper { path: Option<PathBuf> },
     /// Cycle to the next curated theme preset or bundled wallpaper (`--wallpaper`) and synchronize all active desktop clients.
@@ -125,7 +128,7 @@ struct SetArgs {
     /// Preset name (`dark`, `light`, `catppuccin-mocha`, `catppuccin-latte`), `wallpaper`, or an image path.
     preset: String,
 
-    /// Path to wallpaper image for dynamic Oklab extraction or `awww` transition.
+    /// Local wallpaper image, animation or video.
     #[arg(long = "wallpaper", short = 'w')]
     wallpaper: Option<PathBuf>,
 
@@ -152,7 +155,7 @@ struct SetArgs {
 
 #[derive(Debug, Args)]
 struct ExtractArgs {
-    /// Path to wallpaper image (`PNG`, `JPEG`, or `WebP`).
+    /// Local wallpaper media. Moving sources use representative opening frames.
     wallpaper: PathBuf,
 
     /// Polarity policy (`auto`, `dark`, or `light`).
@@ -197,6 +200,10 @@ struct CycleArgs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct PersistedThemeState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poster: Option<PathBuf>,
+    moving: bool,
+    wallpaper_speed: f64,
     preset: String,
     wallpaper: Option<PathBuf>,
     mode: PolarityPolicy,
@@ -206,6 +213,9 @@ struct PersistedThemeState {
 impl Default for PersistedThemeState {
     fn default() -> Self {
         Self {
+            poster: None,
+            moving: false,
+            wallpaper_speed: 1.,
             preset: String::from("dark"),
             wallpaper: None,
             mode: PolarityPolicy::Auto,
@@ -248,8 +258,8 @@ const fn resolve_effective_bar_polarity(
     configured_bp
 }
 
-#[derive(Debug, Clone)]
 struct EnginePaths {
+    playback: Option<std::cell::RefCell<Option<playback::Player>>>,
     palette_cache_dir: PathBuf,
     output_dir: PathBuf,
     preset_dirs: Vec<PathBuf>,
@@ -260,6 +270,7 @@ struct EnginePaths {
 impl EnginePaths {
     fn from_defaults() -> Self {
         Self {
+            playback: None,
             palette_cache_dir: default_palette_cache_dir(),
             output_dir: default_theme_output_dir(),
             preset_dirs: default_preset_search_dirs(),
@@ -296,7 +307,7 @@ fn normalize_set_target(
         }
     };
     if let Some(wall) = explicit_wallpaper {
-        let resolved = if wall.is_file() {
+        let resolved = if wall.is_absolute() || wall.components().count() > 1 || wall.is_file() {
             wall
         } else {
             resolve_wallpaper_reference(&wall, &wall_dirs).unwrap_or(wall)
@@ -358,69 +369,124 @@ fn execute_theme_application(
     let configured_bar_polarity = bar_policy(theme.bar_polarity);
 
     let adaptive = SemanticPalette::adaptive_policy(preset);
-    let (mut palette, cache_hit, effective_wallpaper) = if let Some(policy) = adaptive {
-        let image = wallpaper
-            .map(Path::to_owned)
-            .or_else(|| read_state(&paths.state_file_path()).and_then(|st| st.wallpaper))
-            .or_else(resolve_default_bundled_wallpaper);
-        let mut pal = SemanticPalette::adaptive(image.as_deref(), policy);
-        pal.set_bar_polarity(
-            explicit_bar_polarity.unwrap_or(configured_bar_polarity),
-            Some(pal.top_luminance_y),
-        );
-        let valid_image = image.filter(|_| !pal.wallpapers.is_empty());
-        (pal, false, valid_image)
-    } else if preset.eq_ignore_ascii_case("wallpaper") || preset.eq_ignore_ascii_case("auto") {
-        let bundled_fallback;
-        let wall = if let Some(explicit) = wallpaper {
-            explicit
-        } else if let Some(default_wall) = resolve_default_bundled_wallpaper() {
-            bundled_fallback = canonicalize_if_exists(&default_wall);
-            &bundled_fallback
-        } else {
-            return Err(ThemeError::Io(String::from(
-                "dynamic `wallpaper` mode requires `--wallpaper <image_path>` or bundled wallpapers",
-            )));
-        };
-        let (mut pal, hit) = extract_palette_cached(wall, mode, &paths.palette_cache_dir)?;
-        let bp = explicit_bar_polarity.unwrap_or(configured_bar_polarity);
-        pal.set_bar_polarity(bp, Some(pal.top_luminance_y));
-        (pal, hit, Some(wall.to_path_buf()))
+    let extract = matches!(preset, "wallpaper" | "auto");
+    let mut fixed = if adaptive.is_none() && !extract {
+        Some(SemanticPalette::load_preset(
+            preset,
+            &paths.preset_dirs,
+            mode,
+        )?)
     } else {
-        let mut pal = SemanticPalette::load_preset(preset, &paths.preset_dirs, mode)?;
+        None
+    };
+    let effective_wallpaper = wallpaper
+        .map(Path::to_owned)
+        .or_else(|| {
+            fixed
+                .as_ref()?
+                .wallpapers
+                .first()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| {
+            read_state(&paths.state_file_path())?
+                .wallpaper
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| {
+            (adaptive.is_some() || extract)
+                .then(resolve_default_bundled_wallpaper)
+                .flatten()
+        });
+    let media = effective_wallpaper
+        .as_deref()
+        .map(|path| media::prepare(path, &paths.palette_cache_dir))
+        .transpose()?;
+    let poster = media.as_ref().map(|m| m.poster.as_path());
+    let (mut palette, cache_hit) = if let Some(policy) = adaptive {
+        let pal = media.as_ref().map_or_else(
+            || SemanticPalette::adaptive(None, policy),
+            |m| SemanticPalette::adaptive_sample(&m.sample, policy),
+        );
+        (pal, false)
+    } else if let Some(mut pal) = fixed.take() {
         let bp = resolve_effective_bar_polarity(
             explicit_bar_polarity,
             pal.bar_polarity,
             configured_bar_polarity,
         );
         pal.bar_polarity = bp;
-        // A plain preset change keeps the visible image when the preset has no binding.
-        let bound_wall = wallpaper
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                pal.wallpapers
-                    .first()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_file())
-            })
-            .or_else(|| {
-                read_state(&paths.state_file_path())
-                    .and_then(|st| st.wallpaper)
-                    .filter(|p| p.is_file())
-            });
-        let sampled_top_y = if let Some(wall) = bound_wall.as_deref() {
-            let (top_y, _) = sample_wallpaper_bar_alpha_for(
-                wall,
-                pal.effective_bar_polarity(),
-                pal.effective_bar_bg_rgb(),
-            )?;
-            pal.wallpapers = vec![wall.to_string_lossy().into_owned()];
-            Some(top_y)
+        let top = if let Some(m) = &media
+            && m.motion.is_some()
+        {
+            Some(soopr_theme::sample_top_strip_luminance(&m.sample))
+        } else {
+            poster
+                .map(|p| {
+                    sample_wallpaper_bar_alpha_for(
+                        p,
+                        pal.effective_bar_polarity(),
+                        pal.effective_bar_bg_rgb(),
+                    )
+                })
+                .transpose()?
+                .map(|v| v.0)
+        };
+        pal.set_bar_polarity(bp, top);
+        (pal, true)
+    } else {
+        media
+            .as_ref()
+            .ok_or_else(|| media::error("No wallpaper"))?
+            .extract(mode, &paths.palette_cache_dir, false)?
+    };
+    if adaptive.is_some() || extract {
+        palette.set_bar_polarity(
+            explicit_bar_polarity.unwrap_or(configured_bar_polarity),
+            Some(palette.top_luminance_y),
+        );
+    }
+    if let Some(path) = &effective_wallpaper {
+        palette.wallpapers = vec![path.to_string_lossy().into_owned()];
+    }
+    // Stage a new client before releasing the old one. The poster also gives
+    // the desktop a valid background if the decoder fails later in the stream.
+    let wallpaper_applied = if sync == SyncMode::Apply
+        && let (Some(path), Some(m)) = (&effective_wallpaper, &media)
+    {
+        let next = if let Some(motion) = m.motion {
+            let owner = paths.playback.as_ref().ok_or_else(|| {
+                media::error("Moving wallpapers require the sooprtheme session daemon")
+            })?;
+            if owner
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.path == *path && p.active())
+            {
+                None
+            } else {
+                Some(playback::Player::start(
+                    path,
+                    motion,
+                    m.size,
+                    theme.wallpaper_speed,
+                )?)
+            }
         } else {
             None
         };
-        pal.set_bar_polarity(bp, sampled_top_y);
-        (pal, true, bound_wall)
+        if !soopr_theme::sync_wallpaper_awww(&m.poster) {
+            return Err(media::error("Wallpaper daemon did not confirm the image"));
+        }
+        if (m.motion.is_none() || next.is_some())
+            && let Some(owner) = &paths.playback
+        {
+            owner.replace(next);
+        }
+        Some(true)
+    } else {
+        None
     };
 
     palette.set_surface_style(&theme.surface_style, theme.glass_opacity);
@@ -430,7 +496,7 @@ fn execute_theme_application(
     let left = config.appearance.bar_position == soopr_config::BarPosition::Left;
     let rendered = render_panel_templates(
         &palette,
-        effective_wallpaper.as_deref(),
+        poster,
         &paths.template_dirs,
         &paths.output_dir,
         left,
@@ -446,42 +512,36 @@ fn execute_theme_application(
         soopr_theme::sync::sync_gtk3_files(&root, &paths.output_dir, &palette)?;
     }
 
-    // Palette cache hits only save extraction work. Every live Set must reach img.
-    let (compositor_updated, qt_updated, wallpaper_applied) = if sync != SyncMode::CacheOnly {
-        let image = effective_wallpaper
-            .as_deref()
-            .filter(|_| sync == SyncMode::Apply);
-        let report = orchestrate_live_sync(&palette, image, paths.compositor_socket.as_deref());
-        (
-            report.compositor_updated,
-            report.qt_updated,
-            image.map(|_| report.wallpaper_applied),
-        )
+    let (compositor_updated, qt_updated) = if sync != SyncMode::CacheOnly {
+        let report = orchestrate_live_sync(&palette, None, paths.compositor_socket.as_deref());
+        if let Some(owner) = &paths.playback
+            && let Some(player) = owner.borrow().as_ref()
+        {
+            player.set_speed(theme.wallpaper_speed);
+            player.configure(theme.wallpaper_colors, palette.to_gpu_uniforms().is_dark);
+        }
+        (report.compositor_updated, report.qt_updated)
     } else {
-        (false, false, None)
+        (false, false)
     };
 
-    // A failed daemon transition must not mark the requested image as active.
     let persisted = PersistedThemeState {
+        poster: poster.map(Path::to_owned),
+        moving: media.as_ref().is_some_and(|m| m.motion.is_some()),
+        wallpaper_speed: theme.wallpaper_speed,
         preset: if adaptive.is_some() {
             palette.name.clone()
         } else {
             preset.to_owned()
         },
-        wallpaper: if wallpaper_applied == Some(false) {
-            read_state(&paths.state_file_path()).and_then(|st| st.wallpaper)
-        } else {
-            effective_wallpaper
-        },
+        wallpaper: effective_wallpaper,
         mode: match preset {
             "catppuccin-mocha" | "catppuccin-latte" => PolarityPolicy::Auto,
             _ => adaptive.unwrap_or(mode),
         },
         bar_polarity: explicit_bar_polarity,
     };
-    let state_bytes =
-        serde_json::to_vec_pretty(&persisted).map_err(|err| ThemeError::Io(err.to_string()))?;
-    atomic_write_file(&paths.state_file_path(), &state_bytes)?;
+    persist_state(paths, &persisted)?;
 
     let elapsed_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
     let summary = ThemeApplySummary {
@@ -579,6 +639,11 @@ fn install_signal_wakeup(write_fd: i32) {
     }
 }
 
+fn persist_state(paths: &EnginePaths, state: &PersistedThemeState) -> Result<(), ThemeError> {
+    let bytes = serde_json::to_vec_pretty(state).map_err(|err| ThemeError::Io(err.to_string()))?;
+    atomic_write_file(&paths.state_file_path(), &bytes)
+}
+
 fn read_state(path: &Path) -> Option<PersistedThemeState> {
     let mut state: PersistedThemeState = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     if let Some(policy) = SemanticPalette::adaptive_policy(&state.preset) {
@@ -622,6 +687,7 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
     // Touch validated user compositor config path for diagnostic correlation if present.
     let wm_cfg_path = soopr_config::default_config_path();
     let mut paths = EnginePaths::from_defaults();
+    paths.playback = Some(std::cell::RefCell::default());
     if let Some(cache_dir) = args.palette_cache_dir {
         paths.palette_cache_dir = cache_dir;
     }
@@ -642,18 +708,29 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
     let watch_tx_arc = Arc::new(watch_tx);
     let watch_tx_cb = Arc::clone(&watch_tx_arc);
 
+    let mut previous_config = soopr_config::load_and_validate_config(&wm_cfg_path)
+        .ok()
+        .map(|v| v.config);
+    let assets_changed = Arc::new(AtomicBool::new(false));
+    let assets = assets_changed.clone();
+    let config_path = wm_cfg_path.clone();
     let mut debouncer_opt = new_debouncer(
         Duration::from_millis(200),
         None,
         move |res: DebounceEventResult| {
             if let Ok(events) = res {
-                let relevant = events.iter().any(|ev| {
-                    ev.paths.iter().any(|p| {
-                        p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| ext == "toml" || ext == "j2")
-                    })
-                });
+                let mut relevant = false;
+                for path in events.iter().flat_map(|ev| &ev.paths) {
+                    if path
+                        .extension()
+                        .is_some_and(|ext| ext == "toml" || ext == "j2")
+                    {
+                        relevant = true;
+                        if path != &config_path {
+                            assets.store(true, Ordering::Release);
+                        }
+                    }
+                }
                 if relevant {
                     let _ = rustix::io::write(&*watch_tx_cb, &[1_u8]);
                 }
@@ -691,13 +768,21 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                "initial persisted theme failed; falling back to built-in `dark`"
+                "initial theme failed; trying a safe wallpaper"
             );
-            active_state = PersistedThemeState::default();
+            if matches!(
+                err,
+                ThemeError::UnknownPreset(_) | ThemeError::PresetParse(_)
+            ) {
+                active_state = PersistedThemeState::default();
+            }
+            active_state.wallpaper = Some(
+                restore_path(&active_state, &paths.palette_cache_dir).map_err(|e| e.to_string())?,
+            );
             let (_, summary) = execute_theme_application(
                 &paths,
                 &active_state.preset,
-                None,
+                active_state.wallpaper.as_deref(),
                 active_state.mode,
                 active_state.bar_polarity,
                 initial_sync,
@@ -712,7 +797,7 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         wm_config = %wm_cfg_path.display(),
         theme = %last_summary.theme_name,
         polarity = ?last_summary.polarity,
-        "sooprtheme daemon ready (single-threaded poll loop)"
+        "sooprtheme daemon ready"
     );
 
     let mut keep_running = true;
@@ -741,24 +826,53 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         let watch_ready = poll_fds.get(2).is_some_and(|pfd| !pfd.revents().is_empty());
         if watch_ready {
             drain_nonblocking_pipe(&watch_rx);
-            match execute_theme_application(
-                &paths,
-                &active_state.preset,
-                active_state.wallpaper.as_deref(),
-                active_state.mode,
-                active_state.bar_polarity,
-                SyncMode::Refresh,
-            ) {
-                Ok((_, summary)) => {
-                    tracing::info!(
-                        theme = %summary.theme_name,
-                        elapsed_us = summary.elapsed_us,
-                        "reloaded active theme after config/template file change"
-                    );
-                    last_summary = summary;
+            // A speed edit only changes the media clock. Keep the decoder,
+            // palette, CSS and external applications completely undisturbed.
+            let assets = assets_changed.swap(false, Ordering::AcqRel);
+            let mut speed_only = false;
+            if let Ok(validated) = soopr_config::load_and_validate_config(&wm_cfg_path) {
+                let current = validated.config;
+                let speed = current.theme.wallpaper_speed;
+                if let Some(mut old) = previous_config.replace(current.clone()) {
+                    Arc::make_mut(&mut old).theme.wallpaper_speed = speed;
+                    speed_only = !assets && old == current;
                 }
-                Err(err) => {
-                    tracing::warn!(error = %err, "hot-reload failed; retaining previous theme");
+                if speed_only {
+                    if let Some(owner) = &paths.playback
+                        && let Some(player) = owner.borrow().as_ref()
+                    {
+                        player.set_speed(speed);
+                    }
+                    if let Some(mut state) = read_state(&paths.state_file_path())
+                        && state.wallpaper_speed != speed
+                    {
+                        state.wallpaper_speed = speed;
+                        if let Err(e) = persist_state(&paths, &state) {
+                            tracing::warn!(%e, "Could not publish wallpaper speed");
+                        }
+                    }
+                }
+            }
+            if !speed_only {
+                match execute_theme_application(
+                    &paths,
+                    &active_state.preset,
+                    active_state.wallpaper.as_deref(),
+                    active_state.mode,
+                    active_state.bar_polarity,
+                    SyncMode::Refresh,
+                ) {
+                    Ok((_, summary)) => {
+                        tracing::info!(
+                            theme = %summary.theme_name,
+                            elapsed_us = summary.elapsed_us,
+                            "reloaded active theme after config/template file change"
+                        );
+                        last_summary = summary;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "hot-reload failed; retaining previous theme");
+                    }
                 }
             }
         }
@@ -989,13 +1103,13 @@ fn run_extract(args: ExtractArgs, as_json: bool) -> Result<(), String> {
     let wall_path = resolve_wallpaper_reference(&args.wallpaper, &default_wallpaper_search_dirs())
         .unwrap_or_else(|| args.wallpaper.clone());
 
-    let (mut palette, cache_hit) = if args.no_cache {
-        let pal = extract_palette_uncached(&wall_path, policy).map_err(|e| e.to_string())?;
-        (pal, false)
-    } else {
-        extract_palette_cached(&wall_path, policy, &default_palette_cache_dir())
-            .map_err(|e| e.to_string())?
-    };
+    let original = wall_path;
+    let cache = default_palette_cache_dir();
+    let media = media::prepare(&original, &cache).map_err(|e| e.to_string())?;
+    let (mut palette, cache_hit) = media
+        .extract(policy, &cache, args.no_cache)
+        .map_err(|e| e.to_string())?;
+    palette.wallpapers = vec![original.to_string_lossy().into_owned()];
     palette.set_bar_polarity(effective_bar_pol, Some(palette.top_luminance_y));
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1012,7 +1126,7 @@ fn run_extract(args: ExtractArgs, as_json: bool) -> Result<(), String> {
 
     write_stdout_line(&format!(
         "Wallpaper : {}\nPolarity  : {:?} (bar_polarity = `{}`, mean linear Y = {:.4}, top P90 Y = {:.4}, bar_bg_alpha = {:.3}, cache_hit = {}, {:.2} ms)\nContrast  : fg_primary/bg_base WCAG = {:.2}:1, APCA Lc = {:+.1} | accent/surface0 WCAG = {:.2}:1, APCA Lc = {:+.1}\n",
-        wall_path.display(),
+        original.display(),
         palette.polarity,
         palette.bar_polarity.as_str(),
         palette.mean_luminance_y,
@@ -1174,12 +1288,42 @@ fn wallpaper_selection(state: PersistedThemeState, path: PathBuf) -> SetArgs {
     }
 }
 
+fn restore_path(state: &PersistedThemeState, cache: &Path) -> Result<PathBuf, ThemeError> {
+    if let Some(file) = state.wallpaper.as_ref()
+        && media::valid(file)
+    {
+        return Ok(file.clone());
+    }
+    for path in discover_bundled_wallpapers() {
+        if Some(&path) != state.wallpaper.as_ref() && media::valid(&path) {
+            return Ok(path);
+        }
+    }
+    neutral_wallpaper(state, cache)
+}
+
+fn neutral_wallpaper(state: &PersistedThemeState, cache: &Path) -> Result<PathBuf, ThemeError> {
+    let level = if matches!(state.preset.as_str(), "light" | "catppuccin-latte") {
+        255_u8
+    } else {
+        0
+    };
+    let path = cache.join(format!("neutral-{level}.png"));
+    let mut bytes = io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(8, 8, image::Rgb([level; 3]))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .map_err(media::error)?;
+    atomic_write_file(&path, bytes.get_ref())?;
+    Ok(path)
+}
+
 fn run_wallpaper(path: Option<PathBuf>, as_json: bool) -> Result<(), String> {
     let state = load_persisted_state(&EnginePaths::from_defaults().state_file_path());
-    let image = path
-        .or_else(|| state.wallpaper.clone().filter(|p| p.is_file()))
-        .or_else(resolve_default_bundled_wallpaper)
-        .ok_or_else(|| String::from("no wallpaper available"))?;
+    let image = if let Some(file) = path {
+        file.canonicalize().map_err(|e| e.to_string())?
+    } else {
+        restore_path(&state, &default_palette_cache_dir()).map_err(|e| e.to_string())?
+    };
     run_set(wallpaper_selection(state, image), as_json)
 }
 
@@ -1214,10 +1358,18 @@ fn run_cycle(args: CycleArgs, as_json: bool) -> Result<(), String> {
             None => 0,
         };
 
-        let next_wallpaper = wallpapers
-            .get(next_idx)
+        let next_wallpaper = (0..wallpapers.len())
+            .filter_map(|offset| {
+                let step = if args.prev {
+                    wallpapers.len() - offset
+                } else {
+                    offset
+                };
+                wallpapers.get((next_idx + step) % wallpapers.len())
+            })
+            .find(|file| media::valid(file))
             .cloned()
-            .ok_or_else(|| String::from("failed to select next wallpaper"))?;
+            .ok_or_else(|| String::from("no decodable wallpaper available"))?;
 
         let mut selection = wallpaper_selection(persisted, next_wallpaper);
         selection.no_sync = args.no_sync;
@@ -1271,6 +1423,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Some(Commands::Presets) => run_presets(cli.json),
         Some(Commands::Wallpaper { path }) => run_wallpaper(path, cli.json),
         Some(Commands::Wallpapers) => run_wallpapers(cli.json),
+        Some(Commands::Thumbnail { path }) => media::thumbnail(&path).map_err(|e| e.to_string()),
         Some(Commands::Cycle(args)) => run_cycle(args, cli.json),
         None => run_status(
             StatusArgs {
@@ -1315,7 +1468,7 @@ mod tests {
         select_next_cycle_preset, send_daemon_request,
     };
 
-    fn unique_temp_dir(tag: &str) -> PathBuf {
+    pub(super) fn unique_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1326,6 +1479,123 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn moving_wallpaper_uses_opening_colors_across_theme_outputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = unique_temp_dir("motion-palette");
+        let paths = super::EnginePaths {
+            output_dir: root.join("theme"),
+            palette_cache_dir: root.join("cache"),
+            ..super::EnginePaths::from_defaults()
+        };
+        let path = root.join("intro.gif");
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(fs::File::create(&path)?);
+            for rgb in [
+                [0, 0, 0],
+                [0, 0, 12],
+                [0, 0, 220],
+                [20, 40, 245],
+                [230, 0, 0],
+            ] {
+                let [r, g, b] = rgb;
+                encoder.encode_frame(image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(16, 16, image::Rgba([r, g, b, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                ))?;
+            }
+        }
+        for preset in [
+            "dark",
+            "light",
+            "wallpaper",
+            "catppuccin-latte",
+            "catppuccin-mocha",
+        ] {
+            let (palette, summary) = super::execute_theme_application(
+                &paths,
+                preset,
+                Some(&path),
+                PolarityPolicy::Auto,
+                None,
+                super::SyncMode::CacheOnly,
+            )?;
+            let accent = palette.colors.accent_primary;
+            if matches!(preset, "dark" | "light") {
+                assert!(accent.b > accent.r && accent.b > accent.g);
+                assert_eq!(palette.colors.border_active, accent);
+            }
+            assert_eq!(summary.uniforms, palette.to_gpu_uniforms());
+            for css in ["gtk4.css", "waybar.css", "swaync.css"] {
+                assert!(
+                    fs::read_to_string(paths.output_dir.join(css))?.contains(&accent.hex()),
+                    "{preset} {css}"
+                );
+            }
+            let state = super::read_state(&paths.state_file_path()).ok_or("state missing")?;
+            assert!(state.moving);
+            assert_eq!(state.wallpaper.as_ref(), Some(&path));
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_wallpaper_leaves_state_and_css_intact() -> Result<(), Box<dyn std::error::Error>> {
+        let root = unique_temp_dir("invalid");
+        let paths = super::EnginePaths {
+            output_dir: root.join("theme"),
+            palette_cache_dir: root.join("cache"),
+            ..super::EnginePaths::from_defaults()
+        };
+        let apply = |path: &std::path::Path| {
+            super::execute_theme_application(
+                &paths,
+                "dark",
+                Some(path),
+                PolarityPolicy::Dark,
+                None,
+                super::SyncMode::CacheOnly,
+            )
+        };
+        let mut state = super::PersistedThemeState::default();
+        for (preset, tone) in [("light", 255), ("catppuccin-mocha", 0)] {
+            state.preset = preset.into();
+            let safe = super::neutral_wallpaper(&state, &root)?;
+            assert!(
+                image::open(&safe)?
+                    .to_rgb8()
+                    .pixels()
+                    .all(|p| p.0 == [tone; 3])
+            );
+            apply(&safe)?;
+        }
+        let state = fs::read(paths.state_file_path())?;
+        let css = fs::read(paths.output_dir.join("gtk4.css"))?;
+        for name in [
+            "-x.png",
+            "report.pdf",
+            "readme.md",
+            "script.gif",
+            "bad.mp4",
+            "video.webm",
+            "test.webp",
+            "fake.jpg",
+            "office.docx",
+        ] {
+            let path = root.join(name);
+            fs::write(&path, b"#!/bin/sh\necho not-media")?;
+            assert!(apply(&path).is_err());
+        }
+        assert!(apply(&root.join("missing.png")).is_err());
+        assert_eq!(fs::read(paths.state_file_path())?, state);
+        assert_eq!(fs::read(paths.output_dir.join("gtk4.css"))?, css);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

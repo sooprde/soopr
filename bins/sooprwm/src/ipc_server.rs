@@ -973,6 +973,20 @@ impl State {
                     .collect(),
             )),
             Request::ActiveWindow => Ok(Response::ActiveWindow(self.build_ipc_active_window())),
+            Request::Shortcuts => serde_json::to_value(self.core.keymap.shortcuts())
+                .map(Response::Shortcuts)
+                .map_err(|e| e.to_string()),
+            Request::WallpaperAccent(accent) => {
+                if self.core.wallpaper_accent != accent {
+                    self.core.wallpaper_accent = accent;
+                    // New accents arrive immediately before wallpaper damage.
+                    // Only a clear can be the final update without a frame.
+                    if accent.is_none() {
+                        self.schedule_all_outputs_redraw();
+                    }
+                }
+                Ok(Response::Handled)
+            }
             Request::Layers => Ok(Response::Layers(self.build_ipc_layers())),
             Request::Dispatch(action) => {
                 self.execute_ipc_dispatch(action)?;
@@ -1025,6 +1039,7 @@ impl State {
                 }
             }
             Request::ApplyTheme(theme) => {
+                self.core.wallpaper_accent = None;
                 self.core.clock.sync_live();
                 let now = self.core.clock.animation_now();
                 let target_pal =
@@ -2476,6 +2491,7 @@ mod tests {
             ("org.inkscape.Inkscape", true, false),
             ("org.kde.dolphin", false, false),
             ("firefox", false, true),
+            ("org.mozilla.firefox", false, false),
         ] {
             let manager: &[u8] = if legacy {
                 b"org_kde_kwin_server_decoration_manager\0"
@@ -2483,6 +2499,13 @@ mod tests {
                 b"zxdg_decoration_manager_v1\0"
             };
             let mut desktop = unmapped_desktop(Some(manager))?;
+            if dynamic {
+                desktop.state.core.placement_rules = soopr_config::parse_and_validate_str(
+                    "[[window_rule]]\nmatch_app_id='^firefox$'\ndecoration='csd'",
+                    std::path::Path::new("test.toml"),
+                )?
+                .placement_rules;
+            }
             let socket = &mut desktop.socket;
             let mut bytes = app.as_bytes().to_vec();
             let mut args = vec![bytes.len() as u32 + 1];
