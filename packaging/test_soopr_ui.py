@@ -527,8 +527,8 @@ class ShellTests(unittest.TestCase):
             x, y = center(0, 0)
             self.assertEqual(center(1, 0), (x + 120, y))
             self.assertEqual(center(0, 1), (x, y + 120))
-            self.assertEqual(grid.get_width(), {8: 480, 20: 600, 50: 1200, 100: 1200}[count])
-            self.assertEqual(view.pages, 2 if count == 100 else 1)
+            self.assertEqual(grid.get_width(), 720)
+            self.assertEqual(view.pages, (count + 29) // 30)
             view.show_page(1)
             view.search.set_text("app-7")
             self.assertEqual(view.page, 0)
@@ -537,11 +537,146 @@ class ShellTests(unittest.TestCase):
                 view.first(None)
                 launch.assert_called_once_with(apps[7])
 
+    def test_six_columns_scaled_and_last_page_pitch(self):
+        for width, expected in [(1920, 6), (1280, 6), (int(1200/1.5), 6), (783, 5), (540, 3)]:
+            self.assertEqual(launcher["layout"](width, 720)[0], expected)
+        apps = [launcher["Item"](str(i), str(i)) for i in range(26)]
+        view, _ = self.launcher_view(apps)
+        view.show_page(1)
+        grid = view.grid
+        grid.allocate(1280, 400, -1, None)
+        a, b = (grid.get_child_at(i, 0).compute_bounds(grid)[1] for i in (0, 1))
+        self.assertEqual((grid.get_width(), b.get_x() - a.get_x()), (720, 120))
+
+    def test_custom_order_relaunch_search_reconcile_and_reset(self):
+        item = launcher["Item"]
+        apps = [item("Same", "a"), item("Same", "b"), item("Other", "c")]
+        view, root = self.launcher_view(apps)
+        view.update(root, "Documents")
+        shortcut = view.matches[0].key
+        dock = root / "soopr.toml"
+        dock.write_text('[dock]\npinned_apps=["a", "b"]')
+        view.commit(0, 2)
+        view.commit(3, 0)
+        self.assertEqual(view.order, ["c", "a", "b", shortcut])
+        view.search.set_text("same")
+        self.assertEqual(view.matches, apps[:2])
+        view.press(Mock(), 0, 0)
+        self.assertIsNone(view.drag)
+        view.search.set_text("")
+        self.assertEqual([i.key for i in view.matches], view.order)
+        view.update(root, "Renamed")
+        apps[:] = [item("Added", "d"), item("Renamed", "a"), apps[-1]]
+        restarted = launcher["Launcher"](self.window())
+        self.assertEqual([i.key for i in restarted.matches], ["c", "a", shortcut, "d"])
+        self.assertEqual(restarted.matches[2].name, "Renamed")
+        restarted.resize(None, 600, 500)
+        self.assertEqual(launcher["read_order"](view.order_file), restarted.order)
+        menu = Gtk.Popover()
+        restarted.reset_order(menu)
+        self.assertTrue(view.order_file.exists())
+        menu.get_child().get_last_child().emit("clicked")
+        self.assertFalse(view.order_file.exists())
+        self.assertEqual([i.key for i in restarted.matches], [shortcut, "d", "a", "c"])
+        self.assertEqual(tomllib.loads(dock.read_text())["dock"]["pinned_apps"], ["a", "b"])
+
+    def test_order_recovery_and_large_catalog(self):
+        apps = [launcher["Item"](str(i), str(i)) for i in range(1001)]
+        view, root = self.launcher_view(apps)
+        self.assertEqual(len(view.grid.tiles), view.capacity)
+        file = view.order_file
+        for bad in ("[", "null", '{"order":1}', '[null,1,{},[]]'):
+            file.write_text(bad)
+            self.assertEqual(launcher["read_order"](file), [])
+        file.write_text('["900","900","missing","70"]')
+        view.order = launcher["read_order"](file)
+        view.show_page(0, reset=True)
+        self.assertEqual(len(set(view.order)), 1001)
+        self.assertEqual(view.order[:3], ["900", "70", "0"])
+        with patch("os.replace", side_effect=OSError("read-only")):
+            self.assertFalse(view.commit(0, 2))
+        self.assertEqual(launcher["read_order"](file), view.order)
+        self.assertEqual(view.matches[0].key, "900")
+
+    def test_drag_threshold_cancel_interrupt_and_unmap(self):
+        apps = [launcher["Item"](str(i), str(i)) for i in range(50)]
+        view, _ = self.launcher_view(apps)
+        view.window.set_default_size(960, 650)
+        self.present(view.window)
+        gesture = Mock()
+        _, grid = view.grid.compute_bounds(view.window)
+        x, y = grid.get_x() + 60, grid.get_y() + 60
+        with patch.object(view, "launch") as launch:
+            view.press(gesture, x, y)
+            view.track(gesture, 1, 1)
+            self.assertIsNone(view.drag.ghost)
+            view.release(gesture, 1, 1)
+            view.grid.tiles["0"].emit("clicked")
+            launch.assert_called_once_with(apps[0])
+            for scale in ui.MOTION_SCALES:
+                view.window.soopr_motion.scale = scale
+                view.press(gesture, x, y)
+                view.track(gesture, 120, 0)
+                view.track(gesture, 0, 120)
+                self.assertEqual(view.drag.target, view.cols)
+                self.assertTrue(view.grid.tick)
+                view.grid.tiles["0"].emit("clicked")
+                view.keypress(None, Gdk.KEY_Escape)
+                self.assertIsNone(view.drag)
+                self.assertEqual(view.matches, apps)
+            view.press(gesture, x, y)
+            view.track(gesture, 120, 0)
+            view.release(gesture, 0, -y)
+            self.assertFalse(view.order_file.exists())
+            view.press(gesture, x, y)
+            view.track(gesture, view.geometry[0] - x - 4, 0)
+            self.assertTrue(view.drag.timer)
+            view.window.set_visible(False)
+            self.assertIsNone(view.drag)
+            self.assertFalse(view.grid.tick)
+            self.assertIsNone(view.floating.get_first_child())
+            launch.assert_called_once()
+
+    def test_drag_across_pages_and_keyboard_move(self):
+        apps = [launcher["Item"](str(i), str(i)) for i in range(120)]
+        view, _ = self.launcher_view(apps)
+        view.window.set_default_size(900, 640)
+        self.present(view.window)
+        _, grid = view.grid.compute_bounds(view.window)
+        x, y = grid.get_x() + 60, grid.get_y() + 60
+        g = Mock()
+        view.press(g, x, y)
+        view.track(g, 120, 0)
+        view.release(g, 120, 0)
+        self.assertEqual(view.matches[1], apps[0])
+        self.present(view.window, lambda: not view.grid.tick)
+        view.press(g, x + 120, y)
+        view.track(g, 0, 120)
+        view.release(g, 0, 120)
+        self.assertEqual(view.matches[view.cols + 1], apps[0])
+        self.present(view.window, lambda: not view.grid.tick)
+        view.press(g, x, y)
+        edge = view.geometry[0] - x - 3
+        view.track(g, edge, 0)
+        self.assertEqual(view.page, 0)
+        ui.GLib.source_remove(view.drag.timer)
+        view.turn_page()
+        view.track(g, edge, 0)
+        self.assertFalse(view.drag.timer)
+        self.assertEqual(view.page, 1)
+        view.track(g, 0, 0)
+        view.release(g, 0, 0)
+        self.assertEqual(view.matches[view.capacity], apps[1])
+        self.assertEqual(launcher["read_order"](view.order_file), [a.key for a in view.matches])
+        view.move_action(Mock(), apps[1], -1)
+        self.assertEqual(view.page, 0)
+        self.assertEqual(view.matches[view.capacity - 1], apps[1])
+
     def test_pages_and_close(self):
         apps = [launcher["Item"](str(i), f"test-{i}") for i in range(100)]
         view, _ = self.launcher_view(apps)
         w = view.window
-        for width, height, cols, rows, pages in [(1280, 720, 10, 4, 3), (1920, 1080, 12, 7, 2)]:
+        for width, height, cols, rows, pages in [(1280, 720, 6, 4, 5), (1920, 1080, 6, 7, 3)]:
             view.resize(None, width, height)
             self.assertEqual((view.cols, view.rows, view.pages), (cols, rows, pages))
             self.assertLess(w.get_child().measure(Gtk.Orientation.VERTICAL, width).minimum, height)

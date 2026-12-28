@@ -2,7 +2,6 @@
 """Paged desktop applications and user-owned file shortcuts."""
 from dataclasses import dataclass
 import json
-import math
 import os
 from pathlib import Path
 import shutil
@@ -22,7 +21,7 @@ if __name__ == "__main__":
 import soopr_files_core as files
 import soopr_ui as ui
 from soopr_ui import Gdk, GLib, Gtk
-from gi.repository import GdkPixbuf, Pango
+from gi.repository import GdkPixbuf, Graphene, Pango
 
 CONFIG = Path(GLib.get_user_config_dir()) / "soopr"
 SHORTCUTS = CONFIG / "launcher_shortcuts.json"
@@ -57,6 +56,11 @@ window.shell.launcher {
 .launcher .tile:hover, .launcher .tile:focus-visible, .launcher .plus:hover {
     background: rgba(255,255,255,.08); transform: scale(1.045);
 }
+.launcher .tile.slot, .launcher .tile.slot:hover {
+    background: alpha(@accent_bg_color, .16); transform: none;
+    box-shadow: inset 0 0 0 2px alpha(@accent_bg_color, .65);
+}
+.launcher .tile.lifted { background: rgba(255,255,255,.11); }
 .launcher .custom-icon { border-radius: 22%; }
 .launcher .caption {
     font-size: 13px; font-weight: 600; padding: 0;
@@ -217,14 +221,122 @@ def layout(width, height):
     # GTK surface allocations are already logical. Reserve search, page
     # strip, root spacing and the same margins used by resize().
     chrome = 108 + max(8, height // 18) + max(4, height // 24)
-    return (max(1, min(12, (width - 64) // PITCH)),
+    return (max(1, min(6, (width - 64) // PITCH)),
             max(1, (height - chrome) // PITCH), ICON)
 
 
-def page_columns(length, cols, rows):
-    # Balance short catalogues without creating an extra page. Retain
-    # the same column count across pages of a larger catalogue.
-    return min(cols, max(1, math.ceil(length / rows), math.ceil(math.sqrt(length * 1.25))))
+def read_order(file):
+    try:
+        values = json.loads(file.read_text())
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(values, list):
+        return []
+    return list(dict.fromkeys(key for key in values if isinstance(key, str) and key))
+
+
+def reconcile(items, keys):
+    remaining = {item.key: item for item in items}
+    ordered = [remaining.pop(key) for key in keys if key in remaining]
+    return ordered + list(remaining.values())
+
+
+def moved(items, source, target):
+    preview = items.copy()
+    preview.insert(target, preview.pop(source))
+    return preview
+
+
+def position(index, columns):
+    return index % columns * PITCH, index // columns * PITCH
+
+
+class AppGrid(Gtk.Grid):
+    """Allocate real buttons at their destinations. Translate snapshots
+    from their current visual positions, even if a move was interrupted."""
+    __module__ = "soopr_launcher"
+
+    def __init__(self, columns, motion):
+        super().__init__(column_homogeneous=True, row_homogeneous=True,
+                         halign=Gtk.Align.CENTER, valign=Gtk.Align.START,
+                         width_request=columns * PITCH)
+        self.columns = columns
+        self.motion = motion
+        self.tiles = {}
+        self.slots = {}
+        self.offsets = {}
+        self.tick = 0
+        self.connect("unmap", self.stop)
+
+    def stop(self, *_):
+        if self.tick:
+            self.remove_tick_callback(self.tick)
+            self.tick = 0
+        self.offsets.clear()
+
+    def factor(self):
+        elapsed = GLib.get_monotonic_time() - self.started
+        return max(0., 1 - elapsed / self.duration) ** 3
+
+    def arrange(self, items, release=None):
+        factor = self.factor() if self.offsets else 0
+        offsets = {}
+        for index, item in enumerate(items):
+            tile = self.tiles[item.key]
+            old = self.slots[item.key]
+            if index != old:
+                child = self.get_layout_manager().get_layout_child(tile)
+                child.set_column(index % self.columns)
+                child.set_row(index // self.columns)
+                self.slots[item.key] = index
+            x, y = position(old, self.columns)
+            dx, dy = self.offsets.get(tile, (0, 0))
+            x, y = x + factor * dx, y + factor * dy
+            if release is not None and tile.has_css_class("slot"):
+                tile.remove_css_class("slot")
+                tile.get_child().set_opacity(1)
+                x, y = release
+            tx, ty = position(index, self.columns)
+            if (tx, ty) != (x, y):
+                offsets[tile] = (x - tx, y - ty)
+        self.stop()
+        if offsets and self.motion.scale and self.get_mapped():
+            self.offsets = offsets
+            self.started = GLib.get_monotonic_time()
+            self.duration = 185000 * self.motion.scale
+            self.tick = self.add_tick_callback(self.advance)
+
+    def advance(self, *_):
+        self.queue_draw()
+        if self.factor() == 0:
+            self.tick = 0
+            self.offsets.clear()
+            return False
+        return True
+
+    def do_snapshot(self, snapshot):
+        if not self.offsets:
+            Gtk.Grid.do_snapshot(self, snapshot)
+            return
+        factor = self.factor()
+        for child in self.tiles.values():
+            dx, dy = self.offsets.get(child, (0, 0))
+            snapshot.save()
+            snapshot.translate(Graphene.Point().init(dx * factor, dy * factor))
+            self.snapshot_child(child, snapshot)
+            snapshot.restore()
+
+
+@dataclass
+class Drag:
+    source: int
+    target: int
+    x: float
+    y: float
+    ghost: object = None
+    valid: bool = True
+    edge: int = 0
+    timer: int = 0
 
 
 class Launcher:
@@ -237,12 +349,28 @@ class Launcher:
         self.icons = read_icons(self.icon_file)
         self.shortcuts = read_shortcuts(SHORTCUTS)
         self.hidden, self.pinned = read_state(STATE)
+        self.order_file = CONFIG / "launcher-order.json"
+        self.order = read_order(self.order_file)
+        self.drag = None
         self.page = 0
         self.last_scroll = 0
         self.geometry = None
         center = Gtk.Align.CENTER
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        window.set_child(root)
+        layers = Gtk.Overlay(child=root)
+        self.floating = Gtk.Fixed(can_target=False)
+        layers.add_overlay(self.floating)
+        window.set_child(layers)
+        drag = Gtk.GestureDrag(button=Gdk.BUTTON_PRIMARY)
+        drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        drag.connect("drag-begin", self.press)
+        drag.connect("drag-update", self.track)
+        drag.connect("drag-end", self.release)
+        drag.connect("cancel", lambda *_: self.finish_drag())
+        window.add_controller(drag)
+        window.connect("unmap", lambda *_: self.finish_drag())
+        window.connect("notify::is-active", lambda w, _: not w.is_active() and self.finish_drag())
+        window.connect("notify::scale-factor", lambda *_: self.finish_drag())
         head = Gtk.Box(spacing=10, halign=center)
         self.pill = Gtk.Box(spacing=8, css_classes=["pill"])
         self.pill.append(ui.vector("search", 19))
@@ -289,6 +417,7 @@ class Launcher:
     def resize(self, _, width, height):
         if width < 1 or height < 1 or self.geometry == (width, height):
             return
+        self.finish_drag(discard=True)
         self.geometry = width, height
         self.cols, self.rows, self.size = layout(width, height)
         self.head.set_margin_top(max(8, height // 18))
@@ -379,9 +508,79 @@ class Launcher:
 
         self.option(box, "Choose Icon Image...", lambda: self.pick_path(menu, "Choose Icon", chosen, image=True))
         box.append(Gtk.Separator())
+        self.option(box, "Reset App Order", lambda: self.reset_order(menu)).set_sensitive(bool(self.order))
         self.option(box, f"Hidden apps ({len(self.hidden)})",
                     lambda: self.hidden_menu(menu)).set_sensitive(bool(self.hidden))
         menu.set_child(box)
+
+    def reset_order(self, menu):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=240)
+        box.append(Gtk.Label(label="Discard your custom app order?", wrap=True))
+
+        def confirm():
+            menu.popdown()
+            try:
+                self.order_file.unlink(missing_ok=True)
+            except OSError as error:
+                self.error(str(error))
+                return
+            self.order = []
+            self.show_page(0, reset=True)
+
+        cancel = self.option(box, "Cancel", menu.popdown)
+        self.option(box, "Reset App Order", confirm)
+        menu.set_child(box)
+        cancel.grab_focus()
+
+    def catalogue(self):
+        # Search uses the original relevance and pin rules, never a preview.
+        query = self.search.get_text()
+        if query.strip():
+            return filtered(self.apps, self.shortcuts, query, self.hidden, self.pinned)
+        items = filtered(self.apps, self.shortcuts, "", pinned=self.pinned)
+        ordered = reconcile(items, self.order)
+        keys = [item.key for item in ordered]
+        if self.order and keys and keys != self.order:
+            # Record newly discovered apps once, so later arrivals can't
+            # reshuffle them. Keep hidden apps in the saved sequence.
+            self.store_order(keys)
+        return [item for item in ordered if item.key not in self.hidden]
+
+    def store_order(self, keys):
+        try:
+            write_json(self.order_file, keys)
+        except OSError as error:
+            self.error(str(error))
+            return False
+        self.order = keys
+        return True
+
+    def commit(self, source, target):
+        if self.search.get_text().strip() or not 0 <= target < len(self.matches):
+            return False
+        if source == target:
+            return True
+        items = moved(self.matches, source, target)
+        visible = iter(item.key for item in items)
+        items_by_key = filtered(self.apps, self.shortcuts, "", pinned=self.pinned)
+        keys = [item.key for item in reconcile(items_by_key, self.order)]
+        if not self.store_order([key if key in self.hidden else next(visible) for key in keys]):
+            return False
+        self.matches = items
+        return True
+
+    def move_action(self, menu, item, step):
+        menu.popdown()
+        source = self.matches.index(item)
+        target = source + step
+        if not self.commit(source, target):
+            return
+        page = target // self.capacity
+        if page != self.page:
+            self.show_page(page)
+        else:
+            self.grid.arrange(self.page_items())
+        self.grid.tiles[item.key].grab_focus()
 
     def hidden_menu(self, menu):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=280)
@@ -407,6 +606,11 @@ class Launcher:
         except OSError as error:
             self.error(str(error))
             return
+        if self.order and pinned != self.pinned:
+            # Explicit launcher pin actions still take precedence over a
+            # previous arrangement. Dock pins live in separate configuration.
+            keys = [key for key in self.order if key not in pinned]
+            self.store_order([*pinned, *keys])
         self.hidden, self.pinned = hidden, pinned
         self.show_page(0, reset=True)
         self.search.grab_focus()
@@ -441,6 +645,11 @@ class Launcher:
         else:
             self.option(box, "Hide", lambda: self.save_state(menu, self.hidden | {item.key},
                                                               self.pinned))
+        if not self.search.get_text().strip():
+            index = self.matches.index(item)
+            for step, title in ((-1, "Move earlier"), (1, "Move later")):
+                self.option(box, title, lambda delta=step: self.move_action(
+                    menu, item, delta)).set_sensitive(0 <= index + step < len(self.matches))
         self.option(box, "Change Icon...", lambda: self.icon_form(menu, item))
         self.option(box, "Reset Icon", lambda: self.apply_icon(menu, item, "")).set_sensitive(
             item.key in self.icons)
@@ -555,7 +764,8 @@ class Launcher:
                          width_request=PITCH, height_request=PITCH,
                          valign=Gtk.Align.CENTER,
                          tooltip_text=item.path or item.name)
-        tile.connect("clicked", lambda _: self.launch(item))
+        tile.item = item
+        tile.connect("clicked", lambda _: self.launch(item) if not self.drag or not self.drag.ghost else None)
 
         def secondary(gesture, _count, x, y):
             gesture.set_state(Gtk.EventSequenceState.CLAIMED)
@@ -567,6 +777,126 @@ class Launcher:
         tile.add_controller(right)
         return tile
 
+    @property
+    def capacity(self):
+        return self.cols * self.rows
+
+    def page_items(self):
+        start = self.page * self.capacity
+        items = self.matches
+        if self.drag and self.drag.ghost:
+            items = moved(items, self.drag.source, self.drag.target)
+        return items[start:start + self.capacity]
+
+    def press(self, gesture, x, y):
+        if self.drag or self.context_menu or self.dropdown.get_visible() or self.search.get_text().strip():
+            return
+        tile = self.window.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while tile and not isinstance(tile, Gtk.Button):
+            tile = tile.get_parent()
+        if tile and tile.get_parent() == self.grid:
+            index = self.page * self.capacity + self.grid.slots[tile.item.key]
+            self.drag = Drag(index, index, x, y)
+
+    def track(self, gesture, dx, dy):
+        drag = self.drag
+        if not drag:
+            return
+        x, y = drag.x + dx, drag.y + dy
+        if not drag.ghost:
+            if not self.window.drag_check_threshold(int(drag.x), int(drag.y), int(x), int(y)):
+                return
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            tile = self.grid.tiles[self.matches[drag.source].key]
+            tile.grab_focus()
+            _, bounds = self.grid.compute_bounds(self.window)
+            tx, ty = position(drag.source % self.capacity, self.cols)
+            self.grab_x = drag.x - bounds.get_x() - tx
+            self.grab_y = drag.y - bounds.get_y() - ty
+            drag.ghost = self.tile(tile.item)
+            drag.ghost.add_css_class("lifted")
+            drag.ghost.set_focusable(False)
+            self.floating.put(drag.ghost, x - self.grab_x, y - self.grab_y)
+            self.mark_slot(tile)
+        self.floating.move(drag.ghost, x - self.grab_x, y - self.grab_y)
+        self.aim(x, y)
+
+    @staticmethod
+    def mark_slot(tile):
+        tile.add_css_class("slot")
+        tile.get_child().set_opacity(0)
+
+    def aim(self, x, y):
+        drag = self.drag
+        width, height = self.geometry
+        edge = 0
+        if 0 <= y < height:
+            zone = min(48, max(8, (width - self.cols * PITCH) // 2))
+            if 0 <= x < zone and self.page:
+                edge = -1
+            elif width - zone <= x < width and self.page + 1 < self.pages:
+                edge = 1
+        if edge != drag.edge:
+            self.stop_edge()
+            drag.edge = edge
+            if edge:
+                drag.timer = GLib.timeout_add(520, self.turn_page)
+        _, bounds = self.stack.compute_bounds(self.window)
+        top = bounds.get_y()
+        left = bounds.get_x() + (bounds.get_width() - self.grid.columns * PITCH) // 2
+        col, row = int((x - left) // PITCH), int((y - top) // PITCH)
+        drag.valid = (0 <= col < self.grid.columns and 0 <= row < self.rows
+                      and row * self.cols < len(self.matches) - self.page * self.capacity)
+        if drag.valid:
+            target = min(len(self.matches) - 1, self.page * self.capacity + row * self.cols + col)
+            if target != drag.target:
+                drag.target = target
+                self.grid.arrange(self.page_items())
+
+    def turn_page(self):
+        drag = self.drag
+        drag.timer = 0
+        page = self.page + drag.edge
+        drag.target = min(len(self.matches) - 1, page * self.capacity +
+                          (0 if drag.edge > 0 else self.capacity - 1))
+        self.show_page(page)
+        # Require leaving the edge before another dwell.
+        return False
+
+    def stop_edge(self):
+        if self.drag and self.drag.timer:
+            GLib.source_remove(self.drag.timer)
+            self.drag.timer = 0
+
+    def release(self, gesture, dx, dy):
+        if self.drag and self.drag.ghost:
+            self.aim(self.drag.x + dx, self.drag.y + dy)
+            self.finish_drag(self.drag.valid)
+        else:
+            self.drag = None
+
+    def finish_drag(self, commit=False, *, discard=False):
+        drag = self.drag
+        if not drag:
+            return
+        self.stop_edge()
+        self.drag = None
+        if not drag.ghost:
+            return
+        _, rect = drag.ghost.compute_bounds(self.grid)
+        x, y = rect.get_x(), rect.get_y()
+        self.floating.remove(drag.ghost)
+        if discard:
+            return
+        if not commit or not self.commit(drag.source, drag.target):
+            original = drag.source // self.capacity
+            if original != self.page:
+                self.show_page(original)
+                self.grid.tiles[drag.ghost.item.key].grab_focus()
+                return
+        self.grid.arrange(self.page_items(), release=(x, y))
+        self.grid.tiles[drag.ghost.item.key].grab_focus()
+
     def cleanup(self, *_):
         if not self.stack.get_transition_running():
             child = self.stack.get_first_child()
@@ -577,24 +907,33 @@ class Launcher:
                 child = following
 
     def show_page(self, page, reset=False, *, animate=True):
-        count = self.cols * self.rows
+        count = self.capacity
+        self.status.set_visible(False)
         if reset:
-            self.matches = filtered(self.apps, self.shortcuts, self.search.get_text(),
-                                    self.hidden, self.pinned)
+            self.finish_drag(discard=True)
+            self.matches = self.catalogue()
             self.pages = max(1, (len(self.matches) + count - 1) // count)
         page = max(0, min(page, self.pages - 1))
         if not reset and page == self.page:
             return
-        self.status.set_visible(False)
+        if self.drag and not self.drag.ghost:
+            self.finish_drag()
         transition = Gtk.StackTransitionType
         self.stack.set_transition_type(transition.CROSSFADE if animate else transition.NONE)
         self.page = page
-        grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True,
-                        halign=Gtk.Align.CENTER, valign=Gtk.Align.START)
-        items = self.matches[page * count:(page + 1) * count]
-        columns = page_columns(len(self.matches), self.cols, self.rows)
-        for i, item in enumerate(items):
-            grid.attach(self.tile(item), i % columns, i // columns, 1, 1)
+        columns = min(self.cols, max(1, len(self.matches)))
+        self.grid = grid = AppGrid(columns, self.window.soopr_motion)
+        for i, item in enumerate(self.page_items()):
+            tile = self.tile(item)
+            grid.tiles[item.key] = tile
+            grid.slots[item.key] = i
+            grid.attach(tile, i % columns, i // columns, 1, 1)
+            if self.drag and self.drag.ghost and item == self.matches[self.drag.source]:
+                self.mark_slot(tile)
+        # Keep the last short page aligned with earlier pages. A homogeneous
+        # Gtk.Grid otherwise divides the full width between just its occupants.
+        for i in range(len(grid.tiles), columns):
+            grid.attach(Gtk.Box(can_target=False), i, 0, 1, 1)
         if not self.matches:
             self.error("No results")
         self.stack.add_child(grid)
@@ -612,7 +951,16 @@ class Launcher:
             dot.connect("clicked", lambda _, index=i: self.show_page(index))
             self.dots.append(dot)
 
-    def keypress(self, _, key, *_args):
+    def keypress(self, _, key, keycode=0, state=0):
+        if self.drag and self.drag.ghost:
+            if key == Gdk.KEY_Escape:
+                self.finish_drag()
+            return True
+        focus = self.window.get_focus()
+        context_key = key == Gdk.KEY_Menu or (key == Gdk.KEY_F10 and state & Gdk.ModifierType.SHIFT_MASK)
+        if context_key and focus and focus.get_parent() == self.grid:
+            self.context(focus, focus.item, PITCH // 2, PITCH // 2)
+            return True
         menu = self.context_menu or self.dropdown
         if menu.get_visible():
             if key == Gdk.KEY_Escape:
@@ -628,6 +976,8 @@ class Launcher:
         return True
 
     def scroll(self, _, dx, dy):
+        if self.drag:
+            return True
         if self.context_menu or self.dropdown.get_visible():
             return False
         delta = dx if abs(dx) > abs(dy) else dy
@@ -638,7 +988,7 @@ class Launcher:
         return True
 
     def background(self, _, n, x, y):
-        if self.context_menu or self.dropdown.get_visible():
+        if self.drag or self.context_menu or self.dropdown.get_visible():
             return
         if ui.outside(self.window, x, y, [self.head, self.dots]):
             self.window.close()
