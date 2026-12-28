@@ -1,5 +1,5 @@
 """Run with python3 packaging/test_soopr_clock.py under a GTK 4 display."""
-from datetime import date
+from datetime import date, datetime
 import json
 from pathlib import Path
 import runpy
@@ -22,9 +22,9 @@ def parse_default(source):
 class WaybarTest(unittest.TestCase):
     def test_formats_and_reload(self):
         default = (HERE.parent / "defaults/waybar/config.jsonc").read_text()
-        self.assertEqual(parse_default(default)["clock"], {
-            "format": "{:%a %I:%M %p}", "interval": 1, "tooltip": True,
-            "tooltip-format": "{:%A, %d %B %Y\n%I:%M:%S %p}", "on-click": "soopr-clock",
+        self.assertEqual(parse_default(default)["custom/clock"], {
+            "exec": "exec soopr-clock --waybar 12", "return-type": "json", "restart-interval": 2,
+            "exec-on-event": False, "escape": True, "tooltip": True, "on-click": "soopr-clock",
         })
         sync = settings["sync_waybar_clock"]
         with tempfile.TemporaryDirectory() as root:
@@ -49,10 +49,15 @@ class WaybarTest(unittest.TestCase):
                     config.write_text(f"[clock]\nuse_24h={str(full).lower()}\n"
                                       f"show_seconds={str(seconds).lower()}\n")
                     sync()
-                    module = snapshots[-1]["clock"]
-                    self.assertEqual(module["format"], "{:%a " + bar + "}")
-                    self.assertEqual(module["tooltip-format"], "{:%A, %d %B %Y\n" + detail + "}")
-                    self.assertEqual(module["interval"], 1)
+                    module = snapshots[-1]["custom/clock"]
+                    mode = "24" if full else "12"
+                    self.assertEqual(module["exec"], "exec soopr-clock --waybar " + mode +
+                                     (" --seconds" if seconds else ""))
+                    now = datetime(2027, 1, 1, 21, 23, 56)
+                    data = clock["waybar_text"](now, mode, seconds)
+                    self.assertEqual(data["text"], now.strftime("%a " + bar))
+                    self.assertEqual(data["tooltip"], now.strftime("%A, %d %B %Y\n" + detail))
+                    self.assertEqual(clock["waybar_text"](now, "left", False)["text"], "21\n23")
             self.assertEqual(path.read_text(), default)
 
     def test_legacy_calendar(self):

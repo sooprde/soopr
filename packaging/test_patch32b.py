@@ -150,7 +150,7 @@ class SettingsTest(unittest.TestCase):
         center = json.loads((DEFAULTS / "swaync/config.json").read_text())
         self.assertEqual(center["control-center-margin-top"], 0)
         self.assertTrue(center["control-center-exclusive-zone"])
-        self.assertIn("background: @cc_button_bg", (DEFAULTS / "swaync/style.css").read_text())
+        self.assertIn("--disk: @cc_button_bg", (DEFAULTS / "swaync/style.css").read_text())
         tooltip = (DEFAULTS / "waybar/style.css").read_text().split("tooltip.background {")[1].split("}")[0]
         for text in ("margin: 0", "background: @bar_bg", "border-top-left-radius: 0",
                      "border-top-right-radius: 0"):
@@ -165,6 +165,7 @@ class InstallerTest(unittest.TestCase):
         self.log = self.root / "calls"
         self.env = dict(PATH=f"{self.root}:/usr/bin", HOME=tmp.name, SOOPR_NO_GUM="1",
                         LOG=str(self.log), NO_COLOR="1")
+        (self.root / "Cargo.toml").write_bytes((INSTALL.parent / "Cargo.toml").read_bytes())
         helpers = self.root / "helpers"
         self.functions = 'source "$HOME/helpers"\n'
         helpers.write_text(INSTALL.read_text().split("\ndetect_hardware\n", 1)[0] + """

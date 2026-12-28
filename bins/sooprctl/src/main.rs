@@ -1081,6 +1081,9 @@ fn run_init(args: &InitArgs, as_json: bool) -> Result<(), String> {
             report.skipped_existing.len(),
             report.theme_cache_rendered,
         );
+        for warning in &report.warnings {
+            eprintln!("Warning: {warning}");
+        }
         for bak in &report.backed_up_files {
             println!("  ~ backup {}", bak.display());
         }
@@ -1148,6 +1151,35 @@ fn waybar_tokens(source: &str) -> Result<(serde_json::Value, WaybarTokens<'_>), 
 
 fn update_waybar_clock(source: &str, use_24h: bool, seconds: bool) -> Result<String, String> {
     let (bar, tokens) = waybar_tokens(source)?;
+    if let Some(old) = bar
+        .pointer("/custom~1clock/exec")
+        .and_then(serde_json::Value::as_str)
+        && matches!(
+            old,
+            "exec soopr-clock --waybar 12"
+                | "exec soopr-clock --waybar 24"
+                | "exec soopr-clock --waybar 12 --seconds"
+                | "exec soopr-clock --waybar 24 --seconds"
+        )
+    {
+        let mode = if use_24h { "24" } else { "12" };
+        let flag = if seconds { " --seconds" } else { "" };
+        let command = format!("exec soopr-clock --waybar {mode}{flag}");
+        let needle = format!(r#""{old}""#);
+        if let Some(&(offset, token)) = tokens.iter().find(|(_, token)| *token == needle) {
+            let mut updated = source.to_owned();
+            updated.replace_range(offset..offset + token.len(), &format!(r#""{command}""#));
+            if waybar_tokens(&updated)?
+                .0
+                .pointer("/custom~1clock/exec")
+                .and_then(serde_json::Value::as_str)
+                == Some(command.as_str())
+            {
+                return Ok(updated);
+            }
+        }
+        return Err("Unable to safely edit managed clock".into());
+    }
     let format = match (use_24h, seconds) {
         (false, false) => r#""{:%a %I:%M %p}""#,
         (false, true) => r#""{:%a %I:%M:%S %p}""#,
@@ -1806,13 +1838,19 @@ mod tests {
     fn waybar_realtime_tooltip_and_clock_formats() -> Result<(), String> {
         use super::{WAYBAR_DEFAULT, update_waybar_clock, waybar_tokens};
         let (bar, _) = waybar_tokens(WAYBAR_DEFAULT)?;
-        assert!(bar.pointer("/clock/calendar").is_none());
-        assert!(bar.pointer("/clock/actions").is_none());
         assert_eq!(
-            bar.pointer("/clock/on-click")
-                .and_then(serde_json::Value::as_str),
-            Some("soopr-clock")
+            bar.pointer("/custom~1clock/on-click"),
+            Some(&serde_json::json!("soopr-clock"))
         );
+        assert_eq!(
+            bar.pointer("/custom~1clock/tooltip"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            bar.pointer("/custom~1clock/escape"),
+            Some(&serde_json::json!(true))
+        );
+        let native = r#"{"clock": {}}"#;
         for (use_24h, seconds, expected) in [
             (false, false, "{:%a %I:%M %p}"),
             (false, true, "{:%a %I:%M:%S %p}"),
@@ -1820,7 +1858,16 @@ mod tests {
             (true, true, "{:%a %H:%M:%S}"),
         ] {
             let updated = update_waybar_clock(WAYBAR_DEFAULT, use_24h, seconds)?;
-            let (new_bar, _) = waybar_tokens(&updated)?;
+            let command = format!(
+                "exec soopr-clock --waybar {}{}",
+                if use_24h { 24 } else { 12 },
+                if seconds { " --seconds" } else { "" }
+            );
+            assert_eq!(
+                waybar_tokens(&updated)?.0.pointer("/custom~1clock/exec"),
+                Some(&serde_json::json!(command))
+            );
+            let (new_bar, _) = waybar_tokens(&update_waybar_clock(native, use_24h, seconds)?)?;
             assert_eq!(
                 new_bar
                     .pointer("/clock/format")

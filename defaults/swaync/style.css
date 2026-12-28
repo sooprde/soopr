@@ -134,41 +134,46 @@ tooltip label {
     padding: 0;
 }
 
-.widget-buttons-grid > flowbox > flowboxchild {
-    padding: 2px;
-}
-
+.widget-buttons-grid > flowbox > flowboxchild { padding: 4px 1px; }
+/* The label and disk share one large hit target. Keep the disk fixed even
+   when FlowBox redistributes space or wraps to fewer columns. */
 .widget-buttons-grid > flowbox > flowboxchild > button {
-    background: @cc_button_bg;
-    background-image: none;
+    --disk: @cc_button_bg;
+    background-color: transparent;
+    background-image: var(--symbol, none), radial-gradient(circle, var(--disk) 23px, transparent 24px);
+    background-repeat: no-repeat;
+    background-size: 20px 20px, 48px 48px;
+    background-position: center 14px, center top;
     color: @cc_fg;
-    border: 1px solid @cc_button_border;
-    border-radius: 12px;
-    min-height: 32px;
-    padding: 0 10px;
+    min-height: 16px;
+    min-width: 74px;
+    padding: 53px 0 0;
+    border: none;
     box-shadow: none;
-    transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+    border-radius: 12px;
+    transition: background-image var(--control-fade, 160ms) ease-out, color var(--control-fade, 160ms) ease-out, transform var(--control-press, 100ms) ease-out;
 }
-
 .widget-buttons-grid > flowbox > flowboxchild > button label {
+    color: @cc_fg;
+    text-shadow: 0 1px 3px @cc_bar_bg;
+    font-size: 11px;
     font-weight: 600;
 }
-
-.widget-buttons-grid > flowbox > flowboxchild > button:hover {
-    background-color: @cc_button_hover;
+.widget-buttons-grid > flowbox > flowboxchild > button:hover { --disk: @cc_button_hover; }
+.widget-buttons-grid > flowbox > flowboxchild > button:focus-visible {
+    outline: 2px solid @cc_accent;
+    outline-offset: -1px;
 }
-
 .widget-buttons-grid > flowbox > flowboxchild > button.toggle:checked,
 .widget-buttons-grid > flowbox > flowboxchild > button.active {
-    background-color: @cc_button_active;
-    border-color: @cc_accent;
+    --disk: @cc_accent;
     color: @cc_button_ink;
+    background-color: transparent;
 }
-
 .widget-buttons-grid > flowbox > flowboxchild > button.toggle:checked:hover,
-.widget-buttons-grid > flowbox > flowboxchild > button.active:hover {
-    border-color: @cc_accent_hover;
-}
+.widget-buttons-grid > flowbox > flowboxchild > button.active:hover { --disk: @cc_accent_hover; }
+.widget-buttons-grid > flowbox > flowboxchild > button:active { transform: scale(.95); }
+.widget-buttons-grid > flowbox > flowboxchild > button:disabled { opacity: .46; }
 
 /* ---------------------------------------------------------------- Display & Sound sliders */
 .widget-backlight label,
@@ -180,7 +185,7 @@ tooltip label {
 
 .widget-backlight scale,
 .widget-volume scale {
-    padding: 0;
+    padding: 6px 4px;
     margin: 0;
 }
 
@@ -189,7 +194,7 @@ tooltip label {
     background-color: @cc_slider_trough;
     border: none;
     border-radius: 12px;
-    min-height: 22px;
+    min-height: 10px;
 }
 
 .widget-backlight highlight,
@@ -204,9 +209,9 @@ tooltip label {
     background-color: @cc_slider_knob;
     border: 1px solid @cc_card_border;
     border-radius: 50%;
-    min-width: 20px;
-    min-height: 20px;
-    margin: -1px;
+    min-width: 16px;
+    min-height: 16px;
+    margin: -4px;
     box-shadow: 0 1px 4px @cc_shadow;
 }
 

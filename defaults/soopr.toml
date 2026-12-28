@@ -1,5 +1,5 @@
 # ==============================================================================
-# soopr.toml — Portable Out-of-the-Box Configuration for sooprwm v0.1.0
+# soopr.toml — Portable Out-of-the-Box Configuration for sooprwm
 # ==============================================================================
 # Hot-reloaded atomically on save (safe with Vim/Neovim/Helix atomic rename).
 # Optional modular splits (max depth 4):
@@ -154,6 +154,7 @@ accel_profile = "adaptive"
 # Native Perceptual Theming (`sooprtheme`)
 # ------------------------------------------------------------------------------
 [theme]
+signin_wallpaper = false
 wallpaper_speed = 1.0 # 0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 4.0 or 8.0
 wallpaper_colors = "static" # static, adaptive, live (experimental)
 preset = "dark" # Initial selection before the first saved theme
@@ -610,11 +611,6 @@ action = { spawn = ["soopr-screenshot", "window"] }
 
 [[bind]]
 mods = ["SUPER", "SHIFT"]
-key = "p"
-action = { spawn = ["hyprpicker", "-a"] }
-
-[[bind]]
-mods = ["SUPER", "SHIFT"]
 key = "t"
 action = { spawn = ["sh", "-c", "preset=$(sooprtheme presets | (fuzzel --dmenu --prompt 'soopr theme')) && [ -n \"$preset\" ] && sooprtheme set \"$preset\""] }
 
@@ -634,7 +630,7 @@ key = "comma"
 action = { spawn = ["soopr-settings"] }
 
 # ------------------------------------------------------------------------------
-# Keybindings — Directional Focus & Window Swap (Arrow Keys + Vim hjkl)
+# Keybindings — Directional Focus (Arrow Keys) & Window Swap
 # ------------------------------------------------------------------------------
 [[bind]]
 mods = ["SUPER"]
@@ -654,26 +650,6 @@ action = { focus = "up" }
 [[bind]]
 mods = ["SUPER"]
 key = "Down"
-action = { focus = "down" }
-
-[[bind]]
-mods = ["SUPER"]
-key = "h"
-action = { focus = "left" }
-
-[[bind]]
-mods = ["SUPER"]
-key = "l"
-action = { focus = "right" }
-
-[[bind]]
-mods = ["SUPER"]
-key = "k"
-action = { focus = "up" }
-
-[[bind]]
-mods = ["SUPER"]
-key = "j"
 action = { focus = "down" }
 
 [[bind]]

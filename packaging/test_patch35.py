@@ -45,7 +45,8 @@ class Patch35(unittest.TestCase):
 
     def test_frameless_lock_enter_and_refocus_after_error(self):
         window = self.window()
-        authenticate = Mock(return_value=False)
+        authenticate = Mock(side_effect=lambda value: captured.append(bytes(value)) or False)
+        captured = []
         with patch.object(login, "disk_swap", return_value=False), \
                 patch.object(login, "work", lambda task, done: done(task())):
             view = lock["LockScreen"](window, Mock(), authenticate)
@@ -56,7 +57,9 @@ class Patch35(unittest.TestCase):
             self.assertTrue(entry.get_property("truncate-multiline"))
             entry.set_text("  üñî  ")
             entry.emit("activate")
-            authenticate.assert_called_once_with("  üñî  ")
+            authenticate.assert_called_once()
+            self.assertEqual(captured, ["  üñî  ".encode()])
+            self.assertFalse(any(authenticate.call_args.args[0]))
             view.lock.unlock.assert_not_called()
             self.assertTrue(entry.has_css_class("invalid"))
             self.assertTrue(window.get_focus().is_ancestor(entry))

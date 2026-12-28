@@ -24,7 +24,7 @@
         "custom/ws-mode",
         "custom/control-center",
         "custom/clipboard",
-        "clock",
+        "custom/clock",
         "wireplumber",
         "custom/network",
         "custom/battery",
@@ -112,11 +112,13 @@
         "tooltip-format": "Clipboard",
         "on-click": "soopr-clipboard"
     },
-    "clock": {
-        "format": "{:%a %I:%M %p}",
-        "interval": 1,
+    "custom/clock": {
+        "exec": "exec soopr-clock --waybar 12",
+        "return-type": "json",
+        "restart-interval": 2,
+        "exec-on-event": false,
+        "escape": true,
         "tooltip": true,
-        "tooltip-format": "{:%A, %d %B %Y\n%I:%M:%S %p}",
         "on-click": "soopr-clock"
     },
     "wireplumber": {

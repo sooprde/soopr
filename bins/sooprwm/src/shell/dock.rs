@@ -28,6 +28,17 @@ pub fn key(id: &str) -> String {
     )
 }
 
+// Group launcher and window aliases without merging the desktop entries
+// themselves. A pinned Flatpak must still launch its own desktop file.
+pub fn app_key(id: &str) -> String {
+    let key = key(id);
+    if key == "net.kovidgoyal.kitty" {
+        "kitty".into()
+    } else {
+        key
+    }
+}
+
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 255
@@ -91,7 +102,7 @@ fn group_apps<'a>(
 ) -> Vec<App> {
     let mut entries = IndexMap::new();
     for name in cfg.pinned_apps.iter().filter(|id| valid_id(id)) {
-        entries.entry(key(name)).or_insert_with(|| App {
+        entries.entry(app_key(name)).or_insert_with(|| App {
             name: name.clone(),
             pinned: true,
             window: None,
@@ -102,7 +113,7 @@ fn group_apps<'a>(
         if matches!(name, "soopr-spotlight" | "soopr-clipboard") {
             continue;
         }
-        let mut id = key(name);
+        let mut id = app_key(name);
         if !entries.contains_key(&id) {
             if let Some((_, short)) = id.rsplit_once('.')
                 && entries.contains_key(short)
@@ -818,6 +829,29 @@ mod tests {
         tick(&mut dock, 851, icon, false);
         assert!(dock.preview.popup.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn kitty_pins_and_windows_share_one_desktop_identity() {
+        let cfg = DockConfig {
+            pinned_apps: vec!["kitty.desktop".into(), "net.kovidgoyal.kitty".into()],
+            ..Default::default()
+        };
+        let items = apps(
+            &cfg,
+            [
+                ("Kitty", target()),
+                ("net.kovidgoyal.kitty.desktop", target()),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(items.len(), 1);
+        assert!(
+            items
+                .first()
+                .is_some_and(|app| app.pinned && app.window.is_some())
+        );
+        assert_eq!(key("kitty-open.desktop"), "kitty-open");
     }
 
     #[test]

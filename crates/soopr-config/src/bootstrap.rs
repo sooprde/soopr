@@ -87,6 +87,7 @@ pub struct BootstrapReport {
     pub backed_up_files: Vec<PathBuf>,
     pub skipped_existing: Vec<PathBuf>,
     pub theme_cache_rendered: bool,
+    pub warnings: Vec<String>,
 }
 
 /// Locates the `defaults/` bundle on disk relative to the running executable (e.g.
@@ -291,21 +292,213 @@ fn backup_file_if_changed(
     Ok(Some(bak))
 }
 
-/// Carries forward user `[swap]` and `[[output]]` blocks and top-level `include` entries from an older
-/// `soopr.toml` onto the fresh default template when `--update-configs` is requested.
-fn merge_preserved_user_sections(default_bytes: Vec<u8>, existing_path: &Path) -> Vec<u8> {
+// Only the exact shipped table, in its original position between the two
+// neighboring defaults, is distinguishable from an explicit user command.
+const OLD_PICKER: &str = r#"[[bind]]
+mods = ["SUPER", "SHIFT"]
+key = "p"
+action = { spawn = ["hyprpicker", "-a"] }
+
+"#;
+
+fn migrate_picker(old: &mut toml_edit::DocumentMut, defaults: &toml_edit::DocumentMut) {
+    let Some(bindings) = old
+        .get_mut("bind")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+    else {
+        return;
+    };
+    let Some(stock) = defaults
+        .get("bind")
+        .and_then(toml_edit::Item::as_array_of_tables)
+    else {
+        return;
+    };
+    let Some(position) = stock.iter().position(|t| {
+        t.get("key").and_then(toml_edit::Item::as_str) == Some("t")
+            && t.to_string().contains("sooprtheme presets")
+    }) else {
+        return;
+    };
+    let Some((before, after)) = position
+        .checked_sub(1)
+        .and_then(|i| stock.get(i))
+        .zip(stock.get(position))
+    else {
+        return;
+    };
+    let mut matches = bindings
+        .iter()
+        .enumerate()
+        .filter(|(i, table)| {
+            [table.decor().prefix(), table.decor().suffix()]
+                .into_iter()
+                .flatten()
+                .all(|raw| raw.as_str().is_some_and(|s| s.trim().is_empty()))
+                && format!("[[bind]]\n{}", table).trim() == OLD_PICKER.trim()
+                && i.checked_sub(1)
+                    .and_then(|n| bindings.get(n))
+                    .is_some_and(|b| b.to_string() == before.to_string())
+                && bindings
+                    .get(i + 1)
+                    .is_some_and(|b| b.to_string() == after.to_string())
+        })
+        .map(|(i, _)| i);
+    if let (Some(index), None) = (matches.next(), matches.next()) {
+        drop(matches);
+        bindings.remove(index);
+    }
+}
+
+// Only retire a complete stock block with all four arrow replacements.
+// Included bindings contribute to ambiguity checks but are never edited.
+fn migrate_focus(
+    old: &mut toml_edit::DocumentMut,
+    map: &crate::CompiledKeymap,
+    warnings: &mut Vec<String>,
+) {
+    use crate::{KeyTrigger, ModifiersMask};
+    use xkbcommon::xkb::Keysym;
+    let count = |key: Keysym, alt| {
+        map.default_press_count(
+            ModifiersMask {
+                logo: true,
+                alt,
+                ..Default::default()
+            },
+            KeyTrigger::Keysym(key.raw()),
+        )
+    };
+    let Some(tables) = old
+        .get_mut("bind")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+    else {
+        return;
+    };
+    let plain = |table: &toml_edit::Table| {
+        [table.decor().prefix(), table.decor().suffix()]
+            .into_iter()
+            .flatten()
+            .all(|s| s.as_str().is_some_and(|s| s.trim().is_empty()))
+    };
+    let directions = [
+        ("Left", "h", "left", Keysym::h),
+        ("Right", "l", "right", Keysym::l),
+        ("Up", "k", "up", Keysym::k),
+        ("Down", "j", "down", Keysym::j),
+    ];
+    let stock = |key: &str, dir: &str, alt: bool| {
+        let mods = if alt {
+            r#""SUPER", "ALT""#
+        } else {
+            r#""SUPER""#
+        };
+        format!(
+            r#"mods = [{mods}]
+key = "{key}"
+action = {{ focus = "{dir}" }}"#
+        )
+    };
+    let legacy = count(Keysym::l, false) == 2;
+    let lock = r#"mods = ["SUPER"]
+key = "l"
+action = { spawn = ["soopr-lock"] }"#;
+    let position = tables
+        .iter()
+        .position(|t| t.to_string().trim() == stock("h", "left", false));
+    if let Some(index) = position
+        && index >= 4
+        && count(Keysym::l, false) == 1 + usize::from(legacy)
+        && count(Keysym::l, true) == usize::from(!legacy)
+        && tables
+            .iter()
+            .take(index)
+            .any(|t| plain(t) && t.to_string().trim() == lock)
+        && directions
+            .iter()
+            .enumerate()
+            .all(|(offset, (arrow, key, dir, sym))| {
+                (*sym == Keysym::l || count(*sym, false) == 1)
+                    && tables
+                        .get(index - 4 + offset)
+                        .is_some_and(|t| t.to_string().trim() == stock(arrow, dir, false))
+                    && tables.get(index + offset).is_some_and(|t| {
+                        plain(t) && t.to_string().trim() == stock(key, dir, *key == "l" && !legacy)
+                    })
+            })
+    {
+        for _ in directions {
+            tables.remove(index);
+        }
+    } else if count(Keysym::l, false) > 1 {
+        warnings.push("Preserved ambiguous Super+L bindings. Check Keyboard Shortcuts.".into());
+    }
+}
+
+/// Keep user bindings and managed preferences during an explicit refresh.
+fn merge_preserved_user_sections(
+    default_bytes: Vec<u8>,
+    existing_path: &Path,
+    warnings: &mut Vec<String>,
+) -> Vec<u8> {
     let Ok(old_raw) = fs::read_to_string(existing_path) else {
         return default_bytes;
     };
-    let Ok(default_raw) = String::from_utf8(default_bytes.clone()) else {
-        return default_bytes;
-    };
-    let (Ok(old_doc), Ok(mut default_doc)) = (
+    let (Ok(mut old_doc), Some(mut default_doc)) = (
         old_raw.parse::<toml_edit::DocumentMut>(),
-        default_raw.parse::<toml_edit::DocumentMut>(),
+        std::str::from_utf8(&default_bytes)
+            .ok()
+            .and_then(|s| s.parse::<toml_edit::DocumentMut>().ok()),
     ) else {
-        return default_bytes;
+        warnings.push("Could not parse configuration. Preserved soopr.toml.".into());
+        return old_raw.into_bytes();
     };
+    let Ok(active) = crate::load_and_validate_config(existing_path) else {
+        warnings.push(
+            "Could not validate the current configuration and includes. Preserved soopr.toml."
+                .into(),
+        );
+        return old_raw.into_bytes();
+    };
+    migrate_focus(&mut old_doc, &active.keymap, warnings);
+    migrate_picker(&mut old_doc, &default_doc);
+
+    // Includes append binding arrays. Do not seed a second set on top of
+    // an explicitly configured group that lives entirely in another file.
+    for source in active.source_files.iter().skip(1) {
+        let Some(doc) = fs::read_to_string(source)
+            .ok()
+            .and_then(|s| s.parse::<toml_edit::DocumentMut>().ok())
+        else {
+            warnings.push("Could not read included bindings. Preserved soopr.toml.".into());
+            return old_raw.into_bytes();
+        };
+        for section in ["bind", "binde", "bindl", "bindel", "bindr", "bindm"] {
+            if doc.contains_key(section) && !old_doc.contains_key(section) {
+                default_doc.remove(section);
+            }
+        }
+    }
+    let mut kept_preferences = false;
+    for section in ["bind", "binde", "bindl", "bindel", "bindr", "bindm"] {
+        if let Some(bindings) = old_doc.get(section) {
+            if bindings.to_string().contains("hyprpicker") {
+                warnings.push(format!(
+                    "Preserved a custom or ambiguous hyprpicker binding in {section}."
+                ));
+            }
+            // Old table positions refer to a different document. Keep the
+            // whole keymap together after the refreshed non-binding sections.
+            let mut bindings = bindings.clone();
+            if let Some(tables) = bindings.as_array_of_tables_mut() {
+                for table in tables.iter_mut() {
+                    table.set_position(table.position().map(|p| p.saturating_add(isize::MAX / 2)));
+                }
+            }
+            default_doc.insert(section, bindings);
+            kept_preferences = true;
+        }
+    }
     let mut prefix_doc = toml_edit::DocumentMut::new();
     if let Some(inc) = old_doc.get("include")
         && default_doc.get("include").is_none()
@@ -318,7 +511,6 @@ fn merge_preserved_user_sections(default_bytes: Vec<u8>, existing_path: &Path) -
     {
         suffix_doc.insert("output", outputs.clone());
     }
-    let mut kept_preferences = false;
     for (section, key) in [
         ("workspace", "default_mode"),
         ("theme", "cursor_size"),
@@ -327,6 +519,7 @@ fn merge_preserved_user_sections(default_bytes: Vec<u8>, existing_path: &Path) -
         ("theme", "glass_opacity"),
         ("theme", "wallpaper_colors"),
         ("theme", "wallpaper_speed"),
+        ("theme", "signin_wallpaper"),
         ("appearance", "bar_position"),
         ("animations", "duration_scale"),
         ("animations", "enabled"),
@@ -368,13 +561,10 @@ fn merge_preserved_user_sections(default_bytes: Vec<u8>, existing_path: &Path) -
         default_doc.insert("swap", swap);
         kept_preferences = true;
     }
-    let default_raw = if kept_preferences {
-        default_doc.to_string()
-    } else if prefix_doc.is_empty() && suffix_doc.is_empty() {
+    if !kept_preferences && prefix_doc.is_empty() && suffix_doc.is_empty() {
         return default_bytes;
-    } else {
-        default_raw
-    };
+    }
+    let default_raw = default_doc.to_string();
     let mut parts = Vec::with_capacity(3);
     let p_str = prefix_doc.to_string();
     if !p_str.trim().is_empty() {
@@ -389,7 +579,8 @@ fn merge_preserved_user_sections(default_bytes: Vec<u8>, existing_path: &Path) -
     if crate::parse_and_validate_str(&candidate, existing_path).is_ok() {
         candidate.into_bytes()
     } else {
-        default_bytes
+        warnings.push("Could not validate refreshed configuration. Preserved soopr.toml.".into());
+        old_raw.into_bytes()
     }
 }
 
@@ -429,7 +620,7 @@ pub fn bootstrap_user_config_dir(
             DEFAULT_SOOPR_TOML,
         );
         if opts.update_configs && main_toml.exists() {
-            bytes = merge_preserved_user_sections(bytes, &main_toml);
+            bytes = merge_preserved_user_sections(bytes, &main_toml, &mut report.warnings);
             if let Some(bak) = backup_file_if_changed(&main_toml, &bytes, &bak_suffix)? {
                 report.backed_up_files.push(bak);
                 write_file_atomic(&main_toml, &bytes)?;
@@ -612,6 +803,175 @@ mod tests {
         DEFAULT_SWAYNC_CONFIG, DEFAULT_SWAYNC_STYLE, DEFAULT_WAYBAR_CONFIG, DEFAULT_WAYBAR_STYLE,
         adapt_swaync_backlight_device,
     };
+
+    #[test]
+    fn picker_is_unassigned_in_fresh_and_legacy_defaults() -> Result<(), crate::ConfigError> {
+        for source in [DEFAULT_SOOPR_TOML, ""] {
+            let cfg =
+                crate::parse_and_validate_str(source, std::path::Path::new("soopr.toml"))?.config;
+            assert!(
+                !cfg.bind
+                    .iter()
+                    .any(|b| b.mods == ["SUPER", "SHIFT"] && b.key.eq_ignore_ascii_case("p"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_resolves_only_identifiable_lock_conflicts() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = std::env::temp_dir().join(format!("soopr-focus-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let file = root.join("soopr.toml");
+        let new = r#"mods = ["SUPER", "ALT"]
+key = "l"
+action = { focus = "right" }"#;
+        let marker = "[[bind]]\nmods = [\"SUPER\", \"SHIFT\"]\nkey = \"h\"";
+        let block = r#"[[bind]]
+mods = ["SUPER"]
+key = "h"
+action = { focus = "left" }
+
+[[bind]]
+mods = ["SUPER", "ALT"]
+key = "l"
+action = { focus = "right" }
+
+[[bind]]
+mods = ["SUPER"]
+key = "k"
+action = { focus = "up" }
+
+[[bind]]
+mods = ["SUPER"]
+key = "j"
+action = { focus = "down" }
+
+"#;
+        let recent = DEFAULT_SOOPR_TOML.replacen(marker, &format!("{block}{marker}"), 1);
+        let old = recent.replace(new, &new.replace(", \"ALT\"", ""));
+        assert_ne!(old, DEFAULT_SOOPR_TOML);
+        let custom = "[[bind]]\nmods=['mod1','win']\nkey='L'\naction='exit'\n";
+        std::fs::write(root.join("keys.toml"), custom)?;
+        for (source, ambiguous) in [
+            (recent.clone(), false),
+            (old.clone(), false),
+            (old.replace("soopr-lock", "custom-lock"), true),
+            (format!("{old}\n{custom}"), true),
+            (format!("include=['keys.toml']\n{old}"), true),
+            (format!("{old}\n{custom}submap='media'\n"), false),
+            (
+                format!("{old}\n{}", custom.replace("[[bind]]", "[[bindr]]")),
+                false,
+            ),
+        ] {
+            std::fs::write(&file, source)?;
+            let mut warnings = Vec::new();
+            let result = super::merge_preserved_user_sections(
+                DEFAULT_SOOPR_TOML.as_bytes().to_vec(),
+                &file,
+                &mut warnings,
+            );
+            let text = std::str::from_utf8(&result)?;
+            assert_eq!(text.contains("key = \"h\"\naction = { focus"), ambiguous);
+            assert!(!text.contains(new));
+            assert_eq!(!warnings.is_empty(), ambiguous);
+            std::fs::write(&file, &result)?;
+            assert_eq!(
+                super::merge_preserved_user_sections(
+                    DEFAULT_SOOPR_TOML.as_bytes().to_vec(),
+                    &file,
+                    &mut warnings
+                ),
+                result
+            );
+        }
+        for modified in [
+            recent.replace(new, &new.replace("right", "left")),
+            recent.replace(new, &format!("# personal choice\n{new}")),
+            recent.replace("key = \"Right\"", "key = \"F9\""),
+            format!("include=['keys.toml']\n{recent}"),
+        ] {
+            std::fs::write(&file, modified)?;
+            let result = super::merge_preserved_user_sections(
+                DEFAULT_SOOPR_TOML.as_bytes().to_vec(),
+                &file,
+                &mut Vec::new(),
+            );
+            let text = std::str::from_utf8(&result)?;
+            assert!(text.contains("key = \"h\"\naction = { focus"));
+            assert!(text.contains("mods = [\"SUPER\", \"ALT\"]\nkey = \"l\""));
+        }
+        std::fs::write(&file, "include=['keys.toml']\n")?;
+        let result = super::merge_preserved_user_sections(
+            DEFAULT_SOOPR_TOML.as_bytes().to_vec(),
+            &file,
+            &mut Vec::new(),
+        );
+        std::fs::write(&file, result)?;
+        let cfg = crate::load_and_validate_config(&file)?;
+        assert_eq!(cfg.config.bind.len(), 1);
+        assert_eq!(std::fs::read_to_string(root.join("keys.toml"))?, custom);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn update_removes_only_the_stock_picker() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("soopr-picker-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let file = root.join("soopr.toml");
+        let marker = "[[bind]]\nmods = [\"SUPER\", \"SHIFT\"]\nkey = \"t\"";
+        let old = DEFAULT_SOOPR_TOML.replacen(marker, &format!("{}{marker}", super::OLD_PICKER), 1);
+        assert!(old.contains("hyprpicker"));
+        for (source, expected, warn) in [
+            (
+                old.replace("soopr-launcher", "my-launcher"),
+                "my-launcher",
+                false,
+            ),
+            (old.replace("hyprpicker", "my-picker"), "my-picker", false),
+            (old.replace("-a\"]", "-custom\"]"), "-custom", true),
+            (super::OLD_PICKER.to_string(), "hyprpicker", true),
+            (
+                old.replace(
+                    super::OLD_PICKER,
+                    &format!("# keep this shortcut\n{}", super::OLD_PICKER),
+                ),
+                "hyprpicker",
+                true,
+            ),
+            (
+                old.replace("key = \"p\"", "key = \"u\""),
+                "hyprpicker",
+                true,
+            ),
+        ] {
+            std::fs::write(&file, source)?;
+            let mut warnings = Vec::new();
+            let result = super::merge_preserved_user_sections(
+                DEFAULT_SOOPR_TOML.as_bytes().to_vec(),
+                &file,
+                &mut warnings,
+            );
+            let text = std::str::from_utf8(&result)?;
+            assert!(text.contains(expected));
+            assert_eq!(text.contains("hyprpicker"), warn);
+            assert_eq!(!warnings.is_empty(), warn);
+            std::fs::write(&file, &result)?;
+            assert_eq!(
+                super::merge_preserved_user_sections(
+                    DEFAULT_SOOPR_TOML.as_bytes().to_vec(),
+                    &file,
+                    &mut warnings
+                ),
+                result
+            );
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn desktop_commands_and_legacy_config() -> Result<(), crate::ConfigError> {
@@ -996,7 +1356,7 @@ action = { spawn = ["soopr-monitor"] }"#
         assert!(DEFAULT_SWAYNC_STYLE.contains("\"Inter\""));
         assert!(DEFAULT_SWAYNC_STYLE.contains("border-radius: 16px"));
 
-        // Waybar: adaptive scrim import, Inter sans-serif typography, dynamic numeric workspaces, and native clock.
+        // Waybar: adaptive scrim import, Inter sans-serif typography, dynamic numeric workspaces, and clock feed.
         assert!(DEFAULT_WAYBAR_STYLE.contains(".cache/soopr/theme/waybar.css"));
         assert!(DEFAULT_WAYBAR_STYLE.contains("\"Inter\""));
         assert!(DEFAULT_WAYBAR_STYLE.contains("@bar_bg"));
@@ -1032,12 +1392,10 @@ action = { spawn = ["soopr-monitor"] }"#
         assert!(DEFAULT_WAYBAR_CONFIG.contains(r#""tooltip-format": "Control Center""#));
         assert!(!DEFAULT_WAYBAR_CONFIG.contains("sooprtheme cycle --wallpaper"));
         assert!(DEFAULT_WAYBAR_STYLE.contains("\"JetBrains Mono\", monospace"));
-        assert!(DEFAULT_WAYBAR_CONFIG.contains("\"clock\""));
+        assert!(DEFAULT_WAYBAR_CONFIG.contains("\"custom/clock\""));
         assert!(!DEFAULT_WAYBAR_CONFIG.contains("{:%^a"));
         assert!(DEFAULT_WAYBAR_CONFIG.contains(r#""on-click": "soopr-clock""#));
-        assert!(
-            DEFAULT_WAYBAR_CONFIG.contains(r#""tooltip-format": "{:%A, %d %B %Y\n%I:%M:%S %p}""#)
-        );
+        assert!(DEFAULT_WAYBAR_CONFIG.contains(r#""exec": "exec soopr-clock --waybar 12""#));
         assert!(!DEFAULT_WAYBAR_CONFIG.contains("calendar"));
         assert!(DEFAULT_SOOPR_TOML.contains("passes = 5"));
 

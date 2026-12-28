@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import re
 import shlex
+from itertools import groupby
+from typing import NamedTuple
 
 
 # Local GTK controllers have no compositor bindings. Keep their scope explicit.
@@ -48,23 +50,27 @@ def describe(action):
         title = name.removeprefix("soopr-").replace("-", " ").title()
         group = "Applications"
         if name == "soopr-record":
-            return "Capture", "Screen recording", "Start or stop recording" if args == ["toggle"] else command
+            return "Capture", "Screen recording", "Start or stop recording" if args == ["toggle"] else "Record the screen"
         if name == "soopr-screenshot":
-            return "Capture", "Screenshot", "Capture " + (" ".join(args) or "screen")
+            modes = {"region": "Select a region", "window": "Capture a window"}
+            return "Capture", "Screenshot", modes.get(next(iter(args), ""), "Capture the screen")
         if name in ("wpctl", "playerctl", "brightnessctl"):
             if name == "wpctl":
                 title = ("Mute microphone" if "@DEFAULT_AUDIO_SOURCE@" in args else "Mute sound"
                          if "set-mute" in args else "Raise volume" if command.endswith("+") else "Lower volume")
             elif name == "playerctl":
-                title = "Media " + " ".join(args)
+                title = "Media " + (args[0].replace("-", " ") if args else "control")
             else:
                 title = "Increase brightness" if command.endswith("+") else "Decrease brightness"
             group = "Media and system"
         elif name == "sooprctl":
-            title = " ".join(args).removeprefix("dispatch ").replace("-", " ").capitalize()
+            title = ("Minimize focused window" if args == ["dispatch", "minimize-focused"]
+                     else "Compositor command")
             group = "Windows" if "minimize" in title.lower() else "Desktop"
         elif name in ("soopr-lock", "soopr-panel", "soopr-power", "sooprtheme", "soopr-wallpaper-picker"):
             group = "Desktop"
+            if name == "soopr-lock":
+                title = "Lock screen"
             if name == "sooprtheme":
                 title = "Cycle wallpaper" if "--wallpaper" in args else "Theme"
             if name == "soopr-panel" and "swaync" in args:
@@ -73,13 +79,23 @@ def describe(action):
             title = next((label for hint, label in (("firefox", "Web browser"), ("codium", "Code editor"),
                           ("waybar", "Toggle Waybar"), ("sooprtheme", "Choose theme")) if hint in command),
                          "Shell command")
-        return group, title or "Run command", command
+        return group, title or "Run command", ""
     title = re.sub(r"(?<!^)([A-Z])", r" \1", kind).capitalize()
     group = ("Workspaces" if "Workspace" in kind or "Special" in kind
              else "Session" if kind in ("Exit", "ReloadConfig", "Submap") else "Windows")
-    if isinstance(value, dict) and "follow" in value:
-        value = f"{value.get('index', value.get('name'))} · " + ("follow window" if value["follow"] else "stay here")
-    elif kind == "Resize":
+    if kind == "Workspace":
+        return group, "Switch workspace", f"Workspace {value}"
+    if kind == "ToggleSpecial":
+        return group, "Toggle special workspace", value
+    if kind in ("MoveToWorkspace", "MoveToSpecial"):
+        target = "workspace" if kind == "MoveToWorkspace" else "special workspace"
+        destination = value.get("index", value.get("name"))
+        behavior = "Follow the window" if value["follow"] else "Stay on this workspace"
+        return group, f"Move window to {target}", f"Workspace {destination} · {behavior}"
+    if kind in ("Focus", "Swap"):
+        return group, "Focus window" if kind == "Focus" else "Swap windows", value
+    if kind == "Resize":
+        title = "Resize window"
         value = f"Width {value['dx']:+g} px · height {value['dy']:+g} px"
     detail = {"ToggleSticky": "Show on every workspace", "ToggleAlwaysOnTop": "Keep above other windows",
               "FocusNext": "Cycle through windows", "Exit": "End the session",
@@ -88,16 +104,90 @@ def describe(action):
     return group, title, detail.get(kind, str(value) if value is not None else "Focused window")
 
 
+class Row(NamedTuple):
+    group: str
+    title: str
+    chord: str
+    detail: str = ""
+    tooltip: str = ""
+    aliases: str = ""
+
+
+def command(action):
+    return shlex.join(action["Spawn"]) if isinstance(action, dict) and "Spawn" in action else ""
+
+
+DIRECTIONS = ("Left", "Right", "Up", "Down")
+VIM = ("H", "L", "K", "J")
+
+
+def family(action, key):
+    """Only group conventional one-to-one mappings. Keep remaps explicit."""
+    if not isinstance(action, dict):
+        return None
+    kind, value = next(iter(action.items()))
+    if kind in ("Workspace", "MoveToWorkspace") and re.fullmatch("[0-9]", key):
+        index = value if kind == "Workspace" else value["index"]
+        if index == (int(key) or 10):
+            return kind, None if kind == "Workspace" else value["follow"]
+    if key in DIRECTIONS or key in VIM:
+        keys = DIRECTIONS if key in DIRECTIONS else VIM
+        direction = DIRECTIONS[keys.index(key)]
+        if kind in ("Focus", "Swap") and value == direction:
+            return kind, keys
+        if kind == "Resize":
+            dx, dy = value["dx"], value["dy"]
+            step = abs(dx) + abs(dy)
+            if step and (dx, dy) == {"Left": (-step, 0), "Right": (step, 0),
+                                     "Up": (0, -step), "Down": (0, step)}[direction]:
+                return kind, keys, step
+    return None
+
+
+def grouped(signature, prefix, hints, members):
+    if signature[0] in ("Workspace", "MoveToWorkspace"):
+        # Split at every gap. Zero represents ten, so only put it at
+        # the start of a range when the entire decimal set is present.
+        digits = sorted(map(int, members))
+        if len(digits) < 10 and digits[0] == 0:
+            yield members["0"]
+            digits.pop(0)
+        for _, run in groupby(enumerate(digits), lambda pair: pair[1] - pair[0]):
+            keys = [str(digit) for _, digit in run]
+            if len(keys) < 3:
+                yield from (members[k] for k in keys)
+                continue
+            note = "0 selects Workspace 10" if "0" in keys else f"Workspaces {keys[0]}–{keys[-1]}"
+            if signature[1] is not None:
+                note += " · Follow the window" if signature[1] else " · Stay on this workspace"
+            yield combine(prefix, f"{keys[0]}–{keys[-1]}", note, hints, [members[k] for k in keys])
+    else:
+        keys = [key for key in signature[1] if key in members]
+        if len(keys) == 1:
+            yield from members.values()
+            return
+        note = " / ".join(DIRECTIONS[signature[1].index(k)] for k in keys) if signature[1] == VIM else ""
+        if signature[0] == "Resize":
+            note = f"{signature[2]:g} px per step" + (" · " + note if note else "")
+        yield combine(prefix, " / ".join(keys), note, hints, [members[k] for k in keys])
+
+
+def combine(prefix, keys, note, hints, items):
+    aliases = " ".join(f"{item.chord} {item.detail}" for item in items)
+    return Row(items[0].group, items[0].title, prefix + keys,
+               " · ".join(filter(None, (note, *hints))), aliases=aliases)
+
+
 def rows(bindings, defaults):
     seen, actions, triggers = set(), set(), {}
     for entry in bindings:
         if "internal" in entry["action"]:
             title = entry["action"]["internal"]
-            yield "Global · Compositor", title, entry["chord"], {
+            yield Row("Global · Compositor", title, entry["chord"], {
                 "Switch virtual terminal": "On a TTY, also via XF86Switch_VT_1–12",
                 "Release input grabs": "Release pointer confinement and shortcut inhibition",
                 "Dismiss menu or preview": "When a compositor menu or preview is open",
-            }.get(title, "")
+            }.get(title, ""))
             continue
         flags = entry["flags"]
         key = entry["submap"], entry["chord"], flags["on_release"]
@@ -107,10 +197,11 @@ def rows(bindings, defaults):
         seen.add((key, action))
         actions.add(action)
         triggers.setdefault(key, []).append(entry)
+    families, alternatives = {}, {}
     for (submap, chord, release), entries in triggers.items():
         for index, item in enumerate(entries):
             group, title, detail = describe(item["action"])
-            hints = [detail]
+            hints = []
             if chord.endswith("Print"):
                 hints.append("Also SysRq or selective screenshot key when unused")
             if chord.endswith(("Num_Lock", "code:69")):
@@ -125,7 +216,23 @@ def rows(bindings, defaults):
                 hints.append("Also when locked")
             if len(entries) > 1:
                 hints.append("Conflict · later binding" if index else "Conflict · first match")
-            yield "Global · " + group, title, chord, " · ".join(hints)
+            row = Row("Global · " + group, title, chord, " · ".join(filter(None, (detail, *hints))),
+                      command(item["action"]))
+            mods, separator, key = chord.rpartition("+")
+            signature = family(item["action"], key)
+            if len(entries) == 1 and signature:
+                families.setdefault((signature, mods + separator, tuple(hints)), {})[key] = row
+            elif len(entries) == 1 and (row.tooltip or isinstance(item["action"], str)):
+                # Different arguments can produce the same display name.
+                # Only merge identical actions with identical scope and hints.
+                action = json.dumps(item["action"], sort_keys=True)
+                alternatives.setdefault((action, submap, row.detail), []).append(row)
+            else:
+                yield row
+    for items in alternatives.values():
+        yield items[0]._replace(chord=" / ".join(item.chord for item in items))
+    for (signature, prefix, hints), members in families.items():
+        yield from grouped(signature, prefix, hints, members)
     for item in defaults:
         if "internal" in item["action"]:
             continue
@@ -133,13 +240,14 @@ def rows(bindings, defaults):
         if action not in actions:
             actions.add(action)
             _, title, detail = describe(item["action"])
-            yield "Unbound · shipped actions", title, "Unbound", detail
+            yield Row("Unbound · shipped actions", title, "Unbound", detail, command(item["action"]))
     for app, keys in LOCAL.items():
         for chord, title in keys.items():
-            yield "Local · " + app, title, chord, ""
+            yield Row("Local · " + app, title, chord)
 
 
 def matches(query, row):
-    text = " ".join(row).casefold()
+    text = re.sub(r"\s*\+\s*", "+", " ".join(row).casefold())
     compact = re.sub(r"\s*\+\s*", "+", query.casefold())
-    return all(term in text for term in compact.split())
+    return all((re.search(r"(?<![\w+])" + re.escape(term) + r"(?!\w)", text)
+                if "+" in term or term.isdecimal() else term in text) for term in compact.split())

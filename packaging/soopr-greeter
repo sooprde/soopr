@@ -13,6 +13,7 @@ if __name__ == "__main__" and "--preview" not in sys.argv:
 
 import greetd_client as ipc
 import soopr_login as login
+import soopr_signin
 from soopr_ui import Gdk, Gio, GLib, Gtk
 
 
@@ -23,6 +24,7 @@ class Greeter:
         self.preview = preview
         self.conversation = ipc.Conversation(ipc.PreviewClient() if preview else ipc.GreetdClient())
         self.accepted = False
+        self.wallpaper = None
         users = ipc.human_users() or (["Preview"] if preview else [])
         self.manual = Gtk.Entry(placeholder_text="Username", text=users[0] if users else "")
         self.form.append(self.manual)
@@ -65,11 +67,39 @@ class Greeter:
             GLib.idle_add(self.prompt.feedback, text, kind == "error")
         login.work(lambda: self.conversation.submit(name, answer, ipc.SOOPR_SESSION, notify), self.finished)
 
+    def handoff(self):
+        app = self.window.get_application()
+        scale = self.wallpaper.scale if self.wallpaper else 1.
+        if not scale or not self.window.get_mapped():
+            app.quit()
+            return
+        duration = round(360 * scale)
+        start = GLib.get_monotonic_time()
+        stack = self.form.get_parent()
+        self.window.set_sensitive(False)
+
+        def tick(window, clock):
+            t = max(0., min(1., (clock.get_frame_time() - start) / (duration * 1000)))
+            progress = 1. - (1. - t) ** 3
+            stack.set_margin_bottom(round(32 * progress))
+            window.get_child().set_opacity(1. - progress)
+            if t >= 1.:
+                app.quit()
+                return False
+            return True
+
+        try:
+            # Also exit if the display is disconnected or stops sending frames.
+            GLib.timeout_add(duration + 150, app.quit)
+            self.window.add_tick_callback(tick)
+        except (GLib.Error, TypeError, RuntimeError):
+            app.quit()
+
     def finished(self, result):
         kind, text = result
         if kind == "success":
             self.accepted = True
-            self.window.get_application().quit()
+            self.handoff()
             return
         self.form.set_sensitive(True)
         pending = kind in ("visible", "secret")
@@ -108,6 +138,7 @@ def main(argv=None):
     app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
     config = login.system_config()
     view = None
+    pictures = []
 
     def activate(application):
         nonlocal view
@@ -122,12 +153,18 @@ def main(argv=None):
                 layer(background, monitor, True)
                 picture = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
                 picture.set_filename(login.wallpaper(config))
+                pictures.append(picture)
                 background.set_child(picture)
                 background.present()
             layer(window, monitors.get_item(0), False)
             window.connect("close-request", lambda *_: True)
         view = Greeter(window, config, args.preview, preset)
         window.present()
+        if pictures:
+            try:
+                view.wallpaper = soopr_signin.Wallpaper(pictures)
+            except RuntimeError:
+                pass
 
     def start(application):
         try:
@@ -137,6 +174,14 @@ def main(argv=None):
             raise
 
     app.connect("activate", start)
+    def stop(*_):
+        if view and view.wallpaper:
+            view.wallpaper.close()
+
+    app.connect("shutdown", stop)
+    from gi.repository import GLibUnix
+    import signal
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, app.quit)
     status = app.run([])
     if view:
         view.conversation.client.close()

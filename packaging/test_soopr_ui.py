@@ -509,11 +509,39 @@ class ShellTests(unittest.TestCase):
         self.assertFalse(view.matches)
         self.assertFalse(view.pinned)
 
+    def test_compact_grid_allocated_pitch_and_search(self):
+        for count in (8, 20, 50, 100):
+            apps = [launcher["Item"](f"Long Application Name {n}", f"app-{n}") for n in range(count)]
+            view, _ = self.launcher_view(apps)
+            view.resize(None, 1280, 800)
+            grid = view.stack.get_visible_child()
+            grid.allocate(1280, 600, -1, None)
+            def center(x, y):
+                tile = grid.get_child_at(x, y)
+                box = tile.get_child().get_child()
+                self.assertEqual(box.get_last_child().get_lines(), 2)
+                valid, bounds = box.get_first_child().compute_bounds(grid)
+                self.assertTrue(valid)
+                self.assertEqual(bounds.get_width(), 52)
+                return bounds.get_x() + 26, bounds.get_y() + 26
+            x, y = center(0, 0)
+            self.assertEqual(center(1, 0), (x + 120, y))
+            self.assertEqual(center(0, 1), (x, y + 120))
+            self.assertEqual(grid.get_width(), {8: 480, 20: 600, 50: 1200, 100: 1200}[count])
+            self.assertEqual(view.pages, 2 if count == 100 else 1)
+            view.show_page(1)
+            view.search.set_text("app-7")
+            self.assertEqual(view.page, 0)
+            self.assertEqual(view.matches, [a for a in apps if "app-7" in a.ident])
+            with patch.object(view, "launch") as launch:
+                view.first(None)
+                launch.assert_called_once_with(apps[7])
+
     def test_pages_and_close(self):
-        apps = [launcher["Item"](str(i), f"test-{i}") for i in range(36)]
+        apps = [launcher["Item"](str(i), f"test-{i}") for i in range(100)]
         view, _ = self.launcher_view(apps)
         w = view.window
-        for width, height, cols, rows, pages in [(1280, 720, 5, 3, 3), (1920, 1080, 7, 5, 2)]:
+        for width, height, cols, rows, pages in [(1280, 720, 10, 4, 3), (1920, 1080, 12, 7, 2)]:
             view.resize(None, width, height)
             self.assertEqual((view.cols, view.rows, view.pages), (cols, rows, pages))
             self.assertLess(w.get_child().measure(Gtk.Orientation.VERTICAL, width).minimum, height)

@@ -200,6 +200,7 @@ window#waybar > box {
     background-color: @bar_hover;
 }
 
+#custom-clock,
 #clock {
     background-color: transparent;
     color: @bar_fg;

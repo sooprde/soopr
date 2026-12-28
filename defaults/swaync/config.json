@@ -46,48 +46,48 @@
   ],
   "widget-config": {
     "buttons-grid": {
-      "buttons-per-row": 2,
+      "buttons-per-row": 4,
       "actions": [
         {
-          "label": "󰖩  Connectivity",
+          "label": "Connectivity",
           "type": "normal",
           "command": "sh -c 'swaync-client -cp -sw; exec soopr-quick-settings --mode connectivity --expand wifi'"
         },
         {
-          "label": "󰅶  Caffeine",
+          "label": "Caffeine",
           "type": "toggle",
           "command": "sooprctl caffeine toggle",
-          "update-command": "sh -c 'sooprctl caffeine status --json | grep -Eq \"\\\"enabled\\\"[[:space:]]*:[[:space:]]*true\" && echo true || echo false'"
+          "update-command": "sh -c 'set -f; sooprctl caffeine status --json | grep -Eq [[:punct:]]enabled[[:punct:]][[:space:]]*:[[:space:]]*true && echo true || echo false'"
         },
         {
-          "label": "󰖨  Night Light",
+          "label": "Night Light",
           "type": "toggle",
           "command": "sh -c 'swaync-client -cp -sw; sooprctl night-light set toggle --persist && exec soopr-quick-settings --mode nightlight'",
-          "update-command": "sh -c 'sooprctl night-light status --json | grep -Eq \"\\\"enabled\\\"[[:space:]]*:[[:space:]]*true\" && echo true || echo false'"
+          "update-command": "sh -c 'set -f; sooprctl night-light status --json | grep -Eq [[:punct:]]enabled[[:punct:]][[:space:]]*:[[:space:]]*true && echo true || echo false'"
         },
         {
-          "label": "󰖔  Do Not Disturb",
+          "label": "DND",
           "type": "toggle",
           "command": "swaync-client -d -sw",
           "update-command": "swaync-client -D -sw"
         },
         {
-          "label": "󰸉  Wallpaper",
+          "label": "Wallpaper",
           "type": "normal",
           "command": "soopr-wallpaper-picker"
         },
         {
-          "label": "󰒓  Settings",
+          "label": "Settings",
           "type": "normal",
           "command": "soopr-settings"
         },
         {
-          "label": "󰑓  Reload Config",
+          "label": "Reload",
           "type": "normal",
           "command": "sooprctl reload"
         },
         {
-          "label": "󰌾  Lock",
+          "label": "Lock",
           "type": "normal",
           "command": "sh -c 'swaync-client -cp -sw; soopr-lock || hyprlock'"
         }

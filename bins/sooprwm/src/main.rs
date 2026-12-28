@@ -198,6 +198,35 @@ fn install_lock_free_panic_hook() {
     }));
 }
 
+fn cached_theme(path: &std::path::Path) -> Option<ThemeGpuUniforms> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let mut bytes = Vec::new();
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    file.take(16384).read_to_end(&mut bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+// CSS can reload independently of ApplyTheme. Only reconcile the attached
+// material, leaving desktop palette, cursor and animation state to IPC.
+fn reconcile_bar(active: &mut ThemeGpuUniforms, cached: ThemeGpuUniforms) -> bool {
+    if cached.bar_colors.is_none()
+        || !cached.bar_alpha.is_some_and(|a| (0.0..=1.0).contains(&a))
+        || (active.bar_colors == cached.bar_colors && active.bar_alpha == cached.bar_alpha)
+    {
+        return false;
+    }
+    active.bar_colors = cached.bar_colors;
+    active.bar_alpha = cached.bar_alpha;
+    true
+}
+
 fn run_compositor(cli: Cli) -> Result<(), String> {
     let has_wayland_env = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let has_x11_env = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
@@ -294,6 +323,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         });
     }
 
+    let cache = soopr_config::default_xdg_cache_root().join("soopr/theme/uniforms.json");
     let config_watcher = if login {
         None
     } else {
@@ -345,11 +375,32 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
             }
         });
 
-        match ConfigWatcher::start(
+        let (bar_tx, bar_rx) = channel::<ThemeGpuUniforms>();
+        let _ = loop_handle.insert_source(bar_rx, |evt, (), state| {
+            if let ChannelEvent::Msg(cached) = evt
+                && reconcile_bar(&mut state.core.active_theme, cached)
+            {
+                for rt in state.core.outputs.values_mut() {
+                    rt.blur_state.invalidate_profile();
+                }
+                state.mark_full_redraw();
+            }
+        });
+        let watched = cache.clone();
+        if let Some(dir) = watched.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        match ConfigWatcher::start_with_companion(
             config_path.clone(),
             &initial_validated.watched_dirs,
             move |watch_evt| {
                 let _ = cfg_tx.send(watch_evt);
+            },
+            Some(cache.clone()),
+            move || {
+                if let Some(theme) = cached_theme(&watched) {
+                    let _ = bar_tx.send(theme);
+                }
             },
         ) {
             Ok(watcher) => {
@@ -470,15 +521,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     // The stylesheet can predate this session. Seed only the attached
     // surface tokens, preserving the configured fallback desktop color.
     let mut initial_theme = ThemeGpuUniforms::default();
-    if !login {
-        let cache = soopr_config::default_xdg_cache_root().join("soopr/theme/uniforms.json");
-        if let Ok(bytes) = fs::read(cache)
-            && let Ok(cached) = serde_json::from_slice::<ThemeGpuUniforms>(&bytes)
-        {
-            initial_theme.bar_colors = cached.bar_colors;
-            initial_theme.bar_alpha = cached.bar_alpha;
-            initial_theme.is_dark = cached.is_dark;
-        }
+    if !login && let Some(cached) = cached_theme(&cache) {
+        initial_theme.is_dark = cached.is_dark;
+        reconcile_bar(&mut initial_theme, cached);
     }
     let initial_palette =
         theme_to_anim_palette(&initial_theme, initial_validated.config.background_color);
@@ -736,6 +781,32 @@ mod tests {
     use clap::Parser;
 
     use super::{BackendChoice, Cli, ResolvedBackend, resolve_backend_choice};
+
+    #[test]
+    fn attached_material_tracks_css_without_restarting_theme_animation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut active = super::ThemeGpuUniforms::default();
+        let original = active.clone();
+        for name in ["dark", "light", "catppuccin-mocha", "catppuccin-latte"] {
+            let mut palette = soopr_theme::SemanticPalette::load_preset(
+                name,
+                &[],
+                soopr_theme::PolarityPolicy::Auto,
+            )?;
+            for alpha in [0.37, 0.55, 0.81] {
+                palette.set_surface_style("glass", Some(alpha));
+                let theme = palette.to_gpu_uniforms();
+                assert!(super::reconcile_bar(&mut active, theme.clone()));
+                assert_eq!(active.bar_colors, theme.bar_colors);
+                assert_eq!(active.bar_alpha, theme.bar_alpha);
+                assert_eq!(active.backdrop_srgb, original.backdrop_srgb);
+                assert_eq!(active.is_dark, original.is_dark);
+                assert!(!super::reconcile_bar(&mut active, theme));
+            }
+        }
+        assert!(!super::reconcile_bar(&mut active, original));
+        Ok(())
+    }
 
     #[test]
     fn greeter_requires_one_executable_and_system_config() -> Result<(), clap::Error> {

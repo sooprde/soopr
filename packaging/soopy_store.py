@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import soopr_version
 import xml.etree.ElementTree as ET
 
 TABS = (
@@ -784,7 +785,7 @@ def parse_soopr_catalog(raw) -> list[dict]:
             "summary": summary or "Soopr ecosystem module",
             "description": str(entry.get("description") or summary or "").strip(),
             "category": normalize_category(entry.get("category", "Utilities"), item_id, summary),
-            "version": str(entry.get("version") or "0.1.0").strip(),
+            "version": str(entry.get("version") or soopr_version.UNKNOWN).strip(),
             "size_label": str(entry.get("size_label") or "").strip(),
             "icon": str(entry.get("icon") or "soopy").strip(),
             "download_url": str(entry.get("download_url") or "").strip(),
@@ -856,6 +857,7 @@ SESSION_PACKAGES = frozenset(BUNDLED_UTILITIES) | {
 def installed_utilities(paths: SooprStorePaths, *, detect_system=False) -> list[StoreApp]:
     receipts = load_installed_soopr_state(paths.installed_state)
     apps = []
+    installed_release = None
     for pkg in sorted(BUNDLED_UTILITIES.keys() | receipts.keys()):
         receipt = receipts.get(pkg, {})
         if receipt.get("install_type") in ("theme", "meta"):
@@ -873,7 +875,10 @@ def installed_utilities(paths: SooprStorePaths, *, detect_system=False) -> list[
         name, summary, category = BUNDLED_UTILITIES.get(pkg, (
             receipt.get("name") or pkg, receipt.get("summary") or "Installed Soopr utility",
             receipt.get("category") or "Utilities"))
-        version = str(receipt.get("version") or "0.1.0")
+        if pkg in BUNDLED_UTILITIES and installed_release is None:
+            installed_release = soopr_version.installed_version()
+        version = str(receipt.get("version") or
+                      (installed_release if pkg in BUNDLED_UTILITIES else soopr_version.UNKNOWN))
         apps.append(StoreApp(pkg, str(name), str(summary), "soopr", category=str(category),
                              version=version, installed_version=version, icon_name=pkg,
                              install_type="bundled" if pkg in BUNDLED_UTILITIES else "local",

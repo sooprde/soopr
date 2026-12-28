@@ -52,10 +52,7 @@ use smithay::{
         presentation::Refresh,
     },
 };
-use smithay_drm_extras::{
-    display_info,
-    drm_scanner::{DrmScanEvent, DrmScanner},
-};
+use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use soopr_config::{OutputConfigEntry, OutputModeSelector, OutputTransformSpec, SooprConfig};
 use soopr_core::{
     animation::AnimTrack,
@@ -731,7 +728,7 @@ fn connector_connected(
         }
         let drm_dev = dev.drm_output_manager.device();
         let is_non_desktop = query_connector_non_desktop(drm_dev, connector.handle());
-        let edid = display_info::for_connector(drm_dev, connector.handle());
+        let edid = connector_edid(drm_dev, connector.handle());
         let make = edid
             .as_ref()
             .and_then(|i| i.make())
@@ -1847,6 +1844,28 @@ fn build_surface_dmabuf_feedback(
         render_feedback,
         scanout_feedback,
     })
+}
+
+// Keep using Smithay for connector scanning and the native EDID parser for
+// identification. Missing properties and unreadable blobs use the existing fallback.
+fn connector_edid(
+    device: &DrmDevice,
+    conn: connector::Handle,
+) -> Option<libdisplay_info::info::Info> {
+    let blob = device
+        .get_properties(conn)
+        .ok()?
+        .into_iter()
+        .find_map(|(handle, value)| {
+            let prop = device.get_property(handle).ok()?;
+            if prop.name().to_bytes() == b"EDID" {
+                prop.value_type().convert_value(value).as_blob()
+            } else {
+                None
+            }
+        })?;
+    let bytes = device.get_property_blob(blob).ok()?;
+    libdisplay_info::info::Info::parse_edid(&bytes).ok()
 }
 
 fn query_connector_non_desktop(drm_device: &DrmDevice, conn: connector::Handle) -> bool {

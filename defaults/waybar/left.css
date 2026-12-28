@@ -34,7 +34,7 @@ window#waybar.soopr-left #custom-soopr {
     background-repeat: no-repeat;
 }
 window#waybar.soopr-left #tray.empty { min-height: 0; margin: 0; }
-window#waybar.soopr-left #clock {
+window#waybar.soopr-left #custom-clock {
     min-width: 28px;
     font-family: "JetBrains Mono", monospace;
     font-weight: 700;
@@ -51,6 +51,6 @@ window#waybar.soopr-left #custom-soopr:hover,
 window#waybar.soopr-left #custom-launcher:hover,
 window#waybar.soopr-left #custom-clipboard:hover,
 window#waybar.soopr-left #wireplumber:hover,
-window#waybar.soopr-left #clock:hover {
+window#waybar.soopr-left #custom-clock:hover {
     background-color: @bar_hover;
 }

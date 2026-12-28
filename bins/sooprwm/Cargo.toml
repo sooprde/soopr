@@ -26,6 +26,7 @@ clap.workspace = true
 glam.workspace = true
 indexmap.workspace = true
 libc.workspace = true
+libdisplay-info.workspace = true
 mimalloc = { workspace = true, optional = true }
 profiling.workspace = true
 rustix.workspace = true

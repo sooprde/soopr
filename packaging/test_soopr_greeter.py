@@ -205,10 +205,12 @@ class Screens(unittest.TestCase):
             view.submit()
             view.lock.unlock.assert_not_called()
             self.assertTrue(view.prompt.entry.has_css_class("invalid"))
-            view.authenticate.return_value = True
+            captured = []
+            view.authenticate.side_effect = lambda value: captured.append(bytes(value)) or True
             view.prompt.entry.set_text("correct")
             view.submit()
-            view.authenticate.assert_called_with("correct")
+            self.assertEqual(captured, [b"correct"])
+            self.assertFalse(any(view.authenticate.call_args.args[0]))
             view.lock.unlock.assert_called_once()
 
     def test_no_users_and_no_swap(self):
@@ -343,6 +345,7 @@ setup_greeter
         if not (self.root / "target").exists():
             (self.root / "target").write_text("multi-user.target\n")
         env = dict(PATH="/usr/bin", HOME=str(self.root), PREFIX="/usr", fail=fail, preset=preset)
+        (self.root / "Cargo.toml").write_bytes((INSTALL.parent / "Cargo.toml").read_bytes())
         helper = self.root / "test-install.sh"
         helper.write_text(script)
         result = subprocess.run(["bash", helper], env=env, text=True, capture_output=True, timeout=10)

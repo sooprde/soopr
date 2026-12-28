@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Native ext-session-lock client. Only PAM success may unlock the session."""
 import os
-import pwd
+import weakref
 from pathlib import Path
 import sys
 
@@ -18,22 +18,20 @@ if __name__ == "__main__":
 
 import soopr_login as login
 from soopr_ui import Gdk, GLib, Gtk
+from soopr_auth import authenticate, verify_password
 
 
-def verify_password(client, user, password):
-    # GTK consumes Enter. Preserve spaces, composed characters and UTF-8 verbatim.
-    if any(ch in password for ch in ("\x00", "\n", "\r")):
-        return False
-    if client.authenticate(user, password, service="soopr-lock", resetcreds=False):
-        return True
-    # Only bad credentials should be reported as a mistyped password.
-    if client.code in (7, 10):  # PAM_AUTH_ERR, PAM_USER_UNKNOWN
-        return False
-    return None
+class Attempts:
+    """Shared by every lock surface. Only the GTK thread changes ownership."""
+    def __init__(self):
+        self.busy = False
+        self.views = weakref.WeakSet()
 
 
 class LockScreen:
-    def __init__(self, window, lock, authenticate):
+    def __init__(self, window, lock, authenticate, attempts=None):
+        self.attempts = attempts or Attempts()
+        self.attempts.views.add(self)
         self.lock, self.authenticate = lock, authenticate
         self.form, self.power = login.surface(window, {}, locked=True)
         self.prompt = login.Prompt(self.form, self.submit)
@@ -41,27 +39,50 @@ class LockScreen:
         window.connect("close-request", lambda *_: True)
 
     def submit(self):
-        if not self.lock.is_locked() or not self.form.get_sensitive():
+        if self.attempts.busy or not self.lock.is_locked():
             return
-        password = self.prompt.entry.get_text()
-        self.prompt.entry.set_text("")
-        self.form.set_sensitive(False)
+        entry = self.prompt.entry
+        if not entry.get_text_length():
+            return
+        self.attempts.busy = True
+        secret = bytearray(entry.get_text(), "utf-8")
+        for view in self.attempts.views:
+            view.prompt.entry.set_text("")
+            view.prompt.feedback("Checking…")
 
+        # Keep editing enabled during PAM's failure delay. Disabling the form
+        # discarded the beginning of a retry typed before PAM returned.
         def check():
             try:
-                return self.authenticate(password)
+                return self.authenticate(secret)
             except Exception:
                 return None
-        login.work(check, self.finished)
+            finally:
+                secret[:] = bytes(len(secret))
+
+        try:
+            login.work(check, self.finished)
+        except RuntimeError:
+            secret[:] = bytes(len(secret))
+            self.finished(None)
 
     def finished(self, success):
         if success is True:
-            self.lock.unlock()
-        else:
-            self.form.set_sensitive(True)
-            self.prompt.feedback("Incorrect password" if success is False else "Authentication unavailable", True)
-            if not self.power.open:
-                self.prompt.entry.grab_focus()
+            for view in self.attempts.views:
+                view.prompt.entry.set_text("")
+            if self.lock.is_locked():
+                self.lock.unlock()
+            return
+        self.attempts.busy = False
+        for view in self.attempts.views:
+            entry = view.prompt.entry
+            if entry.get_text_length():
+                view.prompt.feedback("Ready · Press Enter to retry")
+            else:
+                view.prompt.feedback("Incorrect password" if success is False
+                                     else "Authentication unavailable", True)
+            if not view.power.open:
+                entry.grab_focus_without_selecting()
 
 
 def main():
@@ -69,17 +90,14 @@ def main():
     Gtk.init()
     if not Gtk4SessionLock.is_supported() or not Path("/etc/pam.d/soopr-lock").is_file():
         os.execlp("hyprlock", "hyprlock")
-    user = pwd.getpwuid(os.getuid()).pw_name
+    attempts = Attempts()
     loop = GLib.MainLoop()
     lock = Gtk4SessionLock.Instance.new()
-
-    def authenticate(password):
-        return verify_password(pam.pam(), user, password)
 
     def monitor(instance, output):
         window = Gtk.Window(decorated=False, css_classes=["shell"])
         instance.assign_window_to_monitor(window, output)
-        LockScreen(window, lock, authenticate)
+        LockScreen(window, lock, authenticate, attempts)
         window.present()
 
     lock.connect("monitor", monitor)

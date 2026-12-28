@@ -105,10 +105,19 @@ if [ -n "${HOME:-}" ] && [ -d "${HOME}" ]; then
 fi
 
 # The compositor launches the Polkit agent in parallel with its theme daemon.
-# Publish GTK 3 files synchronously before either process can read them.
+# Reuse a complete theme on warm login. Cold or stale GTK settings must be
+# published before either process reads them. The daemon refreshes on startup.
 if command -v sooprtheme >/dev/null 2>&1; then
     export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:${XDG_CACHE_HOME:-$HOME/.cache}/soopr/theme"
-    sooprtheme reload --no-sync >/dev/null || echo "Could not prepare soopr GTK settings" >&2
+    theme_cache="${XDG_CACHE_HOME:-$HOME/.cache}/soopr/theme"
+    config_root="${XDG_CONFIG_HOME:-$HOME/.config}"
+    if [ ! -s "$theme_cache/state.json" ] || [ ! -s "$theme_cache/gtk3.css" ] ||
+       [ ! -s "$theme_cache/gtk4.css" ] || [ ! -s "$theme_cache/waybar.css" ] ||
+       [ ! -s "$config_root/gtk-3.0/settings.ini" ] || [ ! -s "$config_root/gtk-3.0/gtk.css" ] ||
+       [ "$config_root/soopr/soopr.toml" -nt "$theme_cache/state.json" ] ||
+       [ "$SOOPRWM_BIN" -nt "$theme_cache/state.json" ]; then
+        sooprtheme reload --no-sync >/dev/null || echo "Could not prepare soopr GTK settings" >&2
+    fi
 fi
 
 exec "${SOOPRWM_BIN}" --backend tty "$@"

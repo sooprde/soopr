@@ -1,12 +1,41 @@
 #!/usr/bin/env python3
 """Transient Waybar calendar and local clock."""
+import sys
+
+
+def waybar_text(now, mode, seconds):
+    # One instant for both strings, including across midnight. Waybar escapes
+    # the JSON strings before handing them to GTK's text tooltip.
+    hour = "%I:%M" if mode == "12" else "%H:%M"
+    suffix = " %p" if mode == "12" else ""
+    bar = "%H\n%M" if mode == "left" else "%a " + hour + (":%S" if seconds else "") + suffix
+    return {"text": now.strftime(bar),
+            "tooltip": now.strftime("%A, %d %B %Y\n" + hour + ":%S" + suffix)}
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--waybar"]:
+    import datetime
+    import json
+    import locale
+    import signal
+    import time
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        locale.setlocale(locale.LC_TIME, "")
+    except locale.Error:
+        pass
+    while True:
+        data = waybar_text(datetime.datetime.now(), sys.argv[2], "--seconds" in sys.argv)
+        print(json.dumps(data), flush=True)
+        time.sleep(1 - time.time() % 1)
+
+
 import calendar
 from datetime import date, datetime, timedelta
 import math
 import os
 from pathlib import Path
 import subprocess
-import sys
 from threading import Thread
 import tomllib
 

@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import soopr_ui as ui
 from soopr_ui import Gdk, GLib, Gtk
 import soopy_store as store
+import release_fixture as release
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
@@ -664,15 +665,14 @@ class InstallerBatch4Tests(unittest.TestCase):
             rel_dir.mkdir()
             build_dir.mkdir()
 
+            # Distinct native executables exercise the same ELF checks as releases.
             for bin_name in ("sooprwm", "sooprctl", "sooprtheme"):
-                exe = build_dir / bin_name
-                exe.write_text(f"#!/bin/sh\necho mock-{bin_name}\n", encoding="utf-8")
-                exe.chmod(0o755)
+                release.binary(build_dir / bin_name)
 
-            tar_path = rel_dir / "soopr-v0.1.0-x86_64.tar.gz"
+            tar_path = rel_dir / f"soopr-v{release.VERSION}-x86_64.tar.gz"
             with tarfile.open(tar_path, "w:gz") as tf:
                 for bin_name in ("sooprwm", "sooprctl", "sooprtheme"):
-                    tf.add(build_dir / bin_name, arcname=f"soopr-v0.1.0/{bin_name}")
+                    tf.add(build_dir / bin_name, arcname=f"soopr-v{release.VERSION}/{bin_name}")
 
             digest = hashlib.sha256(tar_path.read_bytes()).hexdigest()
             sha_path = Path(f"{tar_path}.sha256")
@@ -718,7 +718,8 @@ class InstallerBatch4Tests(unittest.TestCase):
             ]
             for path in expected_files:
                 self.assertTrue(path.is_file(), msg=f"missing staged file {path}")
-            self.assertIn("mock-sooprwm", (dest_good / "usr/local/bin/sooprwm").read_text())
+            for binary in build_dir.iterdir():
+                self.assertEqual(binary.read_bytes(), (dest_good / "usr/local/bin" / binary.name).read_bytes())
 
             # 2. Mismatched SHA256 strictly aborts installation and stages nothing.
             sha_path.write_text(f"{'f' * 64}  {tar_path.name}\n", encoding="utf-8")

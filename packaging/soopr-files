@@ -25,7 +25,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gsk, Gtk, Pango
 
 APP_ID = "soopr-files"
 PICKER_ID = "soopr-files-picker"
@@ -70,9 +70,8 @@ window.soopr-files {
     border-radius: 0;
 }
 .soopr-files .toolbar {
-    background: alpha(@window_fg_color, .04);
-    border-bottom: 1px solid @soopr_panel_border;
-    padding: 8px 12px;
+    background: transparent;
+    padding: 10px 12px;
 }
 .soopr-files .subbar {
     background: alpha(@window_fg_color, .03);
@@ -84,10 +83,14 @@ window.soopr-files {
     border-bottom: 1px solid alpha(@warning_color, .30);
     padding: 7px 14px;
 }
+/* Let GTK resolve the actual RGBA for the shared fill, then restore
+   foreground inheritance for the two children. */
+.soopr-files .connected { color: @soopr_panel_bg; }
+.soopr-files .connected > * { color: @window_fg_color; }
 .soopr-files .sidebar {
-    background: @soopr_card_bg;
-    border-right: 1px solid @soopr_panel_border;
-    padding: 12px 9px;
+    background: transparent;
+    border: none;
+    padding: 8px 9px;
 }
 .soopr-files .sidebar-heading {
     font-size: 10.5px;
@@ -155,8 +158,11 @@ window.soopr-files {
     background: alpha(@window_fg_color, .10);
 }
 .soopr-files button.nav-row.active-place {
-    background: alpha(@accent_bg_color, .22);
+    background: transparent;
     font-weight: 600;
+}
+.soopr-files button.nav-row.active-place:hover {
+    color: @accent_bg_color;
 }
 .soopr-files button.eject-btn {
     background: transparent;
@@ -271,8 +277,8 @@ window.soopr-files {
     padding: 2px;
 }
 .soopr-files .list-header {
-    background: alpha(@window_fg_color, .03);
-    border-bottom: 1px solid @soopr_panel_border;
+    background: transparent;
+    border-bottom: 1px solid alpha(@window_fg_color, .12);
     padding: 4px 14px;
 }
 .soopr-files button.col-btn {
@@ -620,6 +626,137 @@ def decode_thumbnail_pixbuf(path: Path, pixel_size: int) -> GdkPixbuf.Pixbuf | N
         return None
 
 
+def location_path(path):
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return Path(os.path.abspath(path))
+
+
+def material_overlay(base):
+    """Source-over contribution for +18 points, retaining headroom at high alpha."""
+    return min(.55, .18 / max(.001, 1 - base))
+
+
+def connected_path(seam, width, height, row):
+    """Clockwise outline. Rational quadratic quarter circles share tangents
+    with the straight edges, including the two inward shoulders."""
+    path = Gsk.PathBuilder.new()
+    corner = min(16., height / 2, (width - seam) / 2)
+    upper = lower = corner
+    if row:
+        y, size = row
+        top, bottom = max(0., y), min(height, y + size)
+        visible = max(0., bottom - top)
+        # Collapse a clipped tab into the spine at the viewport boundary.
+        # Never stretch it to reach an offscreen row.
+        reach = (seam - 9) * min(1., visible / max(1., size)) ** 2
+        if reach >= 1:
+            upper, lower = min(corner, top / 2), min(corner, (height - bottom) / 2)
+            lip = min(12., visible / 2, reach / 2)
+            above, below = min(lip, upper), min(lip, lower)
+            end = seam - reach
+        else:
+            row = None
+
+    def arc(cx, cy, x, y):
+        path.conic_to(cx, cy, x, y, math.sqrt(.5))
+
+    path.move_to(seam + upper, 0)
+    path.line_to(width - corner, 0)
+    arc(width, 0, width, corner)
+    path.line_to(width, height - corner)
+    arc(width, height, width - corner, height)
+    path.line_to(seam + lower, height)
+    arc(seam, height, seam, height - lower)
+    if row:
+        path.line_to(seam, bottom + below)
+        arc(seam, bottom, seam - below, bottom)
+        path.line_to(end + lip, bottom)
+        arc(end, bottom, end, bottom - lip)
+        path.line_to(end, top + lip)
+        arc(end, top, end + lip, top)
+        path.line_to(seam - above, top)
+        arc(seam, top, seam, top - above)
+    path.line_to(seam, upper)
+    arc(seam, 0, seam + upper, 0)
+    path.close()
+    return path.to_path()
+
+
+class ConnectedSplit(Gtk.Box):
+    """One retained fill under both children, in logical GTK coordinates."""
+    __gtype_name__ = "SooprFilesConnectedSplit"
+
+    def __init__(self, motion):
+        super().__init__(hexpand=True, vexpand=True, css_classes=["connected"])
+        self.motion = motion
+        self.selected = self.current = self.origin = None
+        self.tick = 0
+        self.connect("unmap", self.stop)
+
+    def stop(self, *_):
+        if self.tick:
+            self.remove_tick_callback(self.tick)
+            self.tick = 0
+        self.origin = None
+
+    def select(self, button):
+        if button == self.selected:
+            return
+        if self.selected:
+            self.selected.remove_css_class("active-place")
+        self.selected = button
+        self.stop()
+        if button:
+            button.add_css_class("active-place")
+            if self.current and self.get_mapped() and self.motion.scale:
+                self.origin = self.current
+                self.started = None
+                self.tick = self.add_tick_callback(self.advance)
+        else:
+            self.current = None
+        self.queue_draw()
+
+    def progress(self):
+        now = GLib.get_monotonic_time()
+        if self.started is None:
+            self.started = now
+        return min(1., (now - self.started) / max(1., 190000 * self.motion.scale))
+
+    def advance(self, *_):
+        self.queue_draw()
+        if self.progress() < 1:
+            return GLib.SOURCE_CONTINUE
+        self.origin = None
+        self.tick = 0
+        return GLib.SOURCE_REMOVE
+
+    def do_snapshot(self, snapshot):
+        scroll = self.get_first_child()
+        valid, canvas = self.get_last_child().compute_bounds(self)
+        seam = canvas.get_x() if valid else 0
+        width, height = self.get_width() - 8, self.get_height()
+        if seam > 9 and width > seam and height > 0:
+            row = None
+            if self.selected:
+                valid, rect = self.selected.compute_bounds(self)
+                if valid and rect.get_height() > 0:
+                    offset = scroll.get_vadjustment().get_value()
+                    # Interpolate in scroll content coordinates, so scrolling
+                    # moves the tab and its label in the very same frame.
+                    target = (rect.get_y() + offset, rect.get_height())
+                    if self.origin and self.origin[0] < offset + height and sum(self.origin) > offset:
+                        t = 1 - (1 - self.progress()) ** 3
+                        target = tuple(a + (b - a) * t for a, b in zip(self.origin, target))
+                    self.current = target
+                    row = target[0] - offset, target[1]
+            color = self.get_color()
+            color.alpha = material_overlay(color.alpha)
+            snapshot.append_fill(connected_path(seam, width, height, row), Gsk.FillRule.WINDING, color)
+        Gtk.Box.do_snapshot(self, snapshot)
+
+
 class SooprFilesWindow(Gtk.ApplicationWindow):
     __gtype_name__ = "SooprFilesApplicationWindow"
 
@@ -750,6 +887,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             Thread(target=self._thumb_worker_loop, daemon=True).start()
 
         self._refresh_places_ui()
+        self._refresh_devices_ui()
         self.reload_directory(reset_scroll=True)
 
         if auto_load_devices:
@@ -768,8 +906,9 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
 
     def _on_theme_changed(self, _monitor, file, other, *_):
         changed = {f.get_basename() for f in (file, other) if f}
-        if "gtk4.css" in changed:
+        if "gtk4.css" in changed and not self.closed:
             self.load_style()
+            self.split.queue_draw()
 
     def load_style(self):
         try:
@@ -1006,7 +1145,9 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
         panel.append(self.trash_revealer)
 
         # 4. Main Split: Translucent Sidebar + Main File Canvas
-        split = Gtk.Box(hexpand=True, vexpand=True)
+        self.split = split = ConnectedSplit(self.soopr_motion)
+        self.place_rows = []
+        self.device_rows = []
 
         sidebar_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         sidebar_inner.append(make_label("PLACES", "sidebar-heading"))
@@ -1034,6 +1175,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             child=sidebar_inner,
         )
         split.append(self.sidebar_scroll)
+        self.sidebar_scroll.get_vadjustment().connect("value-changed", lambda *_: split.queue_draw())
 
         # Main Canvas Holder (also hosts persistent right-click Gtk.Popover)
         self.canvas_host = Gtk.Box(
@@ -1045,10 +1187,14 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
         self.context_popover.set_parent(self.canvas_host)
 
         self.view_stack = Gtk.Stack(
+            margin_top=6, margin_bottom=6, margin_end=14,
             hexpand=True,
             vexpand=True,
-            transition_type=Gtk.StackTransitionType.NONE,
+            transition_type=Gtk.StackTransitionType.CROSSFADE,
+            transition_duration=140,
         )
+        self.soopr_motion.register(self.view_stack)
+        self.view_stack.connect("notify::transition-running", self._release_previous_view)
 
         # 4a. Grid View
         self.flowbox = Gtk.FlowBox(
@@ -1078,16 +1224,16 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
         self.col_name_btn.connect("clicked", lambda *_: self.toggle_column_sort("name"))
         list_hdr.append(self.col_name_btn)
 
-        self.col_type_btn = pointer(Gtk.Button(label="Type", width_request=132, halign=Gtk.Align.START,
+        self.col_type_btn = pointer(Gtk.Button(label="Type", width_request=104, halign=Gtk.Align.START,
                                                 css_classes=["col-btn"]))
         self.col_type_btn.connect("clicked", lambda *_: self.toggle_column_sort("type"))
         list_hdr.append(self.col_type_btn)
 
-        self.col_size_btn = pointer(Gtk.Button(label="Size", width_request=96, halign=Gtk.Align.END, css_classes=["col-btn"]))
+        self.col_size_btn = pointer(Gtk.Button(label="Size", width_request=68, halign=Gtk.Align.END, css_classes=["col-btn"]))
         self.col_size_btn.connect("clicked", lambda *_: self.toggle_column_sort("size"))
         list_hdr.append(self.col_size_btn)
 
-        self.col_mod_btn = pointer(Gtk.Button(label="Modified", width_request=144, halign=Gtk.Align.END, css_classes=["col-btn"]))
+        self.col_mod_btn = pointer(Gtk.Button(label="Modified", width_request=122, halign=Gtk.Align.END, css_classes=["col-btn"]))
         self.col_mod_btn.connect("clicked", lambda *_: self.toggle_column_sort("modified"))
         list_hdr.append(self.col_mod_btn)
         list_page.append(list_hdr)
@@ -1294,6 +1440,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             return True
 
         self.closed = True
+        self.split.stop()
         for timer_attr in ("search_timer", "dir_reload_timer", "toast_timer", "pulse_timer"):
             tid = getattr(self, timer_attr, 0)
             if tid:
@@ -1549,7 +1696,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
         while child := self.places_box.get_first_child():
             self.places_box.remove(child)
 
-        cur = self.current_dir
+        self.place_rows.clear()
         for place in self.places:
             if self.picker and place.is_trash:
                 continue
@@ -1559,12 +1706,8 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
                 make_label(place.label, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
             )
             btn = pointer(Gtk.Button(child=row_body, css_classes=["nav-row"]))
-            try:
-                active = cur.resolve() == place.path.resolve()
-            except OSError:
-                active = cur == place.path
-            if active:
-                btn.add_css_class("active-place")
+            path = self.trash_root / "files" if place.is_trash else place.path
+            self.place_rows.append((location_path(path), btn))
             btn.connect("clicked", lambda _b, p=place: self._activate_place(p))
             self.places_box.append(btn)
 
@@ -1588,7 +1731,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
 
         self.devices_heading.set_visible(any(d.mount_point for d in self.devices))
         self.partitions_heading.set_visible(any(not d.mount_point for d in self.devices))
-        cur = self.current_dir
+        self.device_rows.clear()
         for dev in self.devices:
             outer = Gtk.Box(spacing=3)
             info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
@@ -1614,11 +1757,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
                 )
             )
             if dev.mount_point:
-                try:
-                    if cur.resolve() == Path(dev.mount_point).resolve():
-                        btn.add_css_class("active-place")
-                except OSError:
-                    pass
+                self.device_rows.append((location_path(Path(dev.mount_point)), btn))
             btn.connect("clicked", lambda _b, d=dev: self._activate_device(d))
             outer.append(btn)
 
@@ -1635,6 +1774,17 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
                 outer.append(ej)
 
             (self.devices_box if dev.mount_point else self.partitions_box).append(outer)
+
+        self._select_location()
+
+    def _select_location(self):
+        # The deepest containing place wins. A mount at / must not mask
+        # Home, XDG folders, Trash or a more specific mounted volume.
+        current = location_path(self.current_dir)
+        rows = self.place_rows + self.device_rows
+        matches = ((root, btn) for root, btn in rows if current.is_relative_to(root))
+        chosen = max(matches, key=lambda pair: len(pair[0].parts), default=None)
+        self.split.select(chosen[1] if chosen else None)
 
     def _activate_device(self, dev: core.MountedDevice):
         if dev.mount_point and Path(dev.mount_point).is_dir():
@@ -1848,7 +1998,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
         else:
             self.list_btn.add_css_class("selected")
             self.grid_btn.remove_css_class("selected")
-        self._render_entries()
+        self._render_entries(switching=True)
 
     def toggle_hidden_files(self):
         self.show_hidden = not self.show_hidden
@@ -1942,6 +2092,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             core.ensure_trash_dirs(self.trash_root)
 
         self.listing_gen += 1
+        read_error = None
         try:
             entries, hidden_omitted = core.list_directory(
                 cur,
@@ -1953,8 +2104,9 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
                 trash_root=self.trash_root,
             )
         except OSError as err:
+            read_error = str(err)
             self.show_toast(f"Cannot read folder: {err}", error=True)
-            return
+            entries, hidden_omitted = [], 0
 
         if self.picker == "wallpaper":
             entries = [e for e in entries if e.is_dir or e.path.suffix.lower() in ui.WALLPAPER_MEDIA]
@@ -1988,11 +2140,13 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
 
         self.trash_revealer.set_reveal_child(self.in_trash and not self.picker)
         self._rebuild_breadcrumbs()
-        self._refresh_places_ui()
-        self._refresh_devices_ui()
+        self._select_location()
         self._update_column_headers()
         self._watch_current_directory()
         self._render_entries(reset_scroll=reset_scroll)
+        if read_error:
+            self.empty_title_lbl.set_text("Cannot read folder")
+            self.empty_sub_lbl.set_text("Check its permissions or choose another location.")
         self._update_statusbar()
 
     def _update_column_headers(self):
@@ -2005,12 +2159,24 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
     # --------------------------------------------------------------------------
     # Rendering Grid & List Views + Selection Model
     # --------------------------------------------------------------------------
-    def _render_entries(self, *, reset_scroll: bool = False):
+    @staticmethod
+    def _clear_view(box):
+        while child := box.get_first_child():
+            box.remove(child)
+
+    def _release_previous_view(self, *_):
+        if not self.view_stack.get_transition_running():
+            self._clear_view(self.list_rows_box if self.view_mode == "grid" else self.flowbox)
+
+    def _render_entries(self, *, reset_scroll: bool = False, switching: bool = False):
+        # Only retain the outgoing widgets for a view switch in this folder.
+        # A navigation must discard both old listings immediately.
         self.item_widgets.clear()
-        while child := self.flowbox.get_first_child():
-            self.flowbox.remove(child)
-        while child := self.list_rows_box.get_first_child():
-            self.list_rows_box.remove(child)
+        self._clear_view(self.flowbox if self.view_mode == "grid" else self.list_rows_box)
+        if not switching:
+            self._clear_view(self.list_rows_box if self.view_mode == "grid" else self.flowbox)
+        transition = Gtk.StackTransitionType
+        self.view_stack.set_transition_type(transition.CROSSFADE if switching else transition.NONE)
 
         if not self.entries:
             q = self.search_entry.get_text().strip()
@@ -2056,6 +2222,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             self.view_stack.set_visible_child_name("list")
             if reset_scroll:
                 self.list_scroll.get_vadjustment().set_value(0.0)
+        self._release_previous_view()
 
     def _build_grid_tile(self, idx: int, entry: core.FileEntry, *, is_cut: bool) -> Gtk.Widget:
         classes = ["grid-tile"]
@@ -2134,14 +2301,14 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             )
         row.append(name_col)
 
-        row.append(make_label(entry.type_label, "meta", width_request=132, max_width_chars=15,
+        row.append(make_label(entry.type_label, "meta", width_request=104, max_width_chars=12,
                               ellipsize=Pango.EllipsizeMode.END, valign=Gtk.Align.CENTER))
         size_txt = "—" if entry.is_dir else core.human_size(entry.size)
         row.append(
             make_label(
                 size_txt,
                 "meta",
-                width_request=96,
+                width_request=68,
                 xalign=1.0,
                 valign=Gtk.Align.CENTER,
             )
@@ -2151,7 +2318,7 @@ class SooprFilesWindow(Gtk.ApplicationWindow):
             make_label(
                 mod_txt,
                 "meta",
-                width_request=144,
+                width_request=122,
                 xalign=1.0,
                 valign=Gtk.Align.CENTER,
             )

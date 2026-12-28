@@ -2,6 +2,7 @@
 """Paged desktop applications and user-owned file shortcuts."""
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -58,7 +59,7 @@ window.shell.launcher {
 }
 .launcher .custom-icon { border-radius: 22%; }
 .launcher .caption {
-    font-size: 13px; font-weight: 600; padding: 2px 7px;
+    font-size: 13px; font-weight: 600; padding: 0;
     color: white; background: transparent; text-shadow: 0 1px 3px rgba(0,0,0,.9);
 }
 .launcher .pin { color: white; }
@@ -115,7 +116,7 @@ def catalog():
     for key in VISIBLE_TOOLS - installed:
         if shutil.which(key):
             items.append(Item(ui.SYSTEM[key], key))
-    return sorted(items, key=lambda item: item.name.casefold())
+    return sorted(items, key=lambda item: (item.name.casefold(), item.key))
 
 
 def filtered(apps, shortcuts, query, hidden=(), pinned=()):
@@ -208,9 +209,22 @@ def custom_icon(value, size, scale):
     return clip
 
 
+PITCH = 120
+ICON = 52
+
+
 def layout(width, height):
-    return (max(1, min(7, width // 215)), max(1, min(5, (height - 160) // 152)),
-            max(32, min(68, height // 15, width // 24)))
+    # GTK surface allocations are already logical. Reserve search, page
+    # strip, root spacing and the same margins used by resize().
+    chrome = 108 + max(8, height // 18) + max(4, height // 24)
+    return (max(1, min(12, (width - 64) // PITCH)),
+            max(1, (height - chrome) // PITCH), ICON)
+
+
+def page_columns(length, cols, rows):
+    # Balance short catalogues without creating an extra page. Retain
+    # the same column count across pages of a larger catalogue.
+    return min(cols, max(1, math.ceil(length / rows), math.ceil(math.sqrt(length * 1.25))))
 
 
 class Launcher:
@@ -249,7 +263,7 @@ class Launcher:
         head.append(add)
         self.head = head
         root.append(head)
-        self.stack = Gtk.Stack(vexpand=True, transition_duration=260,
+        self.stack = Gtk.Stack(vexpand=True, transition_duration=170,
                                hhomogeneous=False, vhomogeneous=False)
         window.soopr_motion.register(self.stack)
         root.append(self.stack)
@@ -279,9 +293,8 @@ class Launcher:
         self.cols, self.rows, self.size = layout(width, height)
         self.head.set_margin_top(max(8, height // 18))
         self.dots.set_margin_bottom(max(4, height // 24))
-        self.stack.set_margin_start(max(0, width // 12))
-        self.stack.set_margin_end(max(0, width // 12))
-        self.show_page(0, reset=True)
+        self.stack.set_margin_top(10)
+        self.show_page(0, reset=True, animate=False)
 
     def choose(self, menu, folder, icon=""):
         try:
@@ -515,7 +528,7 @@ class Launcher:
             self.launch(self.matches[self.page * self.cols * self.rows])
 
     def tile(self, item):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         image = None
         if override := self.icons.get(item.key):
             try:
@@ -528,7 +541,8 @@ class Launcher:
         image.set_halign(Gtk.Align.CENTER)
         box.append(image)
         box.append(Gtk.Label(label=item.name, ellipsize=Pango.EllipsizeMode.END,
-                             max_width_chars=15, single_line_mode=True, halign=Gtk.Align.CENTER,
+                             wrap=True, lines=2, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                             max_width_chars=1, justify=Gtk.Justification.CENTER,
                              css_classes=["caption"]))
         overlay = Gtk.Overlay(child=box)
         if item.key in self.pinned:
@@ -537,10 +551,9 @@ class Launcher:
             pin.set_halign(Gtk.Align.END)
             pin.set_valign(Gtk.Align.START)
             overlay.add_overlay(pin)
-        side = self.size + 64
         tile = ui.button(child=overlay, css_classes=["tile"], halign=Gtk.Align.CENTER,
-                         width_request=side, height_request=side,
-                         valign=Gtk.Align.CENTER, hexpand=True, vexpand=True,
+                         width_request=PITCH, height_request=PITCH,
+                         valign=Gtk.Align.CENTER,
                          tooltip_text=item.path or item.name)
         tile.connect("clicked", lambda _: self.launch(item))
 
@@ -563,7 +576,7 @@ class Launcher:
                     self.stack.remove(child)
                 child = following
 
-    def show_page(self, page, reset=False):
+    def show_page(self, page, reset=False, *, animate=True):
         count = self.cols * self.rows
         if reset:
             self.matches = filtered(self.apps, self.shortcuts, self.search.get_text(),
@@ -574,14 +587,14 @@ class Launcher:
             return
         self.status.set_visible(False)
         transition = Gtk.StackTransitionType
-        self.stack.set_transition_type(transition.NONE if reset else transition.CROSSFADE)
+        self.stack.set_transition_type(transition.CROSSFADE if animate else transition.NONE)
         self.page = page
-        grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True)
+        grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True,
+                        halign=Gtk.Align.CENTER, valign=Gtk.Align.START)
         items = self.matches[page * count:(page + 1) * count]
-        if len(items) < count:
-            grid.attach(Gtk.Box(hexpand=True, vexpand=True), self.cols - 1, self.rows - 1, 1, 1)
+        columns = page_columns(len(self.matches), self.cols, self.rows)
         for i, item in enumerate(items):
-            grid.attach(self.tile(item), i % self.cols, i // self.cols, 1, 1)
+            grid.attach(self.tile(item), i % columns, i // columns, 1, 1)
         if not self.matches:
             self.error("No results")
         self.stack.add_child(grid)

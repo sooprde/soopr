@@ -43,6 +43,24 @@ impl ConfigWatcher {
     where
         F: Fn(ConfigWatchEvent) + Send + Sync + 'static,
     {
+        Self::start_with_companion(
+            root_config_path,
+            initial_watched_dirs,
+            on_event,
+            None,
+            || {},
+        )
+    }
+
+    /// Observe an atomically replaced companion on the same worker. Changes to
+    /// that file do not reparse the configuration or trigger a config reload.
+    pub fn start_with_companion(
+        root_config_path: PathBuf,
+        initial_watched_dirs: &[PathBuf],
+        on_event: impl Fn(ConfigWatchEvent) + Send + Sync + 'static,
+        companion: Option<PathBuf>,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, ConfigError> {
         let Some(primary_parent) = root_config_path.parent() else {
             return Err(ConfigError::Io {
                 path: root_config_path,
@@ -76,11 +94,22 @@ impl ConfigWatcher {
         let cb_dirs = Arc::clone(&watched_dirs_shared);
         let cb_debouncer = Arc::clone(&debouncer_shared);
 
+        let companion_dir = companion
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_owned);
         let mut debouncer = new_debouncer(
             WATCHER_DEBOUNCE_DURATION,
             None,
             move |res: DebounceEventResult| match res {
                 Ok(events) => {
+                    if let Some(path) = &companion
+                        && events
+                            .iter()
+                            .any(|ev| is_mutating_event_kind(&ev.kind) && ev.paths.contains(path))
+                    {
+                        changed();
+                    }
                     let touches_toml = events.iter().any(|ev| {
                         is_mutating_event_kind(&ev.kind)
                             && ev.paths.iter().any(|p| is_relevant_toml_path(p, &cb_root))
@@ -125,6 +154,12 @@ impl ConfigWatcher {
                 })?;
         }
 
+        if let Some(dir) = companion_dir
+            && !dirs_to_watch.contains(&dir)
+            && let Err(err) = debouncer.watch(&dir, RecursiveMode::NonRecursive)
+        {
+            tracing::warn!(%err, "Could not watch companion directory");
+        }
         if let Ok(mut slot) = debouncer_shared.lock() {
             *slot = Some(debouncer);
         }

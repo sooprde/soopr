@@ -126,3 +126,24 @@
 .notification-row .notification-background .notification.critical {
     border-color: @cc_urgent;
 }
+
+/* Soopr line icons. Render both inks from this palette without depending on
+   which symbolic icons the desktop icon theme happens to implement. */
+{% for path in [
+    "M2 8Q12 0 22 8 M5 12Q12 6 19 12 M8 16Q12 12 16 16 M12 19v1",
+    "M4 8h13v6a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5Z M17 9h2a3 3 0 0 1 0 6h-2 M8 3v2 M12 3v2",
+    "M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z M17 3v6 M14 6h6",
+    "M3 3l18 18 M7 7Q5 8 5 14l-2 3h14 M10 4q9-2 9 10 M10 20q2 2 4 0",
+    "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z M3 16l5-5 5 5 3-3 5 5 M15 8h1",
+    "M3 6h5m4 0h9 M3 12h11m4 0h3 M3 18h5m4 0h9 M8 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M14 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M8 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0",
+    "M20 9a8.5 8.5 0 1 0 0 6 M20 4v5h-5",
+    "M7 10V7a5 5 0 0 1 10 0v3 M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2Z M12 14v3"
+] %}
+{% set index = loop.index %}
+{% for ink in [colors.fg_primary.hex, colors.on_accent.hex] %}
+.widget-buttons-grid > flowbox > flowboxchild:nth-child({{ index }}) > button{% if loop.last %}.active,
+.widget-buttons-grid > flowbox > flowboxchild:nth-child({{ index }}) > button.toggle:checked{% endif %} {
+    --symbol: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' fill='none' stroke='%23{{ ink[1:] }}' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'><path d='{{ path }}'/></svg>");
+}
+{% endfor %}
+{% endfor %}

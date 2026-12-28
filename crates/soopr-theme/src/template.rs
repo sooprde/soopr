@@ -386,7 +386,7 @@ pub fn render_templates_to_cache(
     template_dirs: &[PathBuf],
     output_dir: &Path,
 ) -> Result<Vec<PathBuf>, ThemeError> {
-    render_panel_templates(palette, wallpaper, template_dirs, output_dir, false)
+    render_panel_templates(palette, wallpaper, template_dirs, output_dir, false, 1.0)
 }
 
 /// Generate orientation-specific CSS in the same atomic write as its colors.
@@ -397,6 +397,7 @@ pub fn render_panel_templates(
     template_dirs: &[PathBuf],
     output_dir: &Path,
     left: bool,
+    motion_scale: f64,
 ) -> Result<Vec<PathBuf>, ThemeError> {
     if let Some(cfg_root) = default_user_config_root()
         && output_dir.starts_with(&cfg_root)
@@ -506,8 +507,15 @@ pub fn render_panel_templates(
             if left {
                 rendered.push_str("\ntooltip.background:dir(ltr), tooltip.background:dir(rtl) { border-radius: 0 12px 12px 0; }\n");
             }
-        } else if left && out_name == "swaync.css" {
-            rendered.push_str(include_str!("../../../defaults/swaync/left.css"));
+        } else if out_name == "swaync.css" {
+            rendered.push_str(&format!(
+                "\n.widget-buttons-grid {{ --control-fade: {}ms; --control-press: {}ms; }}\n",
+                160. * motion_scale,
+                100. * motion_scale
+            ));
+            if left {
+                rendered.push_str(include_str!("../../../defaults/swaync/left.css"));
+            }
         }
         let target_path = output_dir.join(out_name);
         atomic_write_file(&target_path, rendered.as_bytes())?;

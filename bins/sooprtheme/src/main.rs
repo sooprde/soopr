@@ -3,6 +3,7 @@
 
 mod media;
 mod playback;
+mod signin;
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
@@ -94,6 +95,10 @@ enum Commands {
     Wallpapers,
     /// Validate media and emit a single PNG preview on stdout.
     Thumbnail { path: PathBuf },
+    /// Publish or remove the sign-in wallpaper using the saved preference.
+    SigninSync,
+    #[command(hide = true)]
+    SigninFrames { path: PathBuf, speed: f64 },
     /// Change the wallpaper and refresh the active theme, or restore both at login.
     Wallpaper { path: Option<PathBuf> },
     /// Cycle to the next curated theme preset or bundled wallpaper (`--wallpaper`) and synchronize all active desktop clients.
@@ -500,6 +505,11 @@ fn execute_theme_application(
         &paths.template_dirs,
         &paths.output_dir,
         left,
+        if config.animations.enabled {
+            config.animations.duration_scale
+        } else {
+            0.
+        },
     )?;
 
     if paths.output_dir == default_theme_output_dir()
@@ -641,7 +651,13 @@ fn install_signal_wakeup(write_fd: i32) {
 
 fn persist_state(paths: &EnginePaths, state: &PersistedThemeState) -> Result<(), ThemeError> {
     let bytes = serde_json::to_vec_pretty(state).map_err(|err| ThemeError::Io(err.to_string()))?;
-    atomic_write_file(&paths.state_file_path(), &bytes)
+    atomic_write_file(&paths.state_file_path(), &bytes)?;
+    if paths.output_dir == default_theme_output_dir()
+        && let Err(e) = signin::sync(paths, false)
+    {
+        tracing::warn!(%e,"Sign-in wallpaper unavailable");
+    }
+    Ok(())
 }
 
 fn read_state(path: &Path) -> Option<PersistedThemeState> {
@@ -1319,6 +1335,16 @@ fn neutral_wallpaper(state: &PersistedThemeState, cache: &Path) -> Result<PathBu
 
 fn run_wallpaper(path: Option<PathBuf>, as_json: bool) -> Result<(), String> {
     let state = load_persisted_state(&EnginePaths::from_defaults().state_file_path());
+    // Autostart has already confirmed daemon output readiness. Put the last
+    // prepared poster on screen before opening motion media and sampling it.
+    if path.is_none()
+        && state.moving
+        && let Some(poster) = state.poster.as_deref()
+        && poster.is_absolute()
+        && poster.is_file()
+    {
+        let _ = soopr_theme::sync_wallpaper_awww(poster);
+    }
     let image = if let Some(file) = path {
         file.canonicalize().map_err(|e| e.to_string())?
     } else {
@@ -1423,6 +1449,12 @@ fn run(cli: Cli) -> Result<(), String> {
         Some(Commands::Presets) => run_presets(cli.json),
         Some(Commands::Wallpaper { path }) => run_wallpaper(path, cli.json),
         Some(Commands::Wallpapers) => run_wallpapers(cli.json),
+        Some(Commands::SigninSync) => {
+            signin::sync(&EnginePaths::from_defaults(), true).map_err(|e| e.to_string())
+        }
+        Some(Commands::SigninFrames { path, speed }) => {
+            playback::signin_frames(path, speed).map_err(|e| e.to_string())
+        }
         Some(Commands::Thumbnail { path }) => media::thumbnail(&path).map_err(|e| e.to_string()),
         Some(Commands::Cycle(args)) => run_cycle(args, cli.json),
         None => run_status(

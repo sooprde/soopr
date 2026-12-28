@@ -595,6 +595,18 @@ impl CompiledKeymap {
         })
     }
 
+    pub(crate) fn default_press_count(&self, mods: ModifiersMask, trigger: KeyTrigger) -> usize {
+        self.keybinds
+            .iter()
+            .filter(|b| {
+                b.submap == "default"
+                    && !b.flags.on_release
+                    && b.mods == mods
+                    && b.trigger == trigger
+            })
+            .count()
+    }
+
     /// Matches a key press or release against the active submap.
     /// Returns `Some(Some(action))` when a bind should fire, `Some(None)` when the key should be
     /// intercepted/suppressed (e.g., key-repeat on a non-repeatable `bind`), or `None` to forward
@@ -673,6 +685,12 @@ pub fn default_keybinds() -> Vec<KeybindConfigEntry> {
 
     let mut binds = vec![
         KeybindConfigEntry {
+            mods: sup(),
+            key: "l".into(),
+            action: BindAction::Spawn(vec!["soopr-lock".into()]),
+            submap: default_submap_name(),
+        },
+        KeybindConfigEntry {
             mods: vec!["ALT".into()],
             key: "Tab".into(),
             action: BindAction::FocusNext,
@@ -747,12 +765,14 @@ pub fn default_keybinds() -> Vec<KeybindConfigEntry> {
         ("j", Direction::Down),
         ("Down", Direction::Down),
     ] {
-        binds.push(KeybindConfigEntry {
-            mods: sup(),
-            key: String::from(key),
-            action: BindAction::Focus(dir),
-            submap: default_submap_name(),
-        });
+        if matches!(key, "Left" | "Right" | "Up" | "Down") {
+            binds.push(KeybindConfigEntry {
+                mods: sup(),
+                key: String::from(key),
+                action: BindAction::Focus(dir),
+                submap: default_submap_name(),
+            });
+        }
         binds.push(KeybindConfigEntry {
             mods: sup_shift(),
             key: String::from(key),
@@ -948,6 +968,102 @@ pub fn default_mouse_binds() -> Vec<MouseBindConfigEntry> {
 #[cfg(test)]
 mod shortcut_tests {
     use super::*;
+
+    #[test]
+    fn shipped_and_inherited_triggers_are_unique_in_each_context() -> Result<(), crate::ConfigError>
+    {
+        for source in [crate::DEFAULT_SOOPR_TOML, ""] {
+            let map =
+                crate::parse_and_validate_str(source, std::path::Path::new("soopr.toml"))?.keymap;
+            let mut seen = std::collections::HashSet::new();
+            for item in map.shortcuts() {
+                assert!(
+                    seen.insert((item.submap, item.chord.clone(), item.flags.on_release)),
+                    "duplicate {} in {}",
+                    item.chord,
+                    item.submap
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lock_and_focus_right_are_distinct_in_both_defaults() -> Result<(), crate::ConfigError> {
+        for source in [crate::DEFAULT_SOOPR_TOML, ""] {
+            let map =
+                crate::parse_and_validate_str(source, std::path::Path::new("soopr.toml"))?.keymap;
+            let lock = KeyLookupQuery {
+                submap: "default",
+                mods: ModifiersMask {
+                    logo: true,
+                    ..Default::default()
+                },
+                raw_keysym: Keysym::l.raw(),
+                modified_keysym: Keysym::L.raw(),
+                raw_keycode: 0,
+                on_release: false,
+                is_repeat: false,
+                session_locked: false,
+            };
+            assert_eq!(
+                map.match_key(lock),
+                Some(Some(BindAction::Spawn(vec!["soopr-lock".into()])))
+            );
+            assert_eq!(
+                map.match_key(KeyLookupQuery {
+                    is_repeat: true,
+                    ..lock
+                }),
+                Some(None)
+            );
+            assert_eq!(
+                map.match_key(KeyLookupQuery {
+                    session_locked: true,
+                    ..lock
+                }),
+                None
+            );
+            assert_eq!(
+                map.match_key(KeyLookupQuery {
+                    on_release: true,
+                    ..lock
+                }),
+                None
+            );
+            for (key, direction) in [
+                (Keysym::Right, Direction::Right),
+                (Keysym::Left, Direction::Left),
+                (Keysym::Up, Direction::Up),
+                (Keysym::Down, Direction::Down),
+            ] {
+                let focus = KeyLookupQuery {
+                    raw_keysym: key.raw(),
+                    modified_keysym: key.raw(),
+                    ..lock
+                };
+                assert_eq!(
+                    map.match_key(focus),
+                    Some(Some(BindAction::Focus(direction)))
+                );
+            }
+            for key in [Keysym::h, Keysym::j, Keysym::k, Keysym::l] {
+                assert_eq!(
+                    map.match_key(KeyLookupQuery {
+                        mods: ModifiersMask {
+                            alt: key == Keysym::l,
+                            ..lock.mods
+                        },
+                        raw_keysym: key.raw(),
+                        modified_keysym: key.raw(),
+                        ..lock
+                    }),
+                    None
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn exposes_active_mapping_flags_and_implicit_escape() -> Result<(), crate::ConfigError> {

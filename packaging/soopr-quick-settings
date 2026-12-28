@@ -129,10 +129,17 @@ CSS = """
 .quick .segments button.selected {
     border-color: @accent_bg_color; background: alpha(@accent_bg_color, .25);
 }
-.quick scale highlight { background: @accent_bg_color; }
-.quick scale slider { background: @window_fg_color; box-shadow: none; }
+.quick scale trough, .quick scale highlight, .quick scale slider {
+    border: none; border-radius: 999px; box-shadow: none;
+}
+.quick scale highlight { background: @accent_bg_color; margin: 0; min-height: 0; min-width: 0; }
+.quick scale slider {
+    min-width: 16px; min-height: 16px; margin: -4px;
+    background: @window_fg_color; transition: transform 100ms ease-out;
+}
+.quick scale:focus-visible slider, .quick scale:hover slider { transform: scale(1.12); }
 .quick scale { padding: 6px 8px; }
-.quick scale trough { background: alpha(@window_fg_color, .18); min-height: 5px; }
+.quick scale trough { background: alpha(@window_fg_color, .18); min-height: 8px; }
 """
 
 
@@ -193,11 +200,9 @@ def battery_details(data):
         hours, minutes = divmod(minutes, 60)
         rows["Time to full" if status == "Charging" else "Time remaining"] = (
             f"{hours} h {minutes:02} min" if hours else f"{minutes} min")
-    for key, title, fmt in (("watts", "Power", "{:.2f} W"), ("health", "Battery health", "{:.1f}%"),
-                            ("cycles", "Cycle count", "{:.0f}")):
-        value = data.get(key)
-        if number(value):
-            rows[title] = fmt.format(value)
+    watts = data.get("watts")
+    if number(watts):
+        rows["Power"] = f"{watts:.2f} W"
     return level, status, rows
 
 
@@ -518,7 +523,13 @@ class QuickSettings(WifiPanel):
                                     css_classes=["subpanel"])
         self.window.soopr_motion.register(self.subpanel_revealer)
         self.subpanel_revealer.set_child(self.subpanel_box)
+        self.subpanel_revealer.connect("notify::child-revealed", self.subpanel_settled)
         card.append(self.subpanel_revealer)
+
+    def subpanel_settled(self, revealer, *_):
+        if not revealer.get_reveal_child() and not revealer.get_child_revealed():
+            revealer.set_visible(False)
+        self.resize()
 
     def snapshot(self):
         return query_connectivity_snapshot(inspect_hotspot=self.expanded_pane == "hotspot")
@@ -652,7 +663,6 @@ class QuickSettings(WifiPanel):
         if self.expanded_pane == key:
             self.expanded_pane = None
             self.subpanel_revealer.set_reveal_child(False)
-            self.subpanel_revealer.set_visible(False)
             self.sync_tiles()
             return
         self.expanded_pane = key

@@ -169,7 +169,8 @@ class LoginTests(unittest.TestCase):
         with patch.object(login, "work", lambda task, done: done(task())), \
                 patch.object(login, "disk_swap", return_value=False), \
                 patch.object(ipc, "human_users", return_value=["test"]):
-            auth = Mock(return_value=False)
+            captured = []
+            auth = Mock(side_effect=lambda value: captured.append(bytes(value)) or False)
             lock = LockScreen(self.window(), Mock(), auth)
             greeter = Greeter(self.window(), {}, preview=True)
             with patch.object(greeter.conversation, "submit", return_value=("error", "Retry")) as submit:
@@ -185,5 +186,6 @@ class LoginTests(unittest.TestCase):
                         self.assertTrue(press(Gdk.KEY_KP_0 + n))
                     self.assertEqual(entry.get_text(), "0123456789")
                     self.assertTrue(press(Gdk.KEY_KP_Enter))
-                auth.assert_called_once_with("0123456789")
+                auth.assert_called_once()
+                self.assertEqual(captured, [b"0123456789"])
                 self.assertEqual(submit.call_args.args[:2], ("test", "0123456789"))

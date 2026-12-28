@@ -171,7 +171,7 @@ class Patch37(unittest.TestCase):
         config = (defaults / "waybar/config.jsonc").read_text()
         bar = json.loads(re.sub(r"(?m)^\s*//.*$", "", config))
         self.assertEqual(bar["modules-right"][4:], [
-            "custom/control-center", "custom/clipboard", "clock", "wireplumber",
+            "custom/control-center", "custom/clipboard", "custom/clock", "wireplumber",
             "custom/network", "custom/battery", "custom/power"])
         self.assertNotIn("{volume}", config)
         css = (defaults / "waybar/style.css").read_text()
@@ -186,7 +186,7 @@ class Patch37(unittest.TestCase):
             margins = [value.strip() for group, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
                        if selector in [part.strip() for part in group.split(",")]
                        for value in re.findall(r"margin:\s*([^;]+);", body)]
-            self.assertEqual(margins, ["0 4px" if module == "clock" else "3px 4px"])
+            self.assertEqual(margins, ["0 4px" if module == "custom/clock" else "3px 4px"])
         startup = (HERE / "start-soopr").read_text()
         self.assertLess(startup.index("sooprtheme reload --no-sync"), startup.index('exec "${SOOPRWM_BIN}"'))
         self.assertIn("border-radius: 0 20px 20px 0", ui.BAR_CSS)

@@ -283,6 +283,37 @@ action = "resize_window"
     }
 
     #[test]
+    fn companion_rename_does_not_reload_toml() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_temp_dir("companion-watch");
+        let cache = dir.join("theme");
+        fs::create_dir_all(&cache)?;
+        let uniforms = cache.join("uniforms.json");
+        let (tx, rx) = mpsc::channel();
+        let notify = tx.clone();
+        let watcher = ConfigWatcher::start_with_companion(
+            dir.join("soopr.toml"),
+            &[],
+            move |_| {
+                let _ = tx.send(false);
+            },
+            Some(uniforms.clone()),
+            move || {
+                let _ = notify.send(true);
+            },
+        )?;
+        for content in ["light", "dark", "light"] {
+            let tmp = cache.join(".tmp");
+            fs::write(&tmp, content)?;
+            fs::rename(tmp, &uniforms)?;
+            assert!(rx.recv_timeout(Duration::from_secs(3))?);
+        }
+        drop(watcher);
+        assert!(rx.try_recv().is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn parent_dir_watcher_catches_atomic_mv_and_rejects_corrupt_toml() {
         let dir = unique_temp_dir("watcher-mv");
         let root_path = dir.join("soopr.toml");

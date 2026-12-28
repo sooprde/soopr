@@ -87,7 +87,7 @@ fn movie_input(cmd: &mut Command, path: &Path, format: &str) {
 
 fn bounded(program: &str) -> Command {
     let mut cmd = Command::new("timeout");
-    cmd.args(["-k", "1", "8", program, "-v", "error"])
+    cmd.args(["--foreground", "-k", "1", "8", program, "-v", "error"])
         .stdin(Stdio::null());
     cmd
 }
@@ -266,7 +266,7 @@ fn movie(path: &Path, ext: &str) -> Result<(DynamicImage, Option<Motion>)> {
     ))
 }
 
-fn decode(path: &Path) -> Result<(DynamicImage, Option<Motion>)> {
+pub fn decode(path: &Path) -> Result<(DynamicImage, Option<Motion>)> {
     if !is_supported_wallpaper_file(path) || path.to_string_lossy().contains(['\n', '\r']) {
         return Err(error("Choose a supported local image or video"));
     }

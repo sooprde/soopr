@@ -1,5 +1,6 @@
 """Shared GTK shell, desktop catalog and vector artwork for transient soopr tools."""
 import fcntl
+from functools import cache
 import json
 import math
 import os
@@ -499,7 +500,110 @@ def vector(key, size):
     return area
 
 
+def branding_dir():
+    directory = Path(__file__).resolve().parent
+    if directory.name == "packaging":
+        return directory.parent / "assets/branding"
+    return directory.parent / "share/soopr/branding"
+
+
+def brand_svg(filename, size, *, symbolic=False):
+    """Render vector artwork directly at the GTK surface scale."""
+    path = branding_dir() / filename
+    if not path.is_file():
+        return None
+    try:
+        gi.require_version("Rsvg", "2.0")
+        from gi.repository import Rsvg
+        handle = Rsvg.Handle.new_from_file(str(path))
+    except (ImportError, ValueError, GLib.Error):
+        return None
+
+    def draw(widget, cr, width, height):
+        viewport = Rsvg.Rectangle()
+        viewport.width = viewport.height = min(width, height, size)
+        viewport.x = (width - viewport.width) / 2
+        viewport.y = (height - viewport.height) / 2
+        # The launcher always has a dark scrim. Other surfaces can use
+        # dark foreground ink on a light background.
+        tint = symbolic and widget.get_color().red < .55
+        if tint:
+            cr.push_group()
+        handle.render_document(cr, viewport)
+        if tint:
+            mask = cr.pop_group()
+            Gdk.cairo_set_source_rgba(cr, widget.get_color())
+            cr.mask(mask)
+
+    area = Gtk.DrawingArea(content_width=size, content_height=size)
+    area.set_draw_func(draw)
+    return area
+
+
+@cache
+def dock_art():
+    try:
+        return json.loads((branding_dir() / "dock.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def draw_dock_icon(cr, shapes, rgb):
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    for operation, values in shapes:
+        cr.new_path()
+        cr.set_source_rgba(*rgb, .95 if operation == "line" else 1)
+        cr.set_line_width(1.65 if operation == "line" else 1.7)
+        if operation == "line":
+            x, y, x2, y2 = values
+            cr.move_to(x, y)
+            cr.line_to(x2, y2)
+        elif operation == "dot":
+            cr.arc(*values, 0, math.tau)
+            cr.fill()
+            continue
+        elif operation == "rect":
+            x, y, w, h, radius = values
+            for cx, cy, start in ((x+radius, y+radius, math.pi),
+                                  (x+w-radius, y+radius, math.pi*1.5),
+                                  (x+w-radius, y+h-radius, 0),
+                                  (x+radius, y+h-radius, math.pi/2)):
+                cr.arc(cx, cy, radius, start, start + math.pi/2)
+            cr.close_path()
+        elif operation == "arc":
+            x, y, radius, start, end = values
+            cr.arc(x, y, radius, math.radians(start), math.radians(end))
+        cr.stroke()
+
+
+def dock_icon(name, size):
+    key = name.casefold().removesuffix(".desktop")
+    if key.startswith("org.soopr."):
+        key = key.removeprefix("org.soopr.")
+        if key != "soopy" and not key.startswith("soopr-"):
+            key = "soopr-" + key
+    if key in ("kitty", "net.kovidgoyal.kitty"):
+        return brand_svg("soopr-kitty.svg", size, symbolic=True)
+    if key not in ("soopr-settings", "soopr-files", "soopy"):
+        return None
+    shapes = dock_art().get(key)
+    if not shapes:
+        return None
+
+    def draw(widget, cr, width, height):
+        color = widget.get_color()
+        cr.translate((width - size) / 2, (height - size) / 2)
+        cr.scale(size / 32, size / 32)
+        draw_dock_icon(cr, shapes, (color.red, color.green, color.blue))
+
+    area = Gtk.DrawingArea(content_width=size, content_height=size)
+    area.set_draw_func(draw)
+    return area
+
+
 def icon(name, app, size):
+    if name and (shared := dock_icon(name, size)):
+        return shared
     norm = name.removesuffix(".desktop").casefold() if name else ""
     if norm in ("soopy", "org.soopr.soopy"):
         return vector("soopy", size)

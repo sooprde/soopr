@@ -48,9 +48,9 @@ smithay = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402
     "backend_session_libseat",
     "use_system_lib",
 ] }
-smithay-drm-extras = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402d2c3d92e624955e805a68604454", default-features = false, features = [
-    "display-info",
-] }
+# The pinned DRM scanner's optional EDID helper requires libdisplay-info < 0.4.
+libdisplay-info = "0.4"
+smithay-drm-extras = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402d2c3d92e624955e805a68604454", default-features = false }
 
 # Ecosystem crates
 ahash = "0.8"

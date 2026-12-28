@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::dock::{Icon, key, valid_id};
+use super::dock::{Icon, app_key, key, valid_id};
 use crate::render::native::Sprite;
 use crate::state::State;
 use ahash::AHashMap;
@@ -28,11 +28,16 @@ pub struct Icons {
 struct Entry {
     desktop: Option<PathBuf>,
     buffer: Option<Sprite>,
+    light: Option<Sprite>,
 }
 
 impl Icons {
-    pub fn icon(&self, name: &str) -> Option<&Sprite> {
-        self.entries.get(name)?.buffer.as_ref()
+    pub fn icon(&self, name: &str, dark: bool) -> Option<&Sprite> {
+        let entry = self.entries.get(name)?;
+        if !dark && entry.light.is_some() {
+            return entry.light.as_ref();
+        }
+        entry.buffer.as_ref()
     }
 
     pub fn launch(&self, name: &str) -> Option<Vec<String>> {
@@ -71,20 +76,31 @@ impl Icons {
         if names.is_empty() {
             return;
         }
-        type IconData = (String, Option<PathBuf>, Option<(Vec<u8>, (i32, i32))>);
+        type IconData = (String, Option<PathBuf>, Option<Pixels>, bool);
         let (tx, rx) = channel::channel::<IconData>();
         if handle
             .insert_source(rx, |event, (), state| match event {
-                channel::Event::Msg((name, desktop, pixels)) => {
+                channel::Event::Msg((name, desktop, pixels, symbolic)) => {
                     if !state.core.config.dock.active() {
                         return;
                     }
-                    let buffer = pixels.map(|(rgba, size)| Sprite::new(&rgba, size));
-                    state
-                        .core
-                        .icons
-                        .entries
-                        .insert(name, Entry { desktop, buffer });
+                    let mut light = None;
+                    let buffer = pixels.map(|(mut rgba, size)| {
+                        let original = Sprite::new(&rgba, size);
+                        if symbolic {
+                            tint_light(&mut rgba);
+                            light = Some(Sprite::new(&rgba, size));
+                        }
+                        original
+                    });
+                    state.core.icons.entries.insert(
+                        name,
+                        Entry {
+                            desktop,
+                            buffer,
+                            light,
+                        },
+                    );
                 }
                 channel::Event::Closed => {
                     state.core.icons.loading = false;
@@ -105,9 +121,19 @@ impl Icons {
                     let id = key(&name);
                     let desktop = catalog.get(&id);
                     let icon = desktop.and_then(|d| d.1.as_deref()).unwrap_or(&id);
-                    let pixels = find_icon(&dirs, icon).and_then(|path| decode(&path));
+                    let custom = if app_key(&name) == "kitty" {
+                        env::current_exe()
+                            .ok()
+                            .and_then(|exe| kitty_asset(&exe))
+                            .and_then(|path| decode(&path, 256))
+                    } else {
+                        None
+                    };
+                    let symbolic = custom.is_some();
+                    let pixels = custom
+                        .or_else(|| find_icon(&dirs, icon).and_then(|path| decode(&path, 112)));
                     if tx
-                        .send((name, desktop.map(|d| d.0.clone()), pixels))
+                        .send((name, desktop.map(|d| d.0.clone()), pixels, symbolic))
                         .is_err()
                     {
                         break;
@@ -115,6 +141,27 @@ impl Icons {
                 }
             })
             .is_ok();
+    }
+}
+
+fn kitty_asset(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let installed = dir.parent()?.join("share/soopr/branding/soopr-kitty.svg");
+    if installed.is_file() {
+        return Some(installed);
+    }
+    let target = dir.ancestors().take(3).find(|d| d.ends_with("target"))?;
+    let source = target.parent()?.join("assets/branding/soopr-kitty.svg");
+    source.is_file().then_some(source)
+}
+
+// Premultiplied BGRA. Keep the SVG's alpha, including antialiased edges.
+fn tint_light(pixels: &mut [u8]) {
+    for [b, g, r, a] in pixels.as_chunks_mut::<4>().0 {
+        let component = |c: u16| (c * u16::from(*a) / 255) as u8;
+        *b = component(69);
+        *g = component(47);
+        *r = component(38);
     }
 }
 
@@ -260,12 +307,15 @@ unsafe extern "C" {
     fn g_object_unref(p: *mut c_void);
 }
 
-fn decode(path: &Path) -> Option<(Vec<u8>, (i32, i32))> {
+type Pixels = (Vec<u8>, (i32, i32));
+
+fn decode(path: &Path, size: i32) -> Option<Pixels> {
     let path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     // SAFETY: The filename is terminated. The worker exclusively owns the pixbuf
     // until unref, and copies only rows within the length returned by GdkPixbuf.
     unsafe {
-        let p = gdk_pixbuf_new_from_file_at_scale(path.as_ptr(), 112, 112, 1, std::ptr::null_mut());
+        let p =
+            gdk_pixbuf_new_from_file_at_scale(path.as_ptr(), size, size, 1, std::ptr::null_mut());
         if p.is_null() {
             return None;
         }
@@ -278,8 +328,8 @@ fn decode(path: &Path) -> Option<(Vec<u8>, (i32, i32))> {
         if !data.is_null()
             && stride > 0
             && matches!(channels, 3 | 4)
-            && (1..=112).contains(&w)
-            && (1..=112).contains(&h)
+            && (1..=size).contains(&w)
+            && (1..=size).contains(&h)
         {
             for row in std::slice::from_raw_parts(data, len as usize)
                 .chunks(stride as usize)
@@ -296,5 +346,48 @@ fn decode(path: &Path) -> Option<(Vec<u8>, (i32, i32))> {
         }
         g_object_unref(p);
         (!pixels.is_empty() && pixels.len() == (w * h * 4) as usize).then_some((pixels, (w, h)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kitty_asset_is_scoped_to_the_install_prefix() -> Result<(), Box<dyn std::error::Error>> {
+        let root = env::temp_dir().join(format!("soopr-icon-test-{}", std::process::id()));
+        let exe = root.join("bin/sooprwm");
+        let branding = root.join("share/soopr/branding");
+        fs::create_dir_all(&branding)?;
+        let svg = branding.join("soopr-kitty.svg");
+        fs::write(
+            &svg,
+            include_bytes!("../../../../assets/branding/soopr-kitty.svg"),
+        )?;
+        assert_eq!(kitty_asset(&exe).as_ref(), Some(&svg));
+        let (pixels, size) = decode(&svg, 256).ok_or("SVG loader unavailable")?;
+        assert_eq!(size, (256, 256));
+        assert!(pixels.starts_with(&[0; 4]));
+        assert!(pixels.as_chunks::<4>().0.contains(&[250, 250, 245, 255]));
+        let mut light = pixels.clone();
+        tint_light(&mut light);
+        assert!(light.as_chunks::<4>().0.contains(&[69, 47, 38, 255]));
+        assert!(
+            pixels
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .eq(light.iter().skip(3).step_by(4))
+        );
+        fs::remove_dir_all(root)?;
+        assert_eq!(kitty_asset(&exe), None);
+        Ok(())
+    }
+
+    #[test]
+    fn light_kitty_keeps_transparency() {
+        let mut pixels = [0, 0, 0, 0, 245, 250, 250, 255, 123, 125, 125, 128];
+        tint_light(&mut pixels);
+        assert_eq!(pixels, [0, 0, 0, 0, 69, 47, 38, 255, 34, 23, 19, 128]);
     }
 }

@@ -33,9 +33,9 @@ fn left_config() -> Result<String, ThemeError> {
         "ext/workspaces": {"disable-scroll": false},
         "custom/control-center": {"on-click-right": "soopr-quick-settings", "tooltip-format": "Control Center · Right-click for Quick Settings"},
         "modules-right": ["tray", "custom/recording", "custom/minimized", "custom/ws-mode", "custom/clipboard",
-                          "custom/control-center", "wireplumber", "custom/network", "clock",
+                          "custom/control-center", "wireplumber", "custom/network", "custom/clock",
                           "custom/battery", "custom/power"],
-        "clock": {"format": "{:%H\n%M}", "justify": "center", "tooltip-format": "{:%A, %d %B %Y\n%H:%M:%S}"},
+        "custom/clock": {"exec": "exec soopr-clock --waybar left", "justify": "center"},
         "wireplumber": {"format": "󰕾", "format-muted": "󰖁", "tooltip-format": "{node_name} · {volume}%"}
     });
     if let Value::Object(entries) = overrides {
@@ -64,6 +64,15 @@ fn left_config() -> Result<String, ThemeError> {
     Ok(format!("{HEADER}{json}\n"))
 }
 
+const OLD_CLOCK: &str = r#"    "clock": {
+        "format": "{:%a %I:%M %p}",
+        "interval": 1,
+        "tooltip": true,
+        "tooltip-format": "{:%A, %d %B %Y\n%I:%M:%S %p}",
+        "on-click": "soopr-clock"
+    },
+"#;
+
 // Only migrate the shipped 3.7 module sequence. Keep comments, clock settings
 // and any unrelated edits in the saved horizontal JSONC.
 fn clean_top(source: &str) -> String {
@@ -73,6 +82,27 @@ fn clean_top(source: &str) -> String {
     );
     if !source.starts_with("// Default soopr minimalist adaptive top bar") {
         return source;
+    }
+    // Migrate only the managed clock block, including variants written by
+    // Settings. Preserve custom calendars, click commands and JSONC comments.
+    if let Some((_, rest)) = TOP.split_once("    \"custom/clock\": {")
+        && let Some((body, _)) = rest.split_once("    \"wireplumber\": {")
+    {
+        for (mode, hour, suffix) in [("12", "%I:%M", " %p"), ("24", "%H:%M", "")] {
+            for seconds in ["", ":%S"] {
+                let legacy = OLD_CLOCK
+                    .replace("%I:%M %p", &format!("{hour}{seconds}{suffix}"))
+                    .replace("%I:%M:%S %p", &format!("{hour}:%S{suffix}"));
+                if source.contains(&legacy) {
+                    let flag = if seconds.is_empty() { "" } else { " --seconds" };
+                    let current = format!("    \"custom/clock\": {{{body}")
+                        .replace("--waybar 12", &format!("--waybar {mode}{flag}"));
+                    source = source
+                        .replace(&legacy, &current)
+                        .replace("        \"clock\",", "        \"custom/clock\",");
+                }
+            }
+        }
     }
     const RECORD: &str = "    \"custom/recording\": {";
     const POWER: &str = "    \"custom/power\": {";
@@ -95,8 +125,8 @@ fn clean_top(source: &str) -> String {
         source = source.replacen(TEMP_OLD, TEMP_NEW, 1);
     }
     const NO_VOL: &str =
-        "        \"custom/clipboard\",\n        \"clock\",\n        \"custom/network\",";
-    const WITH_VOL: &str = "        \"custom/clipboard\",\n        \"clock\",\n        \"wireplumber\",\n        \"custom/network\",";
+        "        \"custom/clipboard\",\n        \"custom/clock\",\n        \"custom/network\",";
+    const WITH_VOL: &str = "        \"custom/clipboard\",\n        \"custom/clock\",\n        \"wireplumber\",\n        \"custom/network\",";
     if source.contains(NO_VOL) && !source.contains("\"wireplumber\",\n") {
         source = source.replacen(NO_VOL, WITH_VOL, 1);
     }
@@ -117,13 +147,13 @@ fn clean_top(source: &str) -> String {
         source = source.replacen(RIGHT_CLICK_OLD, RIGHT_CLICK_NEW, 1);
     }
     const OLD: &str =
-        "        \"custom/control-center\",\n        \"clock\",\n        \"wireplumber\",";
+        "        \"custom/control-center\",\n        \"custom/clock\",\n        \"wireplumber\",";
     if !source.contains(OLD) || source.contains("\"custom/clipboard\"") {
         return source
             .replace("󰕾 {volume}%", "󰕾")
             .replace("󰖁 {volume}%", "󰖁");
     }
-    const CLOCK: &str = "    \"clock\": {";
+    const CLOCK: &str = "    \"custom/clock\": {";
     const CLIPBOARD: &str = "    \"custom/clipboard\": {";
     let Some((module, _)) = TOP
         .split_once(CLIPBOARD)
@@ -134,7 +164,7 @@ fn clean_top(source: &str) -> String {
     source
         .replace(
             OLD,
-            "        \"custom/control-center\",\n        \"custom/clipboard\",\n        \"clock\",\n        \"wireplumber\",",
+            "        \"custom/control-center\",\n        \"custom/clipboard\",\n        \"custom/clock\",\n        \"wireplumber\",",
         )
         .replacen(CLOCK, &format!("{CLIPBOARD}{module}{CLOCK}"), 1)
         .replace("󰕾 {volume}%", "󰕾")
@@ -191,6 +221,9 @@ fn migrate_status_style(path: &Path) -> Result<(), ThemeError> {
                 "#wireplumber.muted,\n#custom-network.disconnected,",
             );
     }
+    if !next.contains("#custom-clock") {
+        next = next.replace("#clock {", "#custom-clock,\n#clock {");
+    }
     if next != css {
         atomic_write_file(path, next.as_bytes())?;
     }
@@ -228,6 +261,42 @@ pub fn sync_waybar(dir: &Path, left: bool) -> Result<(), ThemeError> {
     Ok(())
 }
 
+// The old style and action order form a pair. Never put positional icons
+// on a reordered or edited grid, or replace a user's own CSS.
+fn upgrade_controls(dir: &Path, grid: &mut Value) -> Result<bool, ThemeError> {
+    let path = dir.join("style.css");
+    let Ok(css) = fs::read(&path) else {
+        return Ok(false);
+    };
+    const OLD_STYLE: &str = "75631b028a4da2d270f6ef91fc6e1330478ba30ac0fd68ce0b37ae9f611eb8cd";
+    let style = include_bytes!("../../../defaults/swaync/style.css");
+    if path.is_symlink() || (css != style && blake3::hash(&css).to_hex().as_str() != OLD_STYLE) {
+        return Ok(false);
+    }
+    let stock: Value = serde_json::from_str(include_str!("../../../defaults/swaync/config.json"))
+        .map_err(|err| ThemeError::Io(err.to_string()))?;
+    let Some(new) = stock.pointer("/widget-config/buttons-grid") else {
+        return Ok(false);
+    };
+    // Compare the complete previous stock grid (including commands), with
+    // keys sorted so reformatting by the orientation sync is harmless.
+    const OLD_GRID: &str = "fd0a62372f6a17adc2d5f5c6903a118b6bfe9d5db317211a50dc9b19e14189ea";
+    let mut canonical = grid.clone();
+    canonical.sort_all_objects();
+    if blake3::hash(canonical.to_string().as_bytes())
+        .to_hex()
+        .as_str()
+        != OLD_GRID
+    {
+        return Ok(false);
+    }
+    if css != style {
+        atomic_write_file(&path, style)?;
+    }
+    *grid = new.clone();
+    Ok(true)
+}
+
 /// Keep the daemon's explicit control-center overrides in sync with notifications.
 /// Preserve the installer-selected backlight device and user widgets.
 pub fn sync_swaync(dir: &Path, left: bool) -> Result<(), ThemeError> {
@@ -253,6 +322,14 @@ pub fn sync_swaync(dir: &Path, left: bool) -> Result<(), ThemeError> {
         ("right", "top")
     };
     let mut changed = !path.exists();
+    if !dir.join("config.json").is_symlink()
+        && let Some(grid) = config
+            .get_mut("widget-config")
+            .and_then(|c| c.get_mut("buttons-grid"))
+        && grid.get("buttons-per-row") == Some(&json!(2))
+    {
+        changed |= upgrade_controls(dir, grid)?;
+    }
     for (key, value) in [
         ("positionX", json!(x)),
         ("positionY", json!(y)),
@@ -291,6 +368,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stock_clock_upgrade_preserves_format_and_custom_calendars() -> Result<(), String> {
+        let (before, rest) = TOP.split_once("    \"custom/clock\": {").ok_or("clock")?;
+        let (_, after) = rest.split_once("    \"wireplumber\": {").ok_or("volume")?;
+        let prior = format!("{before}{OLD_CLOCK}    \"wireplumber\": {{{after}")
+            .replace("        \"custom/clock\",", "        \"clock\",");
+        assert_eq!(clean_top(&prior), TOP);
+        let custom = prior.replace("%I:%M:%S %p", "{calendar}");
+        assert_eq!(clean_top(&custom), custom);
+        let seconds = prior
+            .replace("%I:%M %p", "%H:%M:%S")
+            .replace("%I:%M:%S %p", "%H:%M:%S");
+        let migrated = clean_top(&seconds);
+        assert_eq!(
+            migrated,
+            TOP.replace("--waybar 12", "--waybar 24 --seconds")
+        );
+        assert_eq!(clean_top(&migrated), migrated);
+        Ok(())
+    }
+
+    #[test]
     fn clean_top_and_swaync_follow_orientation() -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("soopr-cc-{}", std::process::id()));
         let top: Value = serde_json::from_str(
@@ -307,7 +405,7 @@ mod tests {
                 "custom/ws-mode",
                 "custom/control-center",
                 "custom/clipboard",
-                "clock",
+                "custom/clock",
                 "wireplumber",
                 "custom/network",
                 "custom/battery",
@@ -398,7 +496,10 @@ mod tests {
             Some(34..=36)
         ));
         assert!(panel.get("height").is_none());
-        assert_eq!(panel.pointer("/clock/format"), Some(&json!("{:%H\n%M}")));
+        assert_eq!(
+            panel.pointer("/custom~1clock/exec"),
+            Some(&json!("exec soopr-clock --waybar left"))
+        );
         assert_eq!(
             panel.pointer("/modules-left"),
             Some(&json!(["custom/soopr", "custom/launcher"]))
@@ -418,7 +519,7 @@ mod tests {
                 "custom/control-center",
                 "wireplumber",
                 "custom/network",
-                "clock",
+                "custom/clock",
                 "custom/battery",
                 "custom/power"
             ]))
@@ -442,14 +543,8 @@ mod tests {
         assert!(LEFT_CSS.contains("window#waybar.soopr-left #custom-soopr"));
         assert!(LEFT_CSS.contains("icons/soopr.svg"));
         assert!(!LEFT_CSS.contains("46px"));
-        for module in ["clock", "custom/clipboard"] {
-            assert!(
-                panel
-                    .get(module)
-                    .and_then(|v| v.get("tooltip-format"))
-                    .is_some()
-            );
-        }
+        assert_eq!(panel.pointer("/custom~1clock/tooltip"), Some(&json!(true)));
+        assert!(panel.pointer("/custom~1clipboard/tooltip-format").is_some());
         assert!(LEFT_CSS.contains("window#waybar.soopr-left #workspaces button"));
         switch(false)?;
         assert_eq!(fs::read_to_string(path).map_err(|e| e.to_string())?, custom);

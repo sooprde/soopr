@@ -524,6 +524,51 @@ impl PlaybackClock {
     }
 }
 
+// The restricted login compositor accepts only the GTK greeter PID.
+// Deliver frames over a bounded pipe without connecting to its Wayland seat.
+pub fn signin_frames(path: PathBuf, speed: f64) -> Result<()> {
+    if rustix::process::geteuid().is_root()
+        || ![0.1, 0.25, 0.5, 1., 1.5, 2., 4., 8.].contains(&speed)
+    {
+        return Err(error("Invalid login decoder context"));
+    }
+    // The greeter owns this process group. A normal pipe close releases
+    // Source (including FFmpeg) even during long animated-image delays.
+    let (poster, motion) = media::decode(&path)?;
+    let (w, h) = (poster.width(), poster.height());
+    drop(poster);
+    let mut source = Source::new(
+        path,
+        motion.ok_or_else(|| error("Static media"))?,
+        (w, h),
+        Process::default(),
+    );
+    let mut pixels = vec![0; (w * h * 4) as usize];
+    let mut clock = PlaybackClock {
+        deadline: Instant::now(),
+        speed,
+    };
+    let mut stream = std::io::stdout().lock();
+    writeln!(stream, "{w} {h}").map_err(error)?;
+    let mut started = false;
+    loop {
+        let delay = source.next(&mut pixels)?;
+        clock.advance(delay, Instant::now(), started);
+        let wait = clock.deadline.saturating_duration_since(Instant::now());
+        let mut fds = [PollFd::new(&stream, PollFlags::empty())];
+        if !wait.is_zero()
+            && poll(&mut fds, Some(&wait.try_into().map_err(error)?)).map_err(error)? > 0
+        {
+            return Ok(());
+        }
+        stream
+            .write_all(&pixels)
+            .and_then(|()| stream.flush())
+            .map_err(error)?;
+        started = true;
+    }
+}
+
 fn play(
     source: &mut Source,
     mut control: UnixStream,

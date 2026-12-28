@@ -545,6 +545,7 @@ pub enum WallpaperColors {
 pub struct ThemeConfig {
     pub wallpaper_colors: WallpaperColors,
     pub wallpaper_speed: f64,
+    pub signin_wallpaper: bool,
     /// Initial selection when the theme engine has no saved state.
     #[serde(deserialize_with = "deserialize_preset")]
     pub preset: String,
@@ -624,6 +625,7 @@ impl Default for ThemeConfig {
             glass_opacity: None,
             wallpaper_colors: WallpaperColors::Static,
             wallpaper_speed: 1.,
+            signin_wallpaper: false,
             cursor_size: Some(DEFAULT_CURSOR_SIZE),
         }
     }

@@ -315,7 +315,7 @@ def surface(window, config, preview=False, preset=None, locked=False):
 
 class Prompt:
     def __init__(self, form, submit):
-        self.entry = Gtk.Entry(visibility=False, placeholder_text="Password", hexpand=True,
+        self.entry = Gtk.Entry(buffer=Gtk.PasswordEntryBuffer(), visibility=False, placeholder_text="Password", hexpand=True,
                                input_purpose=Gtk.InputPurpose.PASSWORD, truncate_multiline=True)
         self.entry.connect("activate", lambda *_: submit())
         self.entry.connect("changed", lambda *_: self.feedback(""))
