@@ -1,9 +1,40 @@
 #!/bin/sh
 set -eu
-unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
-export XDG_SESSION_TYPE=wayland
-if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
-    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-fi
 export PATH=/usr/local/bin:/usr/bin
-exec /usr/local/bin/sooprwm --greeter /usr/local/bin/soopr-greeter
+umask 077
+
+# Only pam_systemd's runtime for this uid can host the private Wayland socket.
+# In particular, never follow a display manager's inherited runtime or bus.
+uid=$(id -u)
+runtime="/run/user/$uid"
+private_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = "$uid:700" ] || {
+        echo "Unsafe or unavailable greeter directory: $1" >&2
+        exit 1
+    }
+}
+[ "$uid" != 0 ] || exit 1
+private_dir "$runtime"
+home="$runtime/soopr-greeter"
+for dir in "$home" "$home/config" "$home/cache" "$home/state" "$home/data"; do
+    mkdir -p "$dir"
+    private_dir "$dir"
+done
+cd "$home"
+
+# No session bus is needed for greetd IPC, login1 or the silent decoder.
+# An explicit unreachable address also prevents GLib's automatic bus discovery.
+set -- /usr/local/bin/sooprwm --greeter /usr/local/bin/soopr-greeter
+if { [ -t 1 ] || [ -t 2 ]; } && [ -S /run/systemd/journal/socket ]; then
+    set -- systemd-cat -t soopr-greeter -- "$@"
+fi
+exec env -i PATH="$PATH" LANG="${LANG:-C.UTF-8}" HOME="$home" \
+    XDG_RUNTIME_DIR="$runtime" XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache" \
+    XDG_STATE_HOME="$home/state" XDG_DATA_HOME="$home/data" \
+    XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=greeter XDG_CURRENT_DESKTOP=soopr-greeter \
+    XDG_SESSION_ID="${XDG_SESSION_ID:-}" XDG_SEAT="${XDG_SEAT:-seat0}" XDG_VTNR="${XDG_VTNR:-1}" \
+    GREETD_SOCK="${GREETD_SOCK:?Missing greetd socket}" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$home/no-session-bus" \
+    GDK_DEBUG=no-portals GTK_USE_PORTAL=0 GIO_USE_VFS=local GSETTINGS_BACKEND=memory \
+    PULSE_SERVER="unix:$home/no-pulse" \
+    RUST_LOG="${RUST_LOG:-info}" "$@"

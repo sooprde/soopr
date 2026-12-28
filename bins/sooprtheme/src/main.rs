@@ -499,31 +499,39 @@ fn execute_theme_application(
         palette.gtk.cursor_size = size;
     }
     let left = config.appearance.bar_position == soopr_config::BarPosition::Left;
+    let motion_scale = if config.animations.enabled {
+        config.animations.duration_scale
+    } else {
+        0.
+    };
     let rendered = render_panel_templates(
         &palette,
         poster,
         &paths.template_dirs,
         &paths.output_dir,
         left,
-        if config.animations.enabled {
-            config.animations.duration_scale
-        } else {
-            0.
-        },
+        motion_scale,
     )?;
 
+    let mut center_changed = false;
     if paths.output_dir == default_theme_output_dir()
         && let Some(root) = default_user_config_root()
     {
         soopr_theme::waybar::sync_waybar(&root.join("waybar"), left)?;
-        if let Err(error) = soopr_theme::waybar::sync_swaync(&root.join("swaync"), left) {
-            tracing::warn!(%error, "Could not update SwayNC positioning");
+        match soopr_theme::waybar::sync_swaync(&root.join("swaync"), left, motion_scale) {
+            Ok(changed) => center_changed = changed,
+            Err(error) => tracing::warn!(%error, "Could not update SwayNC positioning"),
         }
         soopr_theme::sync::sync_gtk3_files(&root, &paths.output_dir, &palette)?;
     }
 
     let (compositor_updated, qt_updated) = if sync != SyncMode::CacheOnly {
-        let report = orchestrate_live_sync(&palette, None, paths.compositor_socket.as_deref());
+        let report = orchestrate_live_sync(
+            &palette,
+            None,
+            paths.compositor_socket.as_deref(),
+            center_changed,
+        );
         if let Some(owner) = &paths.playback
             && let Some(player) = owner.borrow().as_ref()
         {
@@ -700,6 +708,21 @@ fn prepare_control_listener(socket_path: &Path) -> Result<UnixListener, String> 
 }
 
 fn run_daemon(args: DaemonArgs) -> Result<(), String> {
+    // Static themes have no persistent Wayland connection to signal logout.
+    // Tie only a compositor-launched daemon to its direct parent.
+    let session = std::env::var("SOOPR_SESSION_PID")
+        .ok()
+        .map(|value| {
+            use rustix::process::{Pid, PidfdFlags, getppid, pidfd_open};
+            let pid = value
+                .parse()
+                .ok()
+                .and_then(Pid::from_raw)
+                .filter(|pid| Some(*pid) == getppid())
+                .ok_or("Session compositor exited")?;
+            pidfd_open(pid, PidfdFlags::empty()).map_err(|e| e.to_string())
+        })
+        .transpose()?;
     // Touch validated user compositor config path for diagnostic correlation if present.
     let wm_cfg_path = soopr_config::default_config_path();
     let mut paths = EnginePaths::from_defaults();
@@ -816,14 +839,17 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         "sooprtheme daemon ready"
     );
 
+    let mut poll_fds = vec![
+        PollFd::new(&listener, PollFlags::IN),
+        PollFd::new(&sig_rx, PollFlags::IN),
+        PollFd::new(&watch_rx, PollFlags::IN),
+    ];
+    if let Some(pidfd) = &session {
+        poll_fds.push(PollFd::new(pidfd, PollFlags::IN));
+    }
+
     let mut keep_running = true;
     while keep_running && !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
-        let mut poll_fds = [
-            PollFd::new(&listener, PollFlags::IN),
-            PollFd::new(&sig_rx, PollFlags::IN),
-            PollFd::new(&watch_rx, PollFlags::IN),
-        ];
-
         match poll(&mut poll_fds, None) {
             Ok(_) => {}
             Err(Errno::INTR) => continue,
@@ -833,6 +859,9 @@ fn run_daemon(args: DaemonArgs) -> Result<(), String> {
             }
         }
 
+        if poll_fds.get(3).is_some_and(|fd| !fd.revents().is_empty()) {
+            break;
+        }
         let sig_ready = poll_fds.get(1).is_some_and(|pfd| !pfd.revents().is_empty());
         if sig_ready || SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             drain_nonblocking_pipe(&sig_rx);

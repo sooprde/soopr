@@ -257,6 +257,9 @@ pub fn schedule_winit_redraw(state: &mut State, output_id: OutputId) {
 /// Renders the output scene (client surfaces, popups, borders, special scratchpad dim overlay,
 /// custom cursor, and dark backdrop) via `OutputDamageTracker` using disjoint borrows.
 pub fn render_winit(state: &mut State, output_id: OutputId) {
+    if crate::greeter::hold_last_frame(state, output_id) {
+        return;
+    }
     if !state.core.outputs.contains_key(output_id) {
         return;
     }
@@ -427,7 +430,12 @@ fn build_render_and_submit(
     match render_res {
         Ok(render_output_result) => {
             let had_damage = if let Some(damage) = render_output_result.damage {
-                tracing::trace!(age, ?damage, "Submitting Winit damage");
+                tracing::debug!(
+                    mono_us = crate::monotonic_us(),
+                    age,
+                    ?damage,
+                    "Submitting Winit damage"
+                );
                 winit_backend.graphics.window().pre_present_notify();
                 if let Err(err) = winit_backend.graphics.submit(Some(damage.as_slice())) {
                     tracing::error!(error = %err, "Failed to submit Winit EGL frame");

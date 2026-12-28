@@ -48,26 +48,70 @@ fn monitor(tx: Sender<Option<String>>) -> zbus::Result<()> {
     Ok(())
 }
 
+// The shipped argv doubles as an opt-in on older installations. Do not
+// spawn it, even for a nested compositor borrowing a different desktop's bus.
+fn managed(argv: &[String]) -> bool {
+    matches!(argv, [exe] if exe == "swaync" || exe == "/usr/bin/swaync")
+}
+
 pub fn autostart(state: &mut State) {
     for argv in &state.core.config.autostart.commands.clone() {
-        state.spawn_command(argv);
+        if !managed(argv) {
+            state.spawn_command(argv);
+        }
+    }
+}
+
+// Join activation before closing Wayland, including an early logout during
+// startup. The long-lived BlueZ monitor is independent of this short job.
+pub struct Session {
+    activation: Option<thread::JoinHandle<()>>,
+    stop: Option<Command>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(job) = self.activation.take() {
+            let _ = job.join();
+        }
+        if let Some(stop) = &mut self.stop
+            && !stop.status().is_ok_and(|status| status.success())
+        {
+            tracing::warn!("Notification service cleanup failed");
+        }
     }
 }
 
 /// The real display name is only known once ListeningSocketSource has bound.
 /// Defer desktop clients until activation completes, keeping calloop responsive.
-pub fn start(state: &mut State, launcher: String) -> Result<(), String> {
+pub fn start(state: &mut State, launcher: String) -> Result<Session, String> {
     let mut command = Command::new("sh");
     command.args([&launcher, "--session-ready"]);
     state.apply_session_env(&mut command);
+    let enabled = state
+        .core
+        .config
+        .autostart
+        .commands
+        .iter()
+        .any(|argv| managed(argv));
+    let notification = |action: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.args([&launcher, "--notifications", action]);
+        state.apply_session_env(&mut cmd);
+        cmd
+    };
+    let start = enabled.then(|| notification("start"));
+    let stop = enabled.then(|| notification("stop"));
     let (tx, rx) = channel();
     state
         .core
         .loop_handle
         .insert_source(rx, move |event, (), state| match event {
             Event::Msg(None) => {
-                state.spawn_command(&["sh".into(), launcher.clone(), "--session".into()]);
+                tracing::info!(mono_us = crate::monotonic_us(), "Starting desktop clients");
                 autostart(state);
+                state.spawn_command(&["sh".into(), launcher.clone(), "--session".into()]);
             }
             Event::Msg(Some(mac)) => {
                 state.spawn_command(&["sh".into(), launcher.clone(), "--bluetooth".into(), mac])
@@ -75,24 +119,47 @@ pub fn start(state: &mut State, launcher: String) -> Result<(), String> {
             Event::Closed => (),
         })
         .map_err(|e| e.to_string())?;
-    thread::Builder::new()
-        .name("soopr-bluez".into())
+    let job = thread::Builder::new()
+        .name("soopr-session".into())
         .spawn(move || {
-            if !command.status().is_ok_and(|s| s.success()) {
-                tracing::warn!("Could not publish desktop audio environment");
+            let published = command.status().is_ok_and(|s| s.success());
+            if !published {
+                tracing::warn!("Could not publish desktop environment");
             }
-            if tx.send(None).is_ok()
-                && let Err(err) = monitor(tx)
+            if tx.send(None).is_err() {
+                return;
+            }
+            let _ = thread::Builder::new()
+                .name("soopr-bluez".into())
+                .spawn(move || {
+                    if let Err(err) = monitor(tx) {
+                        tracing::warn!(%err, "Bluetooth connection monitor unavailable");
+                    }
+                });
+            if published
+                && let Some(mut cmd) = start
+                && !cmd.status().is_ok_and(|s| s.success())
             {
-                tracing::warn!(%err, "Bluetooth connection monitor unavailable");
+                tracing::warn!("SwayNC activation failed");
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(Session {
+        activation: Some(job),
+        stop,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notification_autostart_is_a_session_request() {
+        assert!(super::managed(&["swaync".into()]));
+        assert!(super::managed(&["/usr/bin/swaync".into()]));
+        assert!(!super::managed(&["swaync-client".into(), "-D".into()]));
+        assert!(!super::managed(&["waybar".into()]));
+    }
+
     #[test]
     fn bluez_device_paths_only() {
         assert_eq!(

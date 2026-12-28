@@ -299,7 +299,7 @@ fn upgrade_controls(dir: &Path, grid: &mut Value) -> Result<bool, ThemeError> {
 
 /// Keep the daemon's explicit control-center overrides in sync with notifications.
 /// Preserve the installer-selected backlight device and user widgets.
-pub fn sync_swaync(dir: &Path, left: bool) -> Result<(), ThemeError> {
+pub fn sync_swaync(dir: &Path, left: bool, motion_scale: f64) -> Result<bool, ThemeError> {
     let path = dir.join("config.json");
     let path = if path.is_symlink() {
         path.canonicalize()
@@ -355,12 +355,29 @@ pub fn sync_swaync(dir: &Path, left: bool) -> Result<(), ThemeError> {
             changed = true;
         }
     }
+    // Scale only stock timing or the value we previously wrote.
+    let last = dir.join(".soopr-transition");
+    let previous = fs::read_to_string(&last)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(180);
+    let duration = json!((180.0 * motion_scale).round() as u64);
+    let timing = config.get("transition-time") == Some(&json!(previous))
+        && duration != json!(previous)
+        && !dir.join("config.json").is_symlink();
+    if timing {
+        config.insert("transition-time".into(), duration.clone());
+        changed = true;
+    }
     if changed {
         let body =
             serde_json::to_string_pretty(&config).map_err(|e| ThemeError::Io(e.to_string()))?;
         atomic_write_file(&path, format!("{body}\n").as_bytes())?;
     }
-    Ok(())
+    if timing {
+        atomic_write_file(&last, duration.to_string().as_bytes())?;
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -385,6 +402,32 @@ mod tests {
             TOP.replace("--waybar 12", "--waybar 24 --seconds")
         );
         assert_eq!(clean_top(&migrated), migrated);
+        Ok(())
+    }
+
+    #[test]
+    fn center_motion_tracks_stock_timing_only() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("soopr-motion-{}", std::process::id()));
+        let path = dir.join("config.json");
+        for multiplier in [0., 0.25, 0.5, 1., 1.5, 2., 4., 8., 1.] {
+            assert!(sync_swaync(&dir, false, multiplier)?);
+            assert!(!sync_swaync(&dir, false, multiplier)?);
+            let config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            assert_eq!(
+                config.get("transition-time"),
+                Some(&json!((180. * multiplier) as u64))
+            );
+        }
+        fs::write(
+            &path,
+            r#"{"transition-time": 90, "notification-grouping": true, "timeout": 42}"#,
+        )?;
+        sync_swaync(&dir, true, 4.)?;
+        let config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(config.get("transition-time"), Some(&json!(90)));
+        assert_eq!(config.get("notification-grouping"), Some(&json!(true)));
+        assert_eq!(config.get("timeout"), Some(&json!(42)));
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -452,7 +495,7 @@ mod tests {
             (true, "left", "bottom"),
             (false, "right", "top"),
         ] {
-            sync_swaync(&dir, left)?;
+            sync_swaync(&dir, left, 1.)?;
             let cfg: Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
             for prefix in ["", "control-center-"] {
                 assert_eq!(cfg.get(format!("{prefix}positionX")), Some(&json!(x)));

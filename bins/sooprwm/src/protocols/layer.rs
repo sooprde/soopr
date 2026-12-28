@@ -414,6 +414,16 @@ impl State {
             self.dismiss_preview();
         }
 
+        if newly_mapped
+            && (desktop_layer.layer() == WlrLayer::Background
+                || matches!(
+                    panel_namespace(desktop_layer.namespace()),
+                    "waybar" | "soopr-greeter"
+                ))
+        {
+            tracing::info!(mono_us = crate::monotonic_us(), namespace = desktop_layer.namespace(),
+                output = %output.name(), "Session layer mapped");
+        }
         let mut layer_changed = false;
         let mut left_background = false;
         let mut keyboard_changed = false;

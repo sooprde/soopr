@@ -509,7 +509,7 @@ pub fn render_panel_templates(
             }
         } else if out_name == "swaync.css" {
             rendered.push_str(&format!(
-                "\n.widget-buttons-grid {{ --control-fade: {}ms; --control-press: {}ms; }}\n",
+                "\n.widget-buttons-grid, .control-center, .floating-notifications {{ --control-fade: {}ms; --control-press: {}ms; }}\n",
                 160. * motion_scale,
                 100. * motion_scale
             ));
@@ -533,6 +533,28 @@ pub fn render_panel_templates(
 mod tests {
     use super::*;
     use crate::PolarityPolicy;
+
+    #[test]
+    fn center_and_popup_follow_bar_polarity_without_stock_group_paint() -> Result<(), ThemeError> {
+        for &preset in SemanticPalette::curated_cycle_preset_names() {
+            let mut palette = SemanticPalette::load_preset(preset, &[], PolarityPolicy::Auto)?;
+            palette.set_surface_style("glass", Some(0.63));
+            let css = render_template_str(BUILTIN_SWAYNC_J2, &palette, None)?;
+            assert!(css.contains(&format!(
+                "@define-color cc_fg {};",
+                palette.effective_bar_fg_rgb().hex()
+            )));
+            assert!(css.contains(&format!(
+                "@define-color cc_bar_bg rgba({}, 0.63);",
+                palette.effective_bar_bg_rgb().rgb_csv()
+            )));
+            assert!(css.contains(".control-center .notification-group:focus,"));
+            assert!(css.contains("background: alpha(@cc_bar_bg, 0.44);"));
+            assert!(css.contains(".notification-action > button:active"));
+            assert!(css.contains(".notification-row:focus-visible"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn lock_fields_follow_theme_and_keep_failures_red() -> Result<(), ThemeError> {

@@ -134,6 +134,8 @@ pub struct DrmSurfaceData {
     pub cursor_scale_milli: u32,
     pub vrr_active: bool,
     pub direct_scanout_active: bool,
+    first_queued: bool,
+    first_presented: bool,
 }
 
 /// Per-GPU (`cardN`) KMS device state managed inside [`crate::backend::tty::TtyBackend`].
@@ -941,6 +943,8 @@ fn connector_connected(
                     cursor_scale_milli: scale_milli,
                     vrr_active: false,
                     direct_scanout_active: false,
+                    first_queued: false,
+                    first_presented: false,
                 },
             );
         }
@@ -954,6 +958,7 @@ fn connector_connected(
     });
 
     tracing::info!(
+        mono_us = crate::monotonic_us(),
         output = %output_name,
         make = %make,
         model = %model,
@@ -1334,6 +1339,9 @@ pub fn schedule_tty_redraw(state: &mut State, output_id: OutputId) {
 
 /// Executes a single per-output KMS render + atomic page-flip submission (`01_ARCHITECTURE.md` §3.4).
 pub fn render_tty_output(state: &mut State, output_id: OutputId) {
+    if crate::greeter::hold_last_frame(state, output_id) {
+        return;
+    }
     state.core.clock.sync_live();
     let Some((refresh_mhz, dpms_on, is_queued, out_name)) =
         state.core.outputs.get(output_id).map(|rt| {
@@ -1533,6 +1541,10 @@ pub fn render_tty_output(state: &mut State, output_id: OutputId) {
             if has_changes {
                 match surf.drm_output.queue_frame(pres_feedback.take()) {
                     Ok(()) => {
+                        if !surf.first_queued {
+                            surf.first_queued = true;
+                            tracing::info!(mono_us = crate::monotonic_us(), output = %out_name, "First KMS frame queued");
+                        }
                         tty.ignore_bogus_vblank = false;
                         if let Some(rt) = core.outputs.get_mut(output_id) {
                             rt.redraw_state.mark_waiting_for_vblank();
@@ -1713,7 +1725,15 @@ fn on_drm_vblank(
         tty.devices
             .get_mut(&node)
             .and_then(|d| d.surfaces.get_mut(&crtc))
-            .map(|s| s.drm_output.frame_submitted())
+            .map(|s| {
+                let result = s.drm_output.frame_submitted();
+                if !s.first_presented && s.first_queued && matches!(result, Ok(Some(_))) {
+                    s.first_presented = true;
+                    tracing::info!(mono_us = crate::monotonic_us(), ?node, ?crtc, ?output_id,
+                        hardware_time = ?metadata.map(|m| m.time), "First KMS page flip completed");
+                }
+                result
+            })
     };
 
     if let Some(Ok(Some(Some(mut feedback)))) = submitted

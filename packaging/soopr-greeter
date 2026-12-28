@@ -59,6 +59,8 @@ class Greeter:
             self.prompt.feedback("Enter your username", True)
             self.manual.grab_focus()
             return
+        if not self.preview:
+            print(f"Login submitted mono_us={GLib.get_monotonic_time()}", file=sys.stderr)
         answer = self.prompt.entry.get_text()
         self.prompt.entry.set_text("")
         self.form.set_sensitive(False)
@@ -98,6 +100,8 @@ class Greeter:
     def finished(self, result):
         kind, text = result
         if kind == "success":
+            if not self.preview:
+                print(f"Session accepted, fading controls mono_us={GLib.get_monotonic_time()}", file=sys.stderr)
             self.accepted = True
             self.handoff()
             return
@@ -184,6 +188,8 @@ def main(argv=None):
     GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, app.quit)
     status = app.run([])
     if view:
+        if view.accepted and not args.preview:
+            print(f"Greeter exit mono_us={GLib.get_monotonic_time()}", file=sys.stderr)
         view.conversation.client.close()
         if args.preview or view.accepted:
             return status

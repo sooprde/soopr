@@ -227,12 +227,26 @@ fn reconcile_bar(active: &mut ThemeGpuUniforms, cached: ThemeGpuUniforms) -> boo
     true
 }
 
+fn monotonic_us() -> u128 {
+    use smithay::utils::{Clock, Monotonic};
+    std::time::Duration::from(Clock::<Monotonic>::new().now()).as_micros()
+}
+
 fn run_compositor(cli: Cli) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    tracing::info!(
+        mono_us = monotonic_us(),
+        greeter = cli.greeter.is_some(),
+        "Compositor starting"
+    );
     let has_wayland_env = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let has_x11_env = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
     let resolved_backend = resolve_backend_choice(cli.backend, has_wayland_env, has_x11_env);
 
     let login = cli.greeter.is_some();
+    let launcher = std::env::var("SOOPR_SESSION_LAUNCHER")
+        .ok()
+        .filter(|_| !login && resolved_backend == ResolvedBackend::Tty);
     let (config_path, initial_validated) = if login {
         greeter::config()?
     } else {
@@ -264,7 +278,9 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        let _ = ensure_initial_theme_cache_rendered("catppuccin-mocha", false);
+        if launcher.is_none() {
+            let _ = ensure_initial_theme_cache_rendered("catppuccin-mocha", false);
+        }
 
         let initial_validated = match load_and_validate_config(&config_path) {
             Ok(validated) => {
@@ -631,17 +647,19 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         );
     }
 
+    let mut session = None;
     if let Some(program) = cli.greeter {
         state.core.greeter = Some(greeter::Greeter::start(&mut state, program)?);
     } else {
         sysmon::start(&state.core.loop_handle)?;
 
-        if resolved_backend == ResolvedBackend::Tty
-            && let Ok(launcher) = std::env::var("SOOPR_SESSION_LAUNCHER")
-        {
-            if let Err(error) = audio::start(&mut state, launcher) {
-                tracing::warn!(%error, "Starting desktop without Bluetooth monitor");
-                audio::autostart(&mut state);
+        if let Some(launcher) = launcher {
+            match audio::start(&mut state, launcher) {
+                Ok(guard) => session = Some(guard),
+                Err(error) => {
+                    tracing::warn!(%error, "Starting desktop without session services");
+                    audio::autostart(&mut state);
+                }
             }
         } else {
             audio::autostart(&mut state);
@@ -655,7 +673,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         SOOPR_SOCKET = %state.core.ipc.socket_path.display(),
         config = %state.core.config_path.display(),
         theme = %state.core.active_theme.theme_name,
-        startup_elapsed_ms = state.core.clock.now().as_millis(),
+        mono_us = monotonic_us(), startup_elapsed_ms = started.elapsed().as_millis(),
         login, "Wayland compositor ready"
     );
 
@@ -678,6 +696,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
         })
         .map_err(|err| format!("calloop event loop exited with error: {err}"))?;
 
+    drop(session);
     state.core.reap_children();
     if login {
         // A hardware key may have been pressed during the final PAM exchange.
@@ -743,7 +762,7 @@ fn run_compositor(cli: Cli) -> Result<(), String> {
     if let Some(child) = &mut state.core.greeter {
         child.finish()?;
     }
-    tracing::info!("sooprwm shut down cleanly");
+    tracing::info!(mono_us = monotonic_us(), login, "sooprwm shut down cleanly");
     Ok(())
 }
 

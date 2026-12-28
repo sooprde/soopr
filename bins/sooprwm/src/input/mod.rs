@@ -1497,6 +1497,11 @@ impl State {
         };
 
         let mut cmd = Command::new(&resolved_program);
+        if resolved_program.ends_with("sooprtheme")
+            && args.first().is_some_and(|arg| arg == "daemon")
+        {
+            cmd.env("SOOPR_SESSION_PID", std::process::id().to_string());
+        }
         cmd.args(args);
         self.apply_session_env(&mut cmd);
         match cmd.spawn() {

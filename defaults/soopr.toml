@@ -209,6 +209,7 @@ exec sooprtheme wallpaper
     ["soopr-check-updates"],
     # soopr-session
     ["waybar"],
+    # Managed via D-Bus by start-soopr. Remove this entry to opt out.
     # soopr-session
     ["swaync"],
     # soopr-session

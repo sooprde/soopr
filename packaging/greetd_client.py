@@ -7,6 +7,8 @@ from pathlib import Path
 import shlex
 import shutil
 import socket
+import sys
+import time
 import struct
 
 LENGTH = struct.Struct("=I")
@@ -64,6 +66,7 @@ class GreetdClient:
         return self._request("post_auth_message_response", response=response)
 
     def start_session(self, cmd, env):
+        print(f"greetd authenticated, requesting session mono_us={time.monotonic_ns() // 1000}", file=sys.stderr)
         return self._request("start_session", cmd=cmd, env=env)
 
     def cancel_session(self):

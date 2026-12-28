@@ -4,6 +4,13 @@
 # ==============================================================================
 set -eu
 
+# Preserve the exit code and both output streams. Keep direct debug launches
+# available on a recovery TTY with SOOPR_LOG_TTY=1.
+if [ "${SOOPR_LOG_TTY:-0}" != 1 ] && { [ -t 1 ] || [ -t 2 ]; } &&
+   [ -S /run/systemd/journal/socket ] && command -v systemd-cat >/dev/null; then
+    exec systemd-cat -t soopr-session -- sh "$0" "$@"
+fi
+
 export XDG_CURRENT_DESKTOP=soopr
 export GTK_USE_PORTAL=1
 export XDG_SESSION_DESKTOP=soopr
@@ -67,19 +74,36 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/n
     exec dbus-run-session -- "${SELF_PATH}" "$@"
 fi
 
+prepare_theme() {
+    command -v sooprtheme >/dev/null 2>&1 || return 0
+    theme_cache="${XDG_CACHE_HOME:-$HOME/.cache}/soopr/theme"
+    config_root="${XDG_CONFIG_HOME:-$HOME/.config}"
+    if [ ! -s "$theme_cache/state.json" ] || [ ! -s "$theme_cache/swaync.css" ] || [ ! -s "$theme_cache/gtk3.css" ] ||
+       [ ! -s "$theme_cache/gtk4.css" ] || [ ! -s "$theme_cache/waybar.css" ] ||
+       [ ! -s "$config_root/gtk-3.0/settings.ini" ] || [ ! -s "$config_root/gtk-3.0/gtk.css" ] ||
+       [ "$config_root/soopr/soopr.toml" -nt "$theme_cache/state.json" ] ||
+       [ "$SOOPRWM_BIN" -nt "$theme_cache/state.json" ]; then
+        sooprtheme reload --no-sync >/dev/null || echo "Could not prepare soopr GTK settings" >&2
+    fi
+}
+
 case "${1:-}" in
     --bluetooth|--session)
         exec python3 "$SCRIPT_DIR/soopr_equalizer.py" "$@" ;;
+    --notifications)
+        exec python3 "$SCRIPT_DIR/soopr_notifications.py" "$2" ;;
     --session-ready)
         # sooprwm has now bound the actual socket. Publish before any audio
         # client starts, including Waybar and the optional filter chain.
         : "${WAYLAND_DISPLAY:?Missing compositor display}"
         set -- WAYLAND_DISPLAY GTK_USE_PORTAL XCURSOR_THEME XCURSOR_SIZE XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
             MOZ_ENABLE_WAYLAND QT_QPA_PLATFORM ${QT_QPA_PLATFORMTHEME:+QT_QPA_PLATFORMTHEME} \
-            SDL_VIDEODRIVER ELECTRON_OZONE_PLATFORM_HINT
-        timeout 3 dbus-update-activation-environment --systemd "$@" || true
+            SDL_VIDEODRIVER ELECTRON_OZONE_PLATFORM_HINT ${SOOPR_SOCKET:+SOOPR_SOCKET}
+        timeout 3 dbus-update-activation-environment --systemd "$@" ||
+            timeout 3 dbus-update-activation-environment "$@"
         timeout 3 systemctl --user import-environment "$@" || true
-        timeout 5 systemctl --user start pipewire.service pipewire-pulse.service wireplumber.service || true
+        prepare_theme
+        timeout 5 systemctl --user --no-block start pipewire.service pipewire-pulse.service wireplumber.service || true
         exit 0 ;;
 esac
 
@@ -104,20 +128,7 @@ if [ -n "${HOME:-}" ] && [ -d "${HOME}" ]; then
     cd -- "${HOME}" || true
 fi
 
-# The compositor launches the Polkit agent in parallel with its theme daemon.
-# Reuse a complete theme on warm login. Cold or stale GTK settings must be
-# published before either process reads them. The daemon refreshes on startup.
-if command -v sooprtheme >/dev/null 2>&1; then
-    export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:${XDG_CACHE_HOME:-$HOME/.cache}/soopr/theme"
-    theme_cache="${XDG_CACHE_HOME:-$HOME/.cache}/soopr/theme"
-    config_root="${XDG_CONFIG_HOME:-$HOME/.config}"
-    if [ ! -s "$theme_cache/state.json" ] || [ ! -s "$theme_cache/gtk3.css" ] ||
-       [ ! -s "$theme_cache/gtk4.css" ] || [ ! -s "$theme_cache/waybar.css" ] ||
-       [ ! -s "$config_root/gtk-3.0/settings.ini" ] || [ ! -s "$config_root/gtk-3.0/gtk.css" ] ||
-       [ "$config_root/soopr/soopr.toml" -nt "$theme_cache/state.json" ] ||
-       [ "$SOOPRWM_BIN" -nt "$theme_cache/state.json" ]; then
-        sooprtheme reload --no-sync >/dev/null || echo "Could not prepare soopr GTK settings" >&2
-    fi
-fi
-
+# Prepare cold/stale client CSS on the session worker after the compositor
+# has acquired its seat. Warm sessions already have the cached bar tokens.
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:${XDG_CACHE_HOME:-$HOME/.cache}/soopr/theme"
 exec "${SOOPRWM_BIN}" --backend tty "$@"

@@ -277,6 +277,7 @@ pub fn init_tty(
     tracing::info!(
         seat = %seat_name,
         ?render_gpu,
+        mono_us = crate::monotonic_us(),
         discovered_gpus = initial_devices.len(),
         disable_direct_scanout,
         "Initialized bare-metal TTY session (`libseat` + `udev` + `libinput`)"
@@ -453,7 +454,10 @@ pub fn apply_tty_dpms_state(state: &mut State) {
 }
 
 fn handle_vt_pause(state: &mut State) {
-    tracing::info!("VT session paused (switching away from compositor VT)");
+    tracing::info!(
+        mono_us = crate::monotonic_us(),
+        "VT session paused (switching away from compositor VT)"
+    );
     state.release_all_pressed_keys();
 
     for (_, out_rt) in &mut state.core.outputs {
@@ -476,7 +480,10 @@ fn handle_vt_pause(state: &mut State) {
 }
 
 fn handle_vt_activate(state: &mut State) {
-    tracing::info!("VT session activated (resuming DRM master & libinput)");
+    tracing::info!(
+        mono_us = crate::monotonic_us(),
+        "VT session activated (resuming DRM master & libinput)"
+    );
     let nodes: Vec<DrmNode> = {
         let Backend::Tty(ref mut tty) = state.backend else {
             return;

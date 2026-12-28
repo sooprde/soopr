@@ -27,9 +27,10 @@ class PanelTest(unittest.TestCase):
         self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.root), XDG_CONFIG_HOME=str(self.root),
                         PYTHONPATH=str(HERE), PATH=str(self.root) + ":" + os.environ["PATH"])
         self.center = self.root / "swaync"
-        self.command("swaync-client", '''
+        self.command("busctl", '''
 center="$XDG_RUNTIME_DIR/swaync"
-if [ "$1" = -cp ] || [ -f "$center" ]; then rm -f "$center"; else touch "$center"; fi
+test "$2" = --auto-start=no || exit 1
+if [ "$8" = SetVisibility ] || [ -f "$center" ]; then rm -f "$center"; else touch "$center"; fi
 ''')
 
     def command(self, name, script):
@@ -75,7 +76,7 @@ sys.exit(soopr_panel.run(App(), sys.argv[1], []))
 
     def test_monitor_opens_when_notification_service_times_out(self):
         import soopr_panel
-        timeout = subprocess.TimeoutExpired("swaync-client", 2)
+        timeout = subprocess.TimeoutExpired("busctl", 3)
         with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
                 patch.object(subprocess, "run", side_effect=timeout):
             with soopr_panel.claim("soopr-monitor") as present:
@@ -110,7 +111,7 @@ sys.exit(soopr_panel.run(App(), sys.argv[1], []))
         script = self.root / "start-soopr"
         script.write_bytes((HERE / "start-soopr").read_bytes())
         env = dict(self.env, DBUS_SESSION_BUS_ADDRESS="unix:path=/unused", WAYLAND_DISPLAY="wayland-test",
-                   HOME=str(self.root))
+                   SOOPR_SOCKET=str(self.root / "soopr.socket"), HOME=str(self.root))
         for command in ("sooprwm", "sooprtheme", "python3"):
             self.command(command, "exit 0")
         for command in ("systemctl", "dbus-update-activation-environment"):
@@ -125,6 +126,9 @@ sys.exit(soopr_panel.run(App(), sys.argv[1], []))
         dbus, systemd, start = (self.root / "log").read_text().splitlines()
         self.assertIn("dbus-update-activation-environment --systemd WAYLAND_DISPLAY", dbus)
         self.assertIn("systemctl --user import-environment WAYLAND_DISPLAY", systemd)
+        self.assertIn("SOOPR_SOCKET", dbus)
+        self.assertIn("SOOPR_SOCKET", systemd)
+        self.assertIn("--no-block", start)
         self.assertIn("pipewire.service pipewire-pulse.service wireplumber.service", start)
 
 

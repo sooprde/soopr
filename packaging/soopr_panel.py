@@ -37,6 +37,20 @@ def dismiss(owner):
         os.close(handle)
 
 
+def center_call(method, *args):
+    return subprocess.run(["busctl", "--user", "--auto-start=no", "--timeout=2s", "call",
+                           "org.erikreider.swaync.cc", "/org/erikreider/swaync/cc",
+                           "org.erikreider.swaync.cc", method, *args],
+                          timeout=3, check=False, capture_output=True)
+
+
+def close_center():
+    try:
+        center_call("SetVisibility", "b", "false")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 @contextmanager
 def claim(name):
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -46,14 +60,12 @@ def claim(name):
             fcntl.flock(gate, fcntl.LOCK_EX)
             previous = dismiss(owner)
             center = name == "swaync"
-            try:
-                subprocess.run(["swaync-client", "-t" if center else "-cp", "-sw"],
-                               timeout=2, check=False)
-            except (FileNotFoundError, subprocess.TimeoutExpired):
-                # Dismissing an unavailable notification center is best effort.
-                # Keep errors visible when the center itself was requested.
-                if center:
-                    raise
+            if center:
+                result = center_call("ToggleVisibility")
+                if result.returncode:
+                    raise RuntimeError(result.stderr.decode(errors="replace"))
+            else:
+                close_center()
             present = not center and name != previous
             if present:
                 fcntl.flock(owner, fcntl.LOCK_EX)

@@ -558,7 +558,7 @@ pub fn broadcast_osc_to_user_ptys(osc_payload: &[u8]) -> usize {
     updated
 }
 
-fn reload_notification_daemon(has_mako: bool, has_swaync: bool) -> bool {
+fn reload_notification_daemon(has_mako: bool, has_swaync: bool, center_changed: bool) -> bool {
     let mut reloaded = false;
     if has_mako {
         match Command::new("makoctl")
@@ -575,15 +575,29 @@ fn reload_notification_daemon(has_mako: bool, has_swaync: bool) -> bool {
         }
     }
     if has_swaync {
-        // Reload positions before styling the new control center.
-        for flag in ["-R", "-rs"] {
-            reloaded |= Command::new("swaync-client")
-                .args([flag, "-sw"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success());
+        // Even swaync-client --skip-wait can activate the service. Avoid
+        // rebuilding GTK widgets (and losing focus) on a palette-only change.
+        for method in ["ReloadConfig", "ReloadCss"] {
+            if !center_changed && method == "ReloadConfig" {
+                continue;
+            }
+            let result = Command::new("busctl")
+                .args([
+                    "--user",
+                    "--auto-start=no",
+                    "--timeout=2s",
+                    "call",
+                    "org.erikreider.swaync.cc",
+                    "/org/erikreider/swaync/cc",
+                    "org.erikreider.swaync.cc",
+                    method,
+                ])
+                .output();
+            if result.is_ok_and(|out| out.status.success() && out.stdout != b"b false\n") {
+                reloaded = true;
+            } else {
+                tracing::warn!(method, "Could not reload running SwayNC");
+            }
         }
     }
     reloaded
@@ -989,12 +1003,13 @@ fn check_portal_preference(polarity: ThemePolarity) {
 /// (`03_THEME_SPEC.md` §3.2).
 ///
 /// Commits the atomic `dconf load` polarity transaction before signaling GTK 3 (`waybar` `SIGUSR2`)
-/// and GTK 4 (`swaync-client -rs -sw`) companions so neither reloads CSS against stale polarity state.
+/// and GTK 4 (non-activating D-Bus) companions so neither reloads CSS against stale polarity state.
 #[must_use]
 pub fn orchestrate_live_sync(
     palette: &SemanticPalette,
     wallpaper: Option<&Path>,
     compositor_socket: Option<&Path>,
+    center_changed: bool,
 ) -> SyncReport {
     let uniforms = palette.to_gpu_uniforms();
     let osc_payload = build_osc_escape_payload(palette);
@@ -1092,7 +1107,7 @@ pub fn orchestrate_live_sync(
         let gtk_dconf_loaded = dconf_handle.join().unwrap_or(false);
         let waybar_signaled = signal_mature_waybar(&proc_scan.mature_waybar_pids);
         let notification_reloaded =
-            reload_notification_daemon(proc_scan.has_mako, proc_scan.has_swaync);
+            reload_notification_daemon(proc_scan.has_mako, proc_scan.has_swaync, center_changed);
 
         let compositor_updated = comp_handle.join().unwrap_or(false);
         let wallpaper_applied = wall_handle.join().unwrap_or(false);
