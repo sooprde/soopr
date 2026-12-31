@@ -1640,7 +1640,7 @@ run_cmd "${SUDO[@]}" install -d \
     "${SHARE_DIR}/defaults" \
     "${SHARE_DIR}/defaults/soopy"
 
-for notice in LICENSE-APACHE LICENSE-MIT THIRD-PARTY-NOTICES.md BRAND_POLICY.md ASSETS.md; do
+for notice in LICENSE-APACHE LICENSE-MIT THIRD-PARTY-NOTICES.md BRAND_POLICY.md ASSETS.md DEPENDENCY-LICENSES.txt; do
     run_cmd "${SUDO[@]}" install -Dm644 "${REPO_ROOT}/$notice" "${DESTDIR}${PREFIX}/share/licenses/soopr/$notice"
 done
 

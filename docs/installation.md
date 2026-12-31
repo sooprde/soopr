@@ -74,6 +74,11 @@ go in `$PREFIX/share/licenses/soopr/`. The minimal profile omits optional
 groups including Settings and Soopy. Use the custom profile to select
 components. Some shortcuts require optional tools.
 
+Prebuilt binaries target Arch Linux x86-64 and require glibc 2.43 or newer
+and `libdisplay-info.so.4`. Check your system with `getconf GNU_LIBC_VERSION`
+and `ldconfig -p`. If the required libraries are unavailable, use the
+source build on a supported system.
+
 The optional `--prebuilt` mode requires a matching SHA-256 file for any
 downloaded archive. If no archive is available, the installer tries a
 local build. A failed checksum stops the installation.
