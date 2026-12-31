@@ -25,3 +25,20 @@ Thumbs.db
 perf.data*
 flamegraph.svg
 tracy.capture
+
+# Python helpers and tests
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Local configuration and development records
+.env
+.env.*
+!.env.example
+*.log
+*.bak.*
+/private-archive/
+/GIT_RECONSTRUCTION_PLAN.md
+/session-ses_*.md
+/docs/*-evidence/
