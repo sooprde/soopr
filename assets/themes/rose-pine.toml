@@ -1,0 +1,77 @@
+# Rosé Pine (MIT License — see THIRD-PARTY-NOTICES.md)
+name = "rose-pine"
+polarity = "dark"
+preserve_ansi = true
+bar_bg_alpha = 0.24
+wallpapers = []
+
+[gtk]
+gtk_theme = "Adwaita-dark"
+icon_theme = "Papirus-Dark"
+cursor_theme = "catppuccin-mocha-light-cursors"
+cursor_size = 34
+
+[borders]
+active_start = "#eb6f92"
+active_end = "#c4a7e7"
+inactive_start = "#31748f"
+inactive_end = "#9ccfd8"
+inactive_alpha = 0.70
+angle_deg = 45.0
+
+[glass]
+bar_bg = "#191724"
+bar_fg = "#f5f6fa"
+bar_bg_alpha = 0.24
+cc_bg = "#191724"
+cc_bg_alpha = 0.80
+cc_card_bg = "#1f1d2e"
+cc_card_bg_alpha = 0.84
+
+[colors]
+bg_crust = "#191724"
+bg_mantle = "#191724"
+bg_base = "#191724"
+bg_surface0 = "#1f1d2e"
+bg_surface1 = "#26233a"
+bg_surface2 = "#403d52"
+overlay0 = "#524f67"
+overlay1 = "#6e6a86"
+backdrop = "#191724"
+shadow = "#0c0a12"
+fg_primary = "#e0def4"
+fg_secondary = "#9894b2"
+fg_muted = "#7a7692"
+accent_primary = "#c4a7e7"
+on_accent = "#191724"
+accent_secondary = "#ebbcba"
+on_accent_secondary = "#191724"
+border_active = "#c4a7e7"
+border_inactive = "#31748f"
+border_urgent = "#eb6f92"
+cursor = "#e0def4"
+selection_bg = "#403d52"
+selection_fg = "#e0def4"
+status_ok = "#9ccfd8"
+status_warn = "#f6c177"
+status_error = "#eb6f92"
+error_text = "#ff92ae"
+status_info = "#9ccfd8"
+
+[ansi]
+ansi0 = "#26233a"
+ansi1 = "#eb6f92"
+ansi2 = "#31748f"
+ansi3 = "#f6c177"
+ansi4 = "#9ccfd8"
+ansi5 = "#c4a7e7"
+ansi6 = "#ebbcba"
+ansi7 = "#e0def4"
+ansi8 = "#6e6a86"
+ansi9 = "#eb6f92"
+ansi10 = "#31748f"
+ansi11 = "#f6c177"
+ansi12 = "#9ccfd8"
+ansi13 = "#c4a7e7"
+ansi14 = "#ebbcba"
+ansi15 = "#e0def4"

@@ -1,4 +1,4 @@
-"""Patch 3.5. No real credentials, network mutations or package transactions."""
+"""No real credentials, network mutations or package transactions."""
 from pathlib import Path
 import runpy
 import subprocess
@@ -20,7 +20,7 @@ Spotlight = runpy.run_path(str(HERE / "soopr-spotlight"))["Spotlight"]
 QuickSettings = runpy.run_path(str(HERE / "soopr-quick-settings"))["QuickSettings"]
 
 
-class Patch35(unittest.TestCase):
+class AuthenticationAndWifiTests(unittest.TestCase):
     def window(self):
         window = Gtk.Window(decorated=False, css_classes=["shell"])
         self.addCleanup(window.destroy)

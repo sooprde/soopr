@@ -1,4 +1,4 @@
-"""Patch 3.5.1 regression tests. No external sockets, real PAM or package transactions."""
+"""No external sockets, real PAM or package transactions."""
 from datetime import datetime
 import json
 from pathlib import Path

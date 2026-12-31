@@ -91,7 +91,7 @@ pub struct BootstrapReport {
 }
 
 /// Locates the `defaults/` bundle on disk relative to the running executable (e.g.
-/// `/mnt/soopr/target/release/../../defaults`) or system data prefixes (`/usr/local/share/soopr/defaults`,
+/// `target/release/../../defaults`) or system data prefixes (`/usr/local/share/soopr/defaults`,
 /// `/usr/share/soopr/defaults`). Returns `None` when running as a standalone copied binary, in which
 /// case embedded `include_str!` defaults are used seamlessly.
 #[must_use]
@@ -731,7 +731,7 @@ pub fn bootstrap_for_config_path(
 
 /// Ensures `~/.cache/soopr/theme/{waybar.css, kitty.conf, ...}` exists prior to launching `[autostart]`
 /// clients by invoking `sooprtheme set <preset> --no-sync` (resolving sibling binary first so running
-/// directly from `/mnt/soopr/target/release/sooprwm` works without `PATH` edits).
+/// directly from `target/release/sooprwm` works without `PATH` edits).
 #[must_use]
 pub fn ensure_initial_theme_cache_rendered(preset: &str, force: bool) -> bool {
     let theme_cache_dir = default_xdg_cache_root().join("soopr").join("theme");

@@ -85,7 +85,7 @@ use crate::{
     state::State,
 };
 
-/// Central container for registered Wayland protocol globals (Milestones 0–4).
+/// Registered Wayland protocol globals.
 pub struct WaylandProtocolStates {
     pub compositor_state: CompositorState,
     pub shm_state: ShmState,

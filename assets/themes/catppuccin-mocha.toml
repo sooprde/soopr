@@ -1,0 +1,77 @@
+# Catppuccin Mocha (MIT License — see THIRD-PARTY-NOTICES.md)
+name = "catppuccin-mocha"
+polarity = "dark"
+preserve_ansi = true
+bar_bg_alpha = 0.24
+wallpapers = []
+
+[gtk]
+gtk_theme = "Adwaita-dark"
+icon_theme = "Papirus-Dark"
+cursor_theme = "catppuccin-mocha-light-cursors"
+cursor_size = 34
+
+[borders]
+active_start = "#cba6f7"
+active_end = "#f5e0dc"
+inactive_start = "#b4befe"
+inactive_end = "#6c7086"
+inactive_alpha = 0.70
+angle_deg = 45.0
+
+[glass]
+bar_bg = "#11111b"
+bar_fg = "#f5f6fa"
+bar_bg_alpha = 0.24
+cc_bg = "#181825"
+cc_bg_alpha = 0.82
+cc_card_bg = "#313244"
+cc_card_bg_alpha = 0.86
+
+[colors]
+bg_crust = "#11111b"
+bg_mantle = "#181825"
+bg_base = "#1e1e2e"
+bg_surface0 = "#313244"
+bg_surface1 = "#45475a"
+bg_surface2 = "#585b70"
+overlay0 = "#6c7086"
+overlay1 = "#7f849c"
+backdrop = "#11111b"
+shadow = "#0b0b12"
+fg_primary = "#cdd6f4"
+fg_secondary = "#bac2de"
+fg_muted = "#767a91"
+accent_primary = "#cba6f7"
+on_accent = "#11111b"
+accent_secondary = "#89b4fa"
+on_accent_secondary = "#11111b"
+border_active = "#cba6f7"
+border_inactive = "#6c7086"
+border_urgent = "#f38ba8"
+cursor = "#f5e0dc"
+selection_bg = "#45475a"
+selection_fg = "#cdd6f4"
+status_ok = "#a6e3a1"
+status_warn = "#f9e2af"
+status_error = "#f38ba8"
+error_text = "#ff99b5"
+status_info = "#8cb7fd"
+
+[ansi]
+ansi0 = "#45475a"
+ansi1 = "#f38ba8"
+ansi2 = "#a6e3a1"
+ansi3 = "#f9e2af"
+ansi4 = "#89b4fa"
+ansi5 = "#f5c2e7"
+ansi6 = "#94e2d5"
+ansi7 = "#a6adc8"
+ansi8 = "#585b70"
+ansi9 = "#f37799"
+ansi10 = "#89d88b"
+ansi11 = "#ebd391"
+ansi12 = "#74a8fc"
+ansi13 = "#f2aede"
+ansi14 = "#6bd7ca"
+ansi15 = "#bac2de"

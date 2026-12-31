@@ -1,4 +1,4 @@
-"""Patch 3.2B integration checks. Network, package and service changes are simulated."""
+"""Network, package and service changes are simulated."""
 import json
 from pathlib import Path
 import runpy
@@ -18,7 +18,7 @@ ROOT = HERE.parent
 INSTALL = ROOT / "install.sh"
 DEFAULTS = ROOT / "defaults"
 TEMPLATES = ROOT / "assets/templates"
-settings = runpy.run_path(str(HERE / "soopr-settings"), run_name="settings_patch32b")
+settings = runpy.run_path(str(HERE / "soopr-settings"), run_name="settings_network")
 
 
 def descendants(widget):

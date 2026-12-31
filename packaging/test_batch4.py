@@ -1,4 +1,4 @@
-"""Batch 4 tests: Interactive 3-Step TUI install.sh & Soopy App Shop (0 MB idle)."""
+"""Installer profiles, package verification and Soopy catalog operations."""
 import gzip
 import hashlib
 import io
@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import tempfile
 import unittest
 import urllib.error
@@ -355,7 +356,15 @@ class SooprCatalogAndSha256Tests(unittest.TestCase):
     def test_bundled_catalog_schema_and_offline_discovery(self):
         raw = BUNDLED_CATALOG.read_text(encoding="utf-8")
         entries = store.parse_soopr_catalog(raw)
-        self.assertGreaterEqual(len(entries), 4)
+        catalog = json.loads(raw)
+        self.assertEqual(catalog["catalog_url"],
+                         "https://raw.githubusercontent.com/sooprde/soopr/main/defaults/soopy/catalog.json")
+        self.assertEqual([app["id"] for app in entries], ["soopr-files"])
+        self.assertEqual(len(entries), len(catalog["apps"]))
+        for app in entries:
+            self.assertTrue(app["bundled"])
+            self.assertEqual(app["homepage"], "https://github.com/sooprde/soopr")
+            self.assertEqual((app["download_url"], app["sha256"]), ("", ""))
         required = {
             "id", "name", "summary", "category", "version", "icon",
             "download_url", "sha256", "install_type", "status", "homepage",
@@ -584,7 +593,7 @@ class SoopyUiTests(unittest.TestCase):
             self.assertEqual(win.search_timer, 0)
 
 
-class InstallerBatch4Tests(unittest.TestCase):
+class InstallerTests(unittest.TestCase):
     def test_bash_syntax_and_hardware_tier_matrix(self):
         subprocess.run(["bash", "-n", str(INSTALL_SH)], check=True)
 
@@ -632,6 +641,7 @@ class InstallerBatch4Tests(unittest.TestCase):
         )
         self.assertIn("Profile        : minimal (preset: catppuccin-latte)", res.stdout)
         self.assertIn("DRY RUN", res.stdout)
+        self.assertIn(f"https://github.com/sooprde/soopr/releases/download/v{release.VERSION}", res.stdout)
         self.assertNotIn("Installing Soopy glass app shop", res.stdout)
 
         # Simulate interactive 3-step ANSI TUI over piped stdin:
@@ -718,6 +728,12 @@ class InstallerBatch4Tests(unittest.TestCase):
             ]
             for path in expected_files:
                 self.assertTrue(path.is_file(), msg=f"missing staged file {path}")
+            for notice in ("LICENSE-APACHE", "LICENSE-MIT", "THIRD-PARTY-NOTICES.md", "BRAND_POLICY.md", "ASSETS.md"):
+                installed = dest_good / "usr/local/share/licenses/soopr" / notice
+                self.assertEqual(installed.read_bytes(), (REPO_ROOT / notice).read_bytes())
+            greeter = tomllib.loads((dest_good / "etc/soopr/greeter.toml").read_text())
+            wall = dest_good / greeter["wallpaper"].lstrip("/")
+            self.assertEqual(wall.read_bytes(), (REPO_ROOT / "assets/wallpaper/soopr-cyan-current-4k.png").read_bytes())
             for binary in build_dir.iterdir():
                 self.assertEqual(binary.read_bytes(), (dest_good / "usr/local/bin" / binary.name).read_bytes())
 

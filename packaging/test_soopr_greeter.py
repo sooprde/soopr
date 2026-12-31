@@ -287,6 +287,7 @@ class Install(unittest.TestCase):
     def test_no_login_options(self):
         help_text = subprocess.check_output([INSTALL, "--help"], text=True)
         self.assertIn("automatically installs soopr-greeter", help_text)
+        self.assertIn("via sooprctl init", help_text)
         for flag in ("--greeter", "--disable-greeter", "--auto-boot", "--autologin", "--disable-auto-boot"):
             self.assertNotIn(flag, help_text)
             result = subprocess.run([INSTALL, "--dry-run", "--non-interactive", flag],
@@ -430,5 +431,8 @@ setup_greeter
         self.assertEqual(data["terminal"]["vt"], 1)
         self.assertEqual(data["default_session"], {"user": "greeter", "command": "/usr/bin/soopr-greeter-session"})
         cfg = tomllib.loads(self.theme.read_text())
-        self.assertEqual(cfg["wallpaper"], "/usr/share/soopr/wallpapers/abstract_blured.jpg")
+        self.assertEqual(cfg["wallpaper"], "/usr/share/soopr/wallpapers/soopr-cyan-current-4k.png")
+        bundled = HERE.parent / "assets/wallpaper" / Path(cfg["wallpaper"]).name
+        self.assertTrue(bundled.is_file())
+        self.assertEqual(login.wallpaper({}), str(bundled))
         self.assertEqual(cfg["theme"], {"preset": "catppuccin-latte", "surface_opacity": 0.55})

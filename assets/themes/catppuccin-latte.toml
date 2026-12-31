@@ -1,0 +1,77 @@
+# Catppuccin Latte (MIT License — see THIRD-PARTY-NOTICES.md)
+name = "catppuccin-latte"
+polarity = "light"
+preserve_ansi = true
+bar_bg_alpha = 0.82
+wallpapers = []
+
+[gtk]
+gtk_theme = "Adwaita"
+icon_theme = "Papirus-Light"
+cursor_theme = "catppuccin-latte-dark-cursors"
+cursor_size = 34
+
+[borders]
+active_start = "#dc8a78"
+active_end = "#8839ef"
+inactive_start = "#7287fd"
+inactive_end = "#179299"
+inactive_alpha = 0.65
+angle_deg = 45.0
+
+[glass]
+bar_bg = "#f7f8fc"
+bar_fg = "#4c4f69"
+bar_bg_alpha = 0.82
+cc_bg = "#e6e9ef"
+cc_bg_alpha = 0.88
+cc_card_bg = "#ffffff"
+cc_card_bg_alpha = 0.84
+
+[colors]
+bg_crust = "#dce0e8"
+bg_mantle = "#e6e9ef"
+bg_base = "#eff1f5"
+bg_surface0 = "#ccd0da"
+bg_surface1 = "#bcc0cc"
+bg_surface2 = "#acb0be"
+overlay0 = "#9ca0b0"
+overlay1 = "#8c8fa1"
+backdrop = "#dce0e8"
+shadow = "#8c8fa1"
+fg_primary = "#4c4f69"
+fg_secondary = "#5c5f77"
+fg_muted = "#7c7f93"
+accent_primary = "#8839ef"
+on_accent = "#ffffff"
+accent_secondary = "#1e66f5"
+on_accent_secondary = "#ffffff"
+border_active = "#8839ef"
+border_inactive = "#bcc0cc"
+border_urgent = "#d20f39"
+cursor = "#8839ef"
+selection_bg = "#ccd0da"
+selection_fg = "#4c4f69"
+status_ok = "#3e9e29"
+status_warn = "#c57a01"
+status_error = "#d20f39"
+error_text = "#d20f39"
+status_info = "#1b63f1"
+
+[ansi]
+ansi0 = "#5c5f77"
+ansi1 = "#d20f39"
+ansi2 = "#40a02b"
+ansi3 = "#df8e1d"
+ansi4 = "#1e66f5"
+ansi5 = "#ea76cb"
+ansi6 = "#179299"
+ansi7 = "#acb0be"
+ansi8 = "#6c6f85"
+ansi9 = "#d20f39"
+ansi10 = "#40a02b"
+ansi11 = "#df8e1d"
+ansi12 = "#1e66f5"
+ansi13 = "#ea76cb"
+ansi14 = "#179299"
+ansi15 = "#bcc0cc"

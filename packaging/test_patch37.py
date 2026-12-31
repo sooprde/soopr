@@ -25,7 +25,7 @@ def descendants(widget):
         yield from descendants(child)
 
 
-class Patch37(unittest.TestCase):
+class PanelPositionTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = self.root / "soopr/soopr.toml"

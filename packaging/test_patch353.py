@@ -1,4 +1,4 @@
-"""Patch 3.5.3. All writable kernel and boot paths are temporary fixtures."""
+"""All writable kernel and boot paths are temporary fixtures."""
 import os
 from pathlib import Path
 import runpy

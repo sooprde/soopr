@@ -20,7 +20,7 @@ FILES = HERE / "soopr-files"
 portal = runpy.run_path(str(PORTAL))
 
 
-class Patch374C(unittest.TestCase):
+class PortalAndRecorderTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 

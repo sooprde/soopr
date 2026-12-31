@@ -84,9 +84,11 @@ def wallpaper(config, locked=False):
             candidates.append(state.get("poster") or state.get("wallpaper"))
         except (OSError, ValueError, AttributeError):
             pass
-    candidates += [config.get("wallpaper"), root / "share/soopr/wallpapers/abstract_blured.jpg",
-                   root / "assets/wallpaper/abstract_blured.jpg",
-                   Path("/usr/local/share/soopr/wallpapers/abstract_blured.jpg")]
+    candidates.append(config.get("wallpaper"))
+    for name in ("soopr-cyan-current-4k.png", "abstract_blured.jpg"):
+        candidates.extend((root / "share/soopr/wallpapers" / name,
+                           root / "assets/wallpaper" / name,
+                           Path("/usr/local/share/soopr/wallpapers") / name))
     for value in candidates:
         if isinstance(value, (str, Path)):
             path = Path(value)

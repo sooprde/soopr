@@ -238,7 +238,7 @@ impl InvariantScratch {
     }
 }
 
-/// Strictly verifies all Architectural & Milestone 2 invariants after every single mutation:
+/// Check the layout invariants after every mutation.
 /// 1. **Anti-Double-Mapping (Invariant #2):** Every `WindowId` lives in at most ONE workspace and
 ///    in **at most ONE** container (`tree` XOR `floating` XOR `fullscreen`) — never two at once.
 /// 2. Exact conservation of expected windows (zero lost or phantom windows).

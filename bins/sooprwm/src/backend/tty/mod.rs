@@ -1,4 +1,4 @@
-//! Bare-Metal TTY Backend (`libseat` + `udev` + `libinput` + `GpuManager` + KMS, Milestone 4).
+//! TTY backend using `libseat`, `udev`, `libinput`, `GpuManager` and KMS.
 
 pub mod kms;
 pub mod scanout;

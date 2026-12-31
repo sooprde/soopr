@@ -1,4 +1,4 @@
-"""Patch 3.4B. No real privilege, radio, firewall or desktop preference changes."""
+"""No real privilege, radio, firewall or desktop preference changes."""
 import gc
 import json
 import os

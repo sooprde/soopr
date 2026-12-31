@@ -1416,7 +1416,7 @@ impl State {
             cmd.env("DISPLAY", display);
         }
         // Ensure sibling binaries (`sooprtheme`, `sooprctl`) are always in child `PATH` even when
-        // running uninstalled directly from `/mnt/soopr/target/release/sooprwm` inside a clean VM.
+        // running uninstalled directly from `target/release/sooprwm` inside a clean VM.
         if let Ok(exe) = std::env::current_exe()
             && let Some(exe_dir) = exe.parent()
         {

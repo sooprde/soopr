@@ -277,7 +277,7 @@ pub fn is_supported_wallpaper_file(path: &Path) -> bool {
 }
 
 /// Returns ordered wallpaper search directories supporting both uninstalled repository execution
-/// (`/mnt/soopr/assets/wallpaper`) and installed prefix layouts (`/usr/local/share/soopr/wallpapers`,
+/// (`assets/wallpaper`) and installed prefix layouts (`/usr/local/share/soopr/wallpapers`,
 /// `/usr/share/soopr/wallpapers`), plus optional user overrides in `~/.config/soopr/wallpapers`.
 #[must_use]
 pub fn default_wallpaper_search_dirs() -> Vec<PathBuf> {
@@ -1354,56 +1354,45 @@ mod tests {
     }
 
     #[test]
-    fn bundled_wallpapers_discover_deduplicate_and_span_three_bar_alpha_regimes()
-    -> Result<(), ThemeError> {
-        let repo_wall_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("assets")
-            .join("wallpaper");
-        assert!(
-            repo_wall_dir.is_dir(),
-            "expected bundled wallpaper dir `{}`",
-            repo_wall_dir.display()
-        );
-
-        // Passing duplicate directories must deduplicate cleanly by filename.
-        let dirs = vec![repo_wall_dir.clone(), repo_wall_dir.clone()];
+    fn bundled_wallpaper_is_discoverable_and_decodes() -> Result<(), ThemeError> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/wallpaper");
+        let bundled = dir.join("soopr-cyan-current-4k.png");
+        let dirs = [dir.clone(), dir];
         let discovered = discover_wallpapers_in_dirs(&dirs);
-        assert!(
-            discovered.len() >= 3,
-            "expected at least 3 bundled wallpapers, found {}",
-            discovered.len()
-        );
+        assert_eq!(discovered.iter().filter(|p| **p == bundled).count(), 1);
+        sample_wallpaper_bar_alpha(&bundled)?;
+        Ok(())
+    }
 
-        // First 3 showcase wallpapers cover dark (~0.07), medium (~0.24), and bright (~0.57) sRGB top-bar regimes.
-        if let (Some(w_dark), Some(w_mid), Some(w_bright)) =
-            (discovered.first(), discovered.get(1), discovered.get(2))
-        {
-            let (_, alpha_dark) = sample_wallpaper_bar_alpha(w_dark)?;
-            let (_, alpha_mid) = sample_wallpaper_bar_alpha(w_mid)?;
-            let (_, alpha_bright) = sample_wallpaper_bar_alpha(w_bright)?;
-            assert!(
-                alpha_dark <= 0.15,
-                "expected dark showcase bar_bg_alpha <= 0.15, got {alpha_dark} ({})",
-                w_dark.display()
-            );
-            assert!(
-                (0.12..=0.50).contains(&alpha_mid),
-                "expected medium showcase bar_bg_alpha in [0.12, 0.50], got {alpha_mid} ({})",
-                w_mid.display()
-            );
-            assert!(
-                alpha_bright >= 0.48 && alpha_dark < alpha_mid && alpha_mid < alpha_bright,
-                "expected bright showcase bar_bg_alpha >= 0.48 with monotonic dark < mid < bright, got ({alpha_dark}, {alpha_mid}, {alpha_bright})"
-            );
-
-            if let Some(stem) = w_dark.file_stem() {
-                let resolved = resolve_wallpaper_reference(std::path::Path::new(stem), &dirs);
-                assert_eq!(resolved.as_ref(), Some(w_dark));
-            }
+    #[test]
+    fn wallpaper_discovery_deduplicates_and_orders_three_bar_alpha_regimes()
+    -> Result<(), ThemeError> {
+        // Exercise the legacy sort order without depending on the installed artwork.
+        let dir = unique_temp_dir("wallpaper-order");
+        let dark = dir.join("samurai_strike.jpg");
+        let mid = dir.join("shaded_landscape.jpg");
+        let bright = dir.join("abstract_blured.jpg");
+        for (path, gray) in [(&dark, 20), (&mid, 155), (&bright, 230)] {
+            make_solid_image(256, 256, [gray; 3])
+                .save(path)
+                .map_err(|e| ThemeError::Io(e.to_string()))?;
         }
 
+        let dirs = [dir.clone(), dir.clone()];
+        let discovered = discover_wallpapers_in_dirs(&dirs);
+        assert_eq!(discovered, [&dark, &mid, &bright].map(PathBuf::clone));
+        let resolved = resolve_wallpaper_reference(std::path::Path::new("samurai_strike"), &dirs);
+        assert_eq!(resolved.as_ref(), Some(&dark));
+
+        let (_, alpha_dark) = sample_wallpaper_bar_alpha(&dark)?;
+        let (_, alpha_mid) = sample_wallpaper_bar_alpha(&mid)?;
+        let (_, alpha_bright) = sample_wallpaper_bar_alpha(&bright)?;
+        assert!(alpha_dark <= 0.15);
+        assert!((0.12..=0.50).contains(&alpha_mid));
+        assert!(alpha_bright >= 0.48);
+        assert!(alpha_dark < alpha_mid && alpha_mid < alpha_bright);
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 

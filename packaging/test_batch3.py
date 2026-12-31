@@ -1,4 +1,4 @@
-"""Batch 3 tests. Never start pkexec, change global swap or read a real clipboard."""
+"""Never start pkexec, change global swap or read a real clipboard."""
 import math
 from pathlib import Path
 import runpy

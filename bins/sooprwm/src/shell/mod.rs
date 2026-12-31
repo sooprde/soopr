@@ -29,7 +29,7 @@ impl State {
             self.core.ephemeral_config_toml = Some(updated);
             validated.config.dock.clone()
         };
-        // A live dock edit must leave Batch 1's runtime performance and night-light overrides intact.
+        // Keep runtime performance and night-light overrides when editing the dock.
         if key == "dock.mode" {
             self.dock_changed(dock.active());
         }
