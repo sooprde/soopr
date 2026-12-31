@@ -63,3 +63,30 @@ and check the selected prefix, permissions and configuration paths.
 For a session failure, inspect `journalctl -b -t soopr-session` and
 `~/.local/state/soopr/crash.log` if present. Remove identifying information
 before sharing excerpts.
+
+## Hardware testing
+
+The following checks remain open for v0.1.0. Use a test account and a
+recovery console on a physical machine. Record the GPU, driver, outputs,
+scale, steps and outcome. A nested session cannot verify the full login
+or suspend path.
+
+- **Login and logout.** Start from a cold boot. Try a rejected login, a
+  successful login and repeated logout cycles. Check the transition from
+  greetd to the desktop, wallpaper visibility and notification startup.
+- **Lock and resume.** Check every display during failed authentication,
+  delayed retries, monitor changes and suspend. Verify that losing the lock
+  client leaves the session covered and test recovery. Exercise the native
+  lock and the Hyprlock fallback separately.
+- **Displays and input.** Test fractional scaling, hotplug and focus changes
+  in both window modes. Check clock popups with the panel on the top and
+  left after changing themes.
+- **Account isolation.** Confirm that sign-in wallpaper sharing requires
+  opt-in, that a second account cannot replace the first account’s image
+  and that disabling sharing restores the system wallpaper.
+
+## Distribution checks
+
+Before offering downloads, confirm that [sooprde/soopr](https://github.com/sooprde/soopr)
+is publicly readable with `main` as its default branch. Verify actual asset
+names, checksums and native dependencies on a clean Arch installation.

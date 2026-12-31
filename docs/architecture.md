@@ -30,10 +30,11 @@ scene isolated while a separate client handles PAM. Loss of the client must
 leave the screen covered. See [session handling](../bins/sooprwm/src/protocols/session.rs)
 and the [authentication helper](../packaging/soopr_auth.py).
 
-## Workspace boundaries
+## Source layout
 
 | Component | Responsibility |
 | --- | --- |
+| [sooprwm](../bins/sooprwm/) | Wayland protocols, input, rendering, window management and the IPC server. |
 | [soopr-core](../crates/soopr-core/) | Geometry, layout, animation and matching rules. No Wayland or Smithay dependencies. |
 | [soopr-config](../crates/soopr-config/) | Defaults, includes, validation, compiled bindings, file watching and format-preserving edits. |
 | [soopr-ipc](../crates/soopr-ipc/) | Serialized requests, replies, events and theme data shared by the three programs. |
@@ -41,6 +42,15 @@ and the [authentication helper](../packaging/soopr_auth.py).
 | [sooprctl](../bins/sooprctl/) | Session queries, actions, configuration updates and event subscriptions. |
 | [sooprtheme](../bins/sooprtheme/) | Theme daemon and CLI. Decodes media and publishes rendered styles and compositor colors. |
 | [packaging](../packaging/) | GTK applications, session scripts, service definitions, privileged helpers and their Python tests. |
+
+## Colors and surfaces
+
+[sooprtheme](../bins/sooprtheme/) turns a preset or wallpaper into a
+palette. The [theme library](../crates/soopr-theme/) renders application
+styles from [templates](../assets/templates/). GTK apps load the generated
+CSS through [soopr_ui.py](../packaging/soopr_ui.py). The compositor handles
+blur and window rules separately. If colors look right but a window lacks
+blur, check the app ID and the matching `[[window_rule]]` first.
 
 ## Control and events
 

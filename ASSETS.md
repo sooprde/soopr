@@ -16,6 +16,28 @@ are cleared for distribution with Soopr under that policy.
 There is no separate Nata mascot file in this version. The Kitty shortcut
 artwork does not convey rights to Kitty's own branding.
 
+## Documentation images
+
+The six navigation buttons in `docs/images/nav-*.svg` link to the website
+and project guides. The [brand policy](BRAND_POLICY.md) applies to the
+Soopr mark wherever it appears.
+
+The following screenshots show GTK apps from this checkout running in an
+isolated session on an earlier build of `sooprwm` with the nested `winit`
+backend. The session uses Cyan Current, cyan window borders, a simplified
+Waybar panel and a hidden dock. The files and folders are examples.
+
+| Repository path | View |
+| --- | --- |
+| `docs/images/floating.webp` | Settings and Files in floating mode |
+| `docs/images/tiling.webp` | The same windows in Dwindle tiling |
+| `docs/images/glaze.webp` | Appearance controls in Settings |
+| `docs/images/workspaces.webp` | Workspace overrides in Settings |
+| `docs/images/apps.webp` | Files and the Clock calendar |
+
+The policy permits screenshots in documentation, reviews and tutorials.
+Third-party elements retain their own terms.
+
 ## Software and generated visuals
 
 `assets/branding/dock.json` contains the gear, document and package

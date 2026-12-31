@@ -5,6 +5,34 @@ login services, record the current display manager, boot target and login
 configuration. Keep another way to sign in until you have tested a full boot
 and logout cycle.
 
+## Requirements
+
+- **Arch Linux on x86-64** with pacman, sudo and a network connection.
+  Use a regular account with sudo access. The installer handles privileged
+  steps. A full login session uses systemd, greetd and PAM.
+- **Graphics** with DRM/KMS, GBM and EGL/OpenGL ES for the direct display
+  backend. The installer estimates an effects profile from your CPU and
+  GPU. Run `./install.sh --detect-hardware` to see it. The estimate does
+  not certify a particular GPU or driver. See [hardware testing](development.md#hardware-testing).
+- **Build tools** including stable Rust 1.88 or newer, Cargo, a C toolchain,
+  Clang and pkgconf. If you already use rustup, omit `rust` below and
+  make sure the stable toolchain is installed.
+
+## Get the source
+
+The v0.1.0 source is under development on `main`. Start from an up-to-date
+Arch system. Cloning requires access to the repository. Skip the clone
+and change into the project directory if you already have a checkout.
+
+```sh
+sudo pacman -S --needed git base-devel rust clang pkgconf
+git clone https://github.com/sooprde/soopr.git
+cd soopr
+```
+
+For a first look without changing login services, [build and run a nested
+session](development.md#run-a-nested-compositor).
+
 ## Review the changes
 
 Run from the project root as the intended desktop user. The installer uses
@@ -32,32 +60,31 @@ paths and services.
 
 ## Install from the checkout
 
-Use stable Rust with Cargo, a C toolchain and `pkgconf`. The installer
-resolves the Arch runtime packages before compiling. See
-[Development](development.md) for building without installing.
+Run the installer in a terminal. Choose **Recommended** and **Build from
+Source** to match the preview. Review how the installer will handle your
+existing configuration before confirming. It installs dependencies with
+pacman before compiling.
 
 ```sh
-sudo pacman -S --needed base-devel rust clang pkgconf
 ./install.sh --source --profile recommended
 ```
 
-The interactive installer lets you review the profile and theme. The default
-prefix is `/usr/local`. The minimal profile omits optional groups including
-Settings and Soopy. Use the custom profile to select components. Some default
-shortcuts require optional tools.
+The default prefix is `/usr/local`. License texts, notices and asset terms
+go in `$PREFIX/share/licenses/soopr/`. The minimal profile omits optional
+groups including Settings and Soopy. Use the custom profile to select
+components. Some shortcuts require optional tools.
 
-The intended release location is [sooprde/soopr](https://github.com/sooprde/soopr).
-Build from source until binaries are published and verified. The optional
-`--prebuilt` lookup requires a matching SHA-256 file for a downloaded
-archive. If no archive is available, the installer tries a local build.
-The installer copies license texts, notices and asset terms to
-`$PREFIX/share/licenses/soopr/`.
+The optional `--prebuilt` mode requires a matching SHA-256 file for any
+downloaded archive. If no archive is available, the installer tries a
+local build. A failed checksum stops the installation.
 
 Use `--skip-deps` only with the required packages already installed. Use
 `--skip-build` with all three binaries in `target/release/`. The installer
 checks their native libraries before and after copying. After a library
 upgrade, check `ldd -r target/release/sooprwm` and rebuild on the target
 if a library or symbol is missing.
+
+## First boot and recovery
 
 Without a running systemd instance, the installer writes the login files
 and skips service and account setup. Rerun on the booted system to finish.

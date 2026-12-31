@@ -1,69 +1,108 @@
-# SooprDE
+<p align="center">
+  <a href="https://soopr.plooki.es"><img src="docs/images/nav-website.svg" height="38" alt="Website"></a>
+  <a href="#install"><img src="docs/images/nav-install.svg" height="38" alt="Install"></a>
+  <a href="#features"><img src="docs/images/nav-features.svg" height="38" alt="Features"></a>
+  <a href="docs/README.md"><img src="docs/images/nav-docs.svg" height="38" alt="Documentation"></a>
+  <a href="docs/roadmap.md"><img src="docs/images/nav-roadmap.svg" height="38" alt="Roadmap"></a>
+  <a href="CONTRIBUTING.md"><img src="docs/images/nav-contribute.svg" height="38" alt="Contribute"></a>
+</p>
 
-SooprDE is a Wayland desktop for Arch Linux. Its Rust compositor, `sooprwm`,
-starts with floating windows. Each workspace can switch to a tiling layout
-that splits the available space between windows.
+**Soopr** is a Wayland desktop for Arch Linux. Windows float by default.
+Turn on tiling per workspace or press <kbd>Super</kbd> + <kbd>W</kbd> to
+switch just one window.
 
-The desktop includes a dock, launcher, file manager, settings, system monitor
-and login screen. `sooprctl` exposes the running session to scripts.
-`sooprtheme` applies colors and wallpapers across the compositor and desktop
-applications.
+[![Floating windows with Files overlapping Settings on Cyan Current](docs/images/floating.webp)](docs/images/floating.webp)
 
-**0.1.0 is unreleased.** Login, locking and resume still need testing on
-physical machines. See the [release checklist](docs/roadmap.md).
+[![The same windows side by side in Dwindle tiling](docs/images/tiling.webp)](docs/images/tiling.webp)
 
-## Getting started
+These screenshots show the current GTK apps on an earlier nested build of
+`sooprwm`, with the dock hidden. [Capture details](ASSETS.md#documentation-images)
 
-To try the compositor in a window, follow the [nested session guide](docs/development.md).
-To preview a system installation from the checkout, run
+## Features
+
+**Workspaces.** Soopr’s Rust compositor, `sooprwm`, gives you ten workspaces
+and a scratchpad. Snap windows to edges and corners, or let Dwindle split
+the space as you open apps.
+
+**Dynamic Glaze.** Choose Glass, Frosted or Solid in Settings. Adjust the
+opacity or let the preset decide. `sooprtheme` can pick accent colors from
+your wallpaper.
+
+<p align="center">
+  <a href="docs/images/glaze.webp"><img src="docs/images/glaze.webp" width="640" alt="Glass at 55% opacity with Cyan Current visible through Settings"></a>
+</p>
+
+**Native apps.** Open Files with Super + E or check the calendar from the
+panel. Launcher finds apps, System Monitor tracks resource use and Soopy
+manages Arch packages.
+
+<p align="center">
+  <a href="docs/images/apps.webp"><img src="docs/images/apps.webp" width="640" alt="Soopr Files in grid view with the Clock calendar open"></a>
+</p>
+
+## Install
+
+**[v0.1.0 · Desktop Foundation](CHANGELOG.md) is unreleased.** No prebuilt
+download is available yet. Build from source on **Arch Linux x86-64**.
+For a full session, use systemd and a graphics driver with DRM/KMS, GBM
+and EGL/OpenGL ES support.
+[Hardware and build requirements](docs/installation.md#requirements)
+
+> [!WARNING]
+> Every live install profile sets up **greetd** for the next boot on systemd
+> and disables conflicting display managers. The recommended profile can
+> change networking and lets active local `wheel` users manage packages
+> through Soopy without a password prompt. Keep a recovery console available.
+
+To try Soopr without changing your login manager, [run it in a window](docs/development.md#run-a-nested-compositor).
+
+**1. Get the source and preview the changes.** If you already use rustup
+with stable Rust, omit the `rust` package.
 
 ```sh
-./install.sh --non-interactive --source --dry-run
+sudo pacman -S --needed git base-devel rust clang pkgconf
+git clone https://github.com/sooprde/soopr.git
+cd soopr
+./install.sh --non-interactive --source --profile recommended --dry-run
 ```
 
-**Every installation profile configures greetd for the next boot.** Read
-[Installation](docs/installation.md) before installing on a working machine.
-It covers login, networking, package permissions and staging.
+**2. Read the [installation and recovery guide](docs/installation.md).**
+Then run the installer as your regular user and select **Build from Source**.
 
-## Using the desktop
+```sh
+./install.sh --source --profile recommended
+```
 
-| Shortcut | Action |
+## Keyboard shortcuts
+
+| Keys | Action |
 | --- | --- |
-| Super + Space | Open the launcher |
-| Super + Enter | Open a terminal |
-| Super + E | Open Files |
-| Super + comma | Open Settings |
-| Super + W | Toggle floating for the focused window |
-| Super + 1 through 0 | Switch to workspace 1 through 10 |
-| Super + N | Open the notification center |
-| Super + L | Lock the session |
+| Super + Space | Launcher |
+| Super + Enter | Terminal |
+| Super + E | Files |
+| Super + comma | Settings |
+| Super + 1…0 | Switch workspace |
+| Super + S | Scratchpad |
+| Super + Ctrl + W | Wallpaper picker |
+| Super + L | Lock |
 
-Run `sooprctl shortcuts` to see active bindings. [Configuration](docs/configuration.md)
-covers custom settings, theme changes and live commands.
+Run `sooprctl shortcuts` to see all bindings. Edit
+`~/.config/soopr/soopr.toml` and save to reload.
 
-For the code layout and test workflow, see [Architecture](docs/architecture.md)
-and [Contributing](CONTRIBUTING.md). [Changes](CHANGELOG.md) records release scope
-and how to read the early history.
+[Configuration](docs/configuration.md) · [Architecture](docs/architecture.md) ·
+[Development](docs/development.md) · [Release notes](CHANGELOG.md)
 
-## Names and licensing
+## Credits and licensing
 
-Use **SooprDE** for the project and **Soopr** for the desktop name shown in
-the interface. Keep `soopr` in command names, desktop IDs and configuration
-paths. The marks in [assets/branding](assets/branding/) are used by the
-desktop and installer. Identify downstream builds clearly.
+Built by [Plookies](https://plooki.es) with [Smithay](https://github.com/Smithay/smithay),
+[calloop](https://github.com/Smithay/calloop), [GTK 4](https://www.gtk.org/)
+and [Waybar](https://github.com/Alexays/Waybar).
 
-Copyright © Plookies. Original Soopr software, including the Rust programs,
-Python tools, session scripts and configuration, is licensed under the
-[Apache License 2.0](LICENSE-APACHE). Earlier versions declared
-`MIT OR Apache-2.0`. Existing grants remain in effect for material
-received under those terms. The [MIT text](LICENSE-MIT) is retained for
-those versions.
+Copyright © Plookies. Original Soopr software is licensed under
+[Apache-2.0](LICENSE-APACHE). Earlier [MIT](LICENSE-MIT) and Apache grants
+remain in effect. Plookies reserves all rights to the [listed artwork](ASSETS.md)
+subject to the [Soopr Brand & Asset Usage Policy](BRAND_POLICY.md).
+[Third-party notices](THIRD-PARTY-NOTICES.md) cover external materials.
 
-The listed Plookies artwork is **All Rights Reserved** under the
-[Soopr Brand & Asset Usage Policy](BRAND_POLICY.md). Check the
-[asset inventory](ASSETS.md) and [third-party notices](THIRD-PARTY-NOTICES.md)
-when packaging or redistributing Soopr.
-
-[Soopr](https://soopr.plooki.es) · [Plookies](https://plooki.es) ·
 [Source](https://github.com/sooprde/soopr) · [Contact](https://soopr.plooki.es/contact) ·
 [hi@plooki.es](mailto:hi@plooki.es)

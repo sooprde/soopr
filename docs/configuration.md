@@ -6,6 +6,30 @@ start. Run `sooprctl init` to fill in missing files. Use
 `sooprctl init --update-configs` to refresh managed defaults with backups.
 Review existing customizations before refreshing.
 
+## Windows and workspaces
+
+Windows float by default. Drag a window to an edge or corner to snap it.
+Open **Settings → Workspaces** to change the default layout or override
+one workspace. Super + W changes only the focused window.
+
+![Settings with workspace 1 tiled and workspace 2 following the floating default](images/workspaces.webp)
+
+The screenshot shows this checkout’s Settings app on an earlier nested
+compositor build. See [capture details](../ASSETS.md#documentation-images).
+
+From inside Soopr, try tiling on the current workspace and then restore
+the default.
+
+```sh
+sooprctl dispatch set-workspace-mode active tiling
+sooprctl dispatch set-workspace-mode active default
+```
+
+Super + 1 through 0 switches workspaces. Add Shift to move the focused
+window and follow it, or Alt to send it without switching. Super + Ctrl + S
+sends a window to the scratchpad. Super + S brings the scratchpad back.
+Super + N opens the notification center when SwayNC is installed.
+
 ## Editing the desktop
 
 Start with the [shipped configuration](../defaults/soopr.toml). Edit the
@@ -45,7 +69,15 @@ sooprctl config set general.gaps_in 8.0 --persist
 Omit `--persist` for a runtime change. Settings → Keyboard Shortcuts shows
 the compiled bindings. Edit `[[bind]]` entries in the file to change them.
 
-## Appearance and sign-in
+## Dynamic Glaze
+
+In **Settings → Appearance**, choose Glass, Frosted or Solid. Surface
+Opacity accepts 25–100%. **Auto** follows the style and preset. Glass
+starts at 55%. In the existing `[theme]` section, set
+`surface_style = "glass"` and `surface_opacity = 0.55` to pin that value.
+Remove the opacity override to return to automatic selection.
+
+## Wallpapers and sign-in
 
 Use Super + Ctrl + W to open the wallpaper picker. Super + Shift + W cycles
 available wallpapers. Run `sooprtheme presets` to list themes and
